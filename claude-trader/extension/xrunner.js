@@ -11,14 +11,73 @@ export const DOM_FALLBACK_AT_MS = 14_000;
 const POLL_MS = 250;
 const IDLE_POLL_MS = 3000;
 const LOGIN_RETRY_MS = 5 * 60_000;
+const HEARTBEAT_MS = 20_000;
+const NAP_SLICE_MS = 5_000;
+const STALL_MS = 90_000;
+const RUN_LIMIT_MS = 75_000;
+
+/** Wait for a promise, but give up after `ms` (the real timer, so a hung browser call cannot freeze the loop). */
+function withTimeout(p, ms, onTimeout) {
+  let t;
+  const timeout = new Promise((resolve) => {
+    t = setTimeout(() => {
+      try {
+        onTimeout && onTimeout();
+      } catch {
+        /* ignore */
+      }
+      resolve(null);
+    }, ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(t));
+}
 
 export function createXRunner(deps) {
-  const { chrome, ask, connected, now, sleep, rand, getSettings, store, log = () => {} } = deps;
-  let pacer = new Pacer(getSettings().pace);
+  const { chrome, ask, connected, now, sleep, rand, getSettings, store, log = () => {}, refreshSettings = null, onChange = () => {} } = deps;
+  let pacer;
+  try {
+    pacer = new Pacer(getSettings().pace);
+  } catch {
+    pacer = new Pacer(undefined); // settings not readable yet: safe defaults, the loop reads them again
+  }
   let running = false;
+  let gen = 0; // each (re)start of the loop gets a new number; an older loop that wakes up later sees it is stale and ends
+  let lastBeat = 0; // the loop shows signs of life at least every few seconds; a long silence means it is stuck
+  let lastTick = 0;
+  let lastHeartbeat = 0;
+  let lastRefresh = 0;
+  let starts = 0;
+  let loopError = "";
+  let loopErrorAt = 0;
   let current = null; // { job, collector, tabId }
   let loggedIn = null;
   let last = { at: 0, kind: "", state: "", error: "" };
+
+  const beat = () => {
+    lastBeat = now();
+  };
+
+  /** Sleep in short slices so the loop keeps showing signs of life (and stops soon after it was replaced). */
+  async function nap(ms, g) {
+    let left = ms;
+    beat();
+    while (left > 0 && (g === undefined || g === gen)) {
+      const s = Math.min(left, NAP_SLICE_MS);
+      await sleep(s);
+      left -= s;
+      beat();
+    }
+  }
+
+  function fail(where, e) {
+    loopError = `${where}: ${(e && e.message) || String(e)}`.slice(0, 200);
+    loopErrorAt = now();
+    try {
+      log(`x runner: ${loopError}`);
+    } catch {
+      /* a broken logger must not stop the runner */
+    }
+  }
 
   async function persist() {
     try {
@@ -40,6 +99,36 @@ export function createXRunner(deps) {
   function status() {
     const s = pacer.status(now());
     return { loggedIn, paused: s.paused, pausedReason: s.pausedReason, pausedUntil: s.pausedUntil, loadsLastHour: s.loadsLastHour, loadsToday: s.loadsToday, lastError: last.error };
+  }
+
+  /** What this runner knows about itself, for the app (inside every xnext and xstatus) and for the side panel. */
+  function info() {
+    let st = {};
+    try {
+      const cfg = getSettings() || {};
+      const known = cfg.known !== false;
+      const connectedNow = !!connected();
+      const recentError = loopError && now() - loopErrorAt < 5 * 60_000 ? loopError : "";
+      let reader = "idle";
+      if (!running || recentError) reader = "error";
+      else if (known && cfg.enabled && !cfg.paused && connectedNow) reader = "running";
+      st = { running, enabled: known ? !!cfg.enabled : null, settingsKnown: known, loopError: recentError, lastTickMs: lastTick, reader, starts, ...status() };
+    } catch (e) {
+      st = { running, enabled: null, settingsKnown: false, loopError: String((e && e.message) || e).slice(0, 200), lastTickMs: lastTick, reader: "error", starts };
+    }
+    return st;
+  }
+
+  /** Tell the app we are alive, even when idle or off. At most one every 20 s unless forced. Never throws. */
+  async function heartbeat(force = false) {
+    try {
+      if (!connected()) return;
+      if (!force && now() - lastHeartbeat < HEARTBEAT_MS) return;
+      lastHeartbeat = now();
+      await ask({ t: "xstatus", ...info() });
+    } catch (e) {
+      fail("heartbeat", e);
+    }
   }
 
   async function tabFor(url) {
@@ -106,7 +195,7 @@ export function createXRunner(deps) {
           /* no content script in the tab: nothing to read */
         }
       }
-      await sleep(POLL_MS);
+      await nap(POLL_MS);
     }
   }
 
@@ -156,52 +245,123 @@ export function createXRunner(deps) {
     await persist();
   }
 
-  async function loop() {
-    await restore();
-    while (running) {
+  async function loop(g) {
+    try {
+      await restore();
+    } catch (e) {
+      fail("restore", e);
+    }
+    while (g === gen) {
+      beat();
       try {
         const settings = getSettings();
         pacer.setPace(settings.pace);
-        if (!settings.enabled || settings.paused || !connected()) {
-          await sleep(IDLE_POLL_MS);
+        await heartbeat();
+        if (settings.known === false || !settings.enabled || settings.paused || !connected()) {
+          await nap(IDLE_POLL_MS, g);
           continue;
         }
         if (loggedIn === false && now() - last.at < LOGIN_RETRY_MS) {
           // x.com showed a login page: do not keep loading pages. Look again in a few minutes.
-          await ask({ t: "xstatus", ...status() });
-          await sleep(30_000);
+          await heartbeat(true);
+          await nap(30_000, g);
           continue;
         }
         const can = pacer.canLoad(now());
         if (!can.ok) {
           // keep the app informed (it shows "X paused: account limited") but do not ask for work
-          await ask({ t: "xstatus", ...status() });
-          await sleep(Math.min(can.waitMs, can.reason === "paused" ? 30_000 : 10_000));
+          await heartbeat(true);
+          await nap(Math.min(can.waitMs, can.reason === "paused" ? 30_000 : 10_000), g);
           continue;
         }
-        const r = await ask({ t: "xnext", ...status() });
+        lastHeartbeat = now();
+        const r = await ask({ t: "xnext", ...info() });
+        if (g !== gen) return;
         if (!r || !r.job) {
-          await sleep(IDLE_POLL_MS);
+          await nap(IDLE_POLL_MS, g);
           continue;
         }
-        await runJob(r.job);
-        await sleep(gapMs(settings.pace, rand));
+        await withTimeout(runJob(r.job), RUN_LIMIT_MS, () => {
+          current = null;
+        });
+        await nap(gapMs(settings.pace, rand), g);
       } catch (e) {
-        log(`x runner: ${e && e.message}`);
-        await sleep(IDLE_POLL_MS);
+        fail("loop", e);
+        try {
+          await nap(IDLE_POLL_MS, g);
+        } catch {
+          /* nothing else to do */
+        }
       }
+    }
+  }
+
+  function startLoop(why) {
+    gen += 1;
+    starts += 1;
+    running = true;
+    beat();
+    const g = gen;
+    try {
+      log(`x runner: starting (${why})`);
+    } catch {
+      /* ignore */
+    }
+    loop(g).then(
+      () => {
+        if (g === gen) running = false;
+      },
+      (e) => {
+        fail("loop ended", e);
+        if (g === gen) running = false;
+      },
+    );
+  }
+
+  /**
+   * Called by the alarm (every 30 s), on connect and on a settings message. Starts the loop if it is not running or looks stuck,
+   * asks the app for the settings, and sends the heartbeat. Safe to call any time; never throws.
+   */
+  async function tick(why = "tick") {
+    try {
+      lastTick = now();
+      if (!running) startLoop(why);
+      else if (now() - lastBeat > STALL_MS) {
+        fail("stalled", new Error(`no sign of life for ${Math.round((now() - lastBeat) / 1000)} s`));
+        current = null;
+        startLoop("restart after a stall");
+      }
+    } catch (e) {
+      fail("tick", e);
+    }
+    try {
+      if (refreshSettings && connected() && now() - lastRefresh >= 10_000) {
+        lastRefresh = now();
+        await refreshSettings();
+      }
+    } catch (e) {
+      fail("settings", e);
+    }
+    await heartbeat(why !== "alarm" && why !== "interval");
+    try {
+      onChange();
+    } catch {
+      /* the panel can be gone */
     }
   }
 
   return {
     start() {
       if (running) return;
-      running = true;
-      loop();
+      startLoop("start");
     },
     stop() {
       running = false;
+      gen += 1;
     },
+    tick,
+    heartbeat,
+    info,
     onMessage,
     status,
     runJob,

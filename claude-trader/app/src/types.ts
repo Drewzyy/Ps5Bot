@@ -71,6 +71,15 @@ export interface XMonitorView {
   statusLine: string;
   thesisLine: string;
   extAlive: boolean;
+  /** The extension is connected to the app (separate from reading X). */
+  extConnected: boolean;
+  /** The extension's X reader: running | idle | error | "" (not reported yet). */
+  extReader: string;
+  extRunning: boolean | null;
+  extEnabled: boolean | null;
+  extLoopError: string;
+  /** When the extension last checked in about X (0 = never since the app started). */
+  extLastCheckinMs: number;
   loggedIn: boolean | null;
   pausedReason: string;
   pausedUntilMs: number;

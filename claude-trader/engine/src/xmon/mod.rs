@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 const KV_SETTINGS: &str = "xmon.settings";
 const EXT_ALIVE_MS: i64 = 45_000;
+const BRIDGE_ALIVE_MS: i64 = 10_000;
 const JOB_RUN_MAX_MS: i64 = 60_000;
 const JOBS_KEPT: usize = 400;
 const HOUR_MS: i64 = 3_600_000;
@@ -93,6 +94,20 @@ pub struct ExtStatus {
     pub loads_last_hour: u32,
     pub loads_today: u32,
     pub last_error: String,
+    // What the extension's X reader says about itself (sent with every check-in, also while idle or off).
+    // Option: an older extension does not send these, and that must not look like "not running".
+    /// Is the reader loop alive in the extension's worker?
+    pub running: Option<bool>,
+    /// X Monitor on or off, as the extension sees it (None until it has been told).
+    pub enabled: Option<bool>,
+    pub settings_known: Option<bool>,
+    /// Last error the reader loop hit (not a page error).
+    pub loop_error: String,
+    /// The extension's own clock at its last wake-up.
+    pub last_tick_ms: i64,
+    /// running | idle | error
+    pub reader: String,
+    pub starts: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -101,6 +116,10 @@ pub enum XMode {
     Off,
     UserPaused,
     NoExtension,
+    /// The extension checks in but its X reader loop is not running.
+    ReaderStopped,
+    /// The extension checks in but sees X Monitor as off (or has not been told yet).
+    ExtensionOff,
     NotLoggedIn,
     AccountLimited,
     Ready,
@@ -245,6 +264,15 @@ pub struct XMonitorView {
     pub status_line: String,
     pub thesis_line: String,
     pub ext_alive: bool,
+    /// The extension is connected to the app (separate from reading X).
+    pub ext_connected: bool,
+    /// The extension's X reader: running | idle | error | "" (not reported yet).
+    pub ext_reader: String,
+    pub ext_running: Option<bool>,
+    pub ext_enabled: Option<bool>,
+    pub ext_loop_error: String,
+    /// When the extension last checked in about X (0 = never since the app started).
+    pub ext_last_checkin_ms: i64,
     pub logged_in: Option<bool>,
     pub paused_reason: String,
     pub paused_until_ms: i64,
@@ -266,6 +294,8 @@ struct Inner {
     next_id: u64,
     ext: ExtStatus,
     last_contact: i64,
+    /// Last time the bridge saw a signed-in extension (any message or the 2 s tick of an open connection).
+    last_bridge: i64,
     last_started: i64,
     started: Vec<i64>,
 }
@@ -320,7 +350,7 @@ impl XMon {
                  CREATE TABLE IF NOT EXISTS x_results(rkey TEXT PRIMARY KEY, ts INTEGER NOT NULL, state TEXT, json TEXT);",
             );
         });
-        Arc::new(XMon { db, hub, cfg, inner: Mutex::new(Inner { jobs: vec![], next_id: 1, ext: ExtStatus::default(), last_contact: 0, last_started: 0, started: vec![] }) })
+        Arc::new(XMon { db, hub, cfg, inner: Mutex::new(Inner { jobs: vec![], next_id: 1, ext: ExtStatus::default(), last_contact: 0, last_bridge: 0, last_started: 0, started: vec![] }) })
     }
 
     /// Has this coin an X link on file?
@@ -352,6 +382,12 @@ impl XMon {
         if now - g.last_contact > EXT_ALIVE_MS {
             return XMode::NoExtension;
         }
+        if g.ext.running == Some(false) {
+            return XMode::ReaderStopped;
+        }
+        if g.ext.enabled == Some(false) || (g.ext.enabled.is_none() && g.ext.settings_known == Some(false)) {
+            return XMode::ExtensionOff;
+        }
         if g.ext.logged_in == Some(false) {
             return XMode::NotLoggedIn;
         }
@@ -359,6 +395,11 @@ impl XMon {
             return XMode::AccountLimited;
         }
         XMode::Ready
+    }
+
+    /// The bridge has a signed-in extension connected right now.
+    pub fn note_bridge(&self, now: i64) {
+        self.inner.lock().unwrap().last_bridge = now;
     }
 
     pub fn ext_status(&self) -> ExtStatus {
@@ -622,6 +663,7 @@ impl XMon {
             XMode::Off => (XStatus::Off, "X Monitor is off."),
             XMode::UserPaused => (XStatus::Off, "X Monitor is paused."),
             XMode::NoExtension => (XStatus::Unknown, "The Chrome extension is not connected."),
+            XMode::ReaderStopped | XMode::ExtensionOff => (XStatus::Unknown, "The Chrome extension is connected but not reading X."),
             XMode::NotLoggedIn => (XStatus::Unknown, "x.com is not logged in in the extension's Chrome."),
             XMode::AccountLimited => (XStatus::Unknown, "X paused: account limited."),
             XMode::Ready => (XStatus::Unknown, ""),
@@ -916,7 +958,11 @@ impl XMon {
         let s = self.settings();
         let mode = self.mode(now);
         let ext = self.ext_status();
-        let alive = now - self.inner.lock().unwrap().last_contact <= EXT_ALIVE_MS;
+        let (contact_at, bridge_at) = {
+            let g = self.inner.lock().unwrap();
+            (g.last_contact, g.last_bridge)
+        };
+        let alive = now - contact_at <= EXT_ALIVE_MS;
         let jobs = self.job_counts();
         let rising = self.rising(now);
         let checked = self.checked_hour(now);
@@ -934,8 +980,25 @@ impl XMon {
         let (state, line) = match mode {
             XMode::Off => ("off", "Off. Turn it on in Settings, X Monitor.".to_string()),
             XMode::UserPaused => ("paused", "Paused by you. Coins are scored without X.".to_string()),
-            XMode::NoExtension => ("waiting", "Waiting for the Chrome extension to connect.".to_string()),
-            XMode::NotLoggedIn => ("not-logged-in", "x.com is not logged in. Log in with the spare account.".to_string()),
+            XMode::NoExtension => {
+                let bridge_up = now - bridge_at <= BRIDGE_ALIVE_MS;
+                let line = if !bridge_up {
+                    "Waiting for the Chrome extension to connect.".to_string()
+                } else if contact_at == 0 {
+                    "Waiting for the extension's first X check-in.".to_string()
+                } else if !ext.loop_error.is_empty() {
+                    format!("Extension connected but its X reader is not running (last error: {}).", ext.loop_error)
+                } else {
+                    "Extension connected but its X reader stopped checking in.".to_string()
+                };
+                ("waiting", line)
+            }
+            XMode::ReaderStopped => {
+                let why = if ext.loop_error.is_empty() { String::new() } else { format!(" (last error: {})", ext.loop_error) };
+                ("waiting", format!("Extension connected but its X reader is not running{why}."))
+            }
+            XMode::ExtensionOff => ("waiting", if ext.enabled.is_none() { "Extension connected but has not received the X Monitor setting yet.".to_string() } else { "Extension sees X Monitor as off.".to_string() }),
+            XMode::NotLoggedIn => ("not-logged-in", "x.com not logged in. Log in with the spare account.".to_string()),
             XMode::AccountLimited => ("paused", "X paused: account limited.".to_string()),
             XMode::Ready => {
                 let base = format!("Checked {}, {} rising", unit(checked as usize, "account", "accounts") + " this hour", rising.len());
@@ -962,6 +1025,12 @@ impl XMon {
             status_line: line,
             thesis_line,
             ext_alive: alive,
+            ext_connected: now - bridge_at <= BRIDGE_ALIVE_MS,
+            ext_reader: ext.reader.clone(),
+            ext_running: ext.running,
+            ext_enabled: ext.enabled,
+            ext_loop_error: ext.loop_error.clone(),
+            ext_last_checkin_ms: contact_at,
             logged_in: ext.logged_in,
             paused_reason: if mode == XMode::AccountLimited { ext.paused_reason.clone() } else { String::new() },
             paused_until_ms: if mode == XMode::AccountLimited { ext.paused_until } else { 0 },
@@ -1408,5 +1477,36 @@ mod tests {
         x.submit(XResult { job_id: j.id, kind: "profile".into(), key: "victim".into(), ok: true, state: "ok".into(), user: Some(user("moonbearsol", "111", 5)), ..Default::default() }, T0 + 2000).unwrap();
         assert!(x.result("profile:victim").is_none());
         assert!(x.result("profile:moonbearsol").is_some());
+    }
+
+    #[test]
+    fn status_line_names_the_exact_reason() {
+        let (x, _db) = mk();
+        let line = |now: i64| x.view(now).status_line;
+        // the extension is not connected to the app at all
+        assert_eq!(line(T0), "Waiting for the Chrome extension to connect.");
+        // connected, but no X check-in yet
+        x.note_bridge(T0);
+        assert_eq!(line(T0), "Waiting for the extension's first X check-in.");
+        // checks in, but the reader says it is not running
+        x.set_ext_status(ExtStatus { running: Some(false), loop_error: "boom".into(), ..Default::default() }, T0);
+        assert_eq!(line(T0), "Extension connected but its X reader is not running (last error: boom).");
+        // sees X Monitor as off
+        x.set_ext_status(ExtStatus { running: Some(true), enabled: Some(false), settings_known: Some(true), ..Default::default() }, T0);
+        assert_eq!(line(T0), "Extension sees X Monitor as off.");
+        // has not been told yet
+        x.set_ext_status(ExtStatus { running: Some(true), enabled: None, settings_known: Some(false), ..Default::default() }, T0);
+        assert!(line(T0).contains("has not received the X Monitor setting"));
+        // logged out
+        x.set_ext_status(ExtStatus { running: Some(true), enabled: Some(true), logged_in: Some(false), ..Default::default() }, T0);
+        assert!(line(T0).starts_with("x.com not logged in"));
+        // an older extension sends none of the new fields: that is fine, not "not running"
+        x.set_ext_status(ExtStatus { logged_in: Some(true), ..Default::default() }, T0);
+        assert!(line(T0).starts_with("Checked"));
+        // it was checking in and then went quiet while still connected
+        x.note_bridge(T0 + 60_000);
+        assert_eq!(line(T0 + 60_000), "Extension connected but its X reader stopped checking in.");
+        let v = x.view(T0);
+        assert_eq!(v.ext_reader, "");
     }
 }

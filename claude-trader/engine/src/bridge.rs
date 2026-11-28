@@ -696,6 +696,9 @@ impl Bridge {
                 },
                 _ = tick.tick() => {
                     self.last_seen.store(now_ms(), Ordering::Relaxed);
+                    if let Some(x) = self.xmon.get() {
+                        x.note_bridge(now_ms());
+                    }
                     let s = settings_text();
                     if s != last_settings {
                         last_settings = s.clone();
@@ -793,6 +796,14 @@ impl Bridge {
                 let now = now_ms();
                 x.set_ext_status(serde_json::from_value(v.clone()).unwrap_or_default(), now);
                 reply(json!({"t": "xjob", "job": x.next_job(now)}));
+            }
+            // the extension asks for the X settings (instead of relying on the pushed message)
+            "xsettings" => {
+                let x = match self.xmon.get() {
+                    Some(x) => x.settings_for_extension(),
+                    None => json!({"enabled": false, "paused": false}),
+                };
+                reply(json!({"t": "xsettings", "xmonitor": x}));
             }
             "xstatus" => {
                 let Some(x) = self.xmon.get() else { return reply(json!({"t": "ok"})) };
@@ -904,6 +915,11 @@ mod tests {
         let settings = next_t(&mut ws, "settings").await;
         assert_eq!(settings["xmonitor"]["enabled"], true);
         assert_eq!(settings["xmonitor"]["pace"]["maxLoadsPerHour"], 120);
+        // the extension can ask for the X settings itself (a pushed message can be missed after a worker restart)
+        say(&mut ws, json!({"t": "xsettings", "id": 50})).await;
+        let xs = next_t(&mut ws, "xsettings").await;
+        assert_eq!(xs["xmonitor"]["enabled"], true);
+        assert_eq!(xs["xmonitor"]["pace"]["minGapSecs"], 8);
         // the first request marks the extension as alive, then jobs can be queued and handed out
         say(&mut ws, json!({"t": "xnext", "id": 1, "loggedIn": true})).await;
         assert!(next_t(&mut ws, "xjob").await["job"].is_null());
@@ -1210,11 +1226,23 @@ mod tests {
         let (mut ws, _tok) = paired_client(addr, &db).await;
         next_t(&mut ws, "hello").await;
         say(&mut ws, json!({"t": "info", "version": "0.1.49", "id": 1})).await;
-        let r = next_t(&mut ws, "info").await;
+        // the reply and the reload order are on two channels: either can arrive first
+        let (mut r, mut got_reload) = (None, false);
+        while r.is_none() || !got_reload {
+            let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("timeout").expect("closed").expect("err");
+            if let Message::Text(s) = m {
+                let v: Value = serde_json::from_str(&s).unwrap();
+                match v["t"].as_str() {
+                    Some("info") => r = Some(v),
+                    Some("reload") => got_reload = true,
+                    _ => {}
+                }
+            }
+        }
+        let r = r.unwrap();
         assert_eq!(r["reload"], true);
         assert_eq!(r["diskVersion"], "0.1.50");
         assert_eq!(r["appVersion"], "0.1.50");
-        next_t(&mut ws, "reload").await;
         let EngineEvent::Extension { link, version, disk_version, .. } = b.extension_event() else { panic!() };
         assert_eq!((link.as_str(), version.as_str(), disk_version.as_str()), ("reloading", "0.1.49", "0.1.50"));
         // the extension reloads and signs in again with the new version

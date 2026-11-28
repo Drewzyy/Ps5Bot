@@ -117,6 +117,16 @@ export function ThesisCard({ engine }: { engine: EngineState }) {
 }
 
 /** The node panel for X Monitor and Thesis Finder. */
+function readerText(x: XMonitorView): string {
+  if (!x.extConnected && !x.extAlive) return "extension not connected";
+  if (!x.extLastCheckinMs) return "no check-in yet";
+  const bits = [x.extReader || "unknown"];
+  if (x.extEnabled === false) bits.push("sees X Monitor as off");
+  if (x.extRunning === false) bits.push("not running");
+  if (x.extLoopError) bits.push(`last error: ${x.extLoopError}`);
+  return bits.join(", ");
+}
+
 export function XPanel({ x, which }: { x: XMonitorView | null; which: "x-monitor" | "thesis-finder" }) {
   if (!x) return <div className="empty">No data yet.</div>;
   if (which === "thesis-finder") {
@@ -135,6 +145,7 @@ export function XPanel({ x, which }: { x: XMonitorView | null; which: "x-monitor
       <div className="kv"><span>Waiting / running</span><span>{j.queued} / {j.running}</span></div>
       <div className="kv"><span>Done / failed / stale</span><span>{j.done} / {j.failed} / {j.stale}</span></div>
       <div className="kv"><span>Opened this hour</span><span>{x.loadsLastHour} of {x.maxPerHour}</span></div>
+      <div className="kv"><span>Extension X reader</span><span>{readerText(x)}</span></div>
       <div className="kv"><span>x.com login</span><span>{x.loggedIn === null ? "not known yet" : x.loggedIn ? "logged in" : "not logged in"}</span></div>
     </>
   );
@@ -178,6 +189,7 @@ export function XMonitorSettings({ engine }: { engine: EngineState }) {
       <div className="kvrows" data-testid="x-status">
         <div><span className="k">Status</span><b className={x?.state === "working" ? "pos" : x?.state === "not-logged-in" || (x?.state === "paused" && x.mode === "account-limited") ? "neg" : ""}>{x?.statusLine ?? "Waiting for the engine"}{x?.demo ? " (DEMO)" : ""}</b></div>
         <div><span className="k">Chrome extension</span><b className={ext?.connected ? "pos" : ""}>{ext?.connected ? "Connected" : ext?.paired ? "Paired, Chrome is not connected right now" : "Not paired yet"}</b></div>
+        <div><span className="k">Extension X reader</span><b className={x?.extReader === "running" ? "pos" : x?.extReader === "error" ? "neg" : ""} data-testid="x-reader">{x ? readerText(x) : "not known yet"}</b></div>
         <div><span className="k">Pages this hour</span><b>{x ? `${x.loadsLastHour} of ${x.maxPerHour}` : "0"}</b></div>
       </div>
 

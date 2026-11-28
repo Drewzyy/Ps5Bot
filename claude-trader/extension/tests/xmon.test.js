@@ -769,3 +769,205 @@ test("manifest: the X scripts run on x.com only, the hook is MAIN world at docum
   assert.ok(m.host_permissions.includes("https://x.com/*"));
   for (const c of m.content_scripts) for (const u of c.matches) assert.ok(!/\*:\/\/|<all_urls>|https:\/\/\*/.test(u), u);
 });
+
+// ------------------------------------------------------------------ the reader survives a suspended or restarted worker
+
+/**
+ * A fake MV3 worker around createXRunner, built the way background.js builds it: settings start unknown, come from the app
+ * (pushed or asked for), and the alarm calls tick(). `world` is what survives a worker restart: the app, the clock, the store.
+ */
+function workerWorld() {
+  const world = { clock: 5_000_000, sent: [], store: new Map(), connected: false, appEnabled: true, jobs: [], storeBroken: false, settingsBroken: 0, all: [] };
+  const chrome = { tabs: { get: async () => { throw new Error("no tab"); }, create: async () => ({ id: 77 }), update: async () => {}, sendMessage: async () => ({}) } };
+  const never = new Promise(() => {});
+  function boot() {
+    const w = { dead: false, hang: false, xSettings: { enabled: false, paused: false, known: false, pace: { ...DEFAULT_PACE } } };
+    const ask = async (m) => {
+      if (w.dead || w.hang) return never;
+      world.sent.push({ ...m, at: world.clock });
+      if (m.t === "xnext") return { t: "xjob", job: world.jobs.shift() || null };
+      if (m.t === "xsettings") return { t: "xsettings", xmonitor: { enabled: world.appEnabled, paused: false, pace: { ...DEFAULT_PACE } } };
+      return { t: "ok" };
+    };
+    w.runner = createXRunner({
+      chrome,
+      ask,
+      connected: () => world.connected,
+      now: () => world.clock,
+      sleep: (ms) => {
+        if (w.dead) return never; // a suspended worker never wakes its timers
+        world.clock += ms;
+        return new Promise((r) => setImmediate(r));
+      },
+      rand: () => 0.5,
+      getSettings: () => {
+        if (world.settingsBroken > 0) {
+          world.settingsBroken--;
+          throw new Error("settings unreadable");
+        }
+        return w.xSettings;
+      },
+      refreshSettings: async () => {
+        const r = await ask({ t: "xsettings" });
+        if (r && r.xmonitor) w.xSettings = { enabled: !!r.xmonitor.enabled, paused: !!r.xmonitor.paused, known: true, pace: { ...DEFAULT_PACE } };
+      },
+      store: {
+        get: async (k) => {
+          if (world.storeBroken) throw new Error("storage gone");
+          return world.store.get(k);
+        },
+        set: async (k, v) => void world.store.set(k, JSON.parse(JSON.stringify(v))),
+      },
+    });
+    world.all.push(w);
+    return w;
+  }
+  world.stopAll = () => world.all.forEach((w) => { w.dead = true; w.runner.stop(); });
+  return { world, boot };
+}
+
+const turns = async (n = 40) => {
+  for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
+};
+
+test("reader: a settings message before sign-in is lost, the explicit ask after sign-in recovers it", async () => {
+  const { world, boot } = workerWorld();
+  try {
+    const w = boot(); // the pushed settings arrived before sign-in and were dropped: the worker still has the unknown default
+    w.runner.start();
+    await turns();
+    assert.equal(world.sent.length, 0, "not connected: nothing to send");
+    world.connected = true; // sign-in completes and kicks the runner
+    await w.runner.tick("connect");
+    await turns();
+    assert.equal(w.xSettings.known, true, "it asked the app and applied the answer");
+    assert.equal(w.xSettings.enabled, true);
+    const hb = world.sent.find((m) => m.t === "xstatus");
+    assert.ok(hb, "a heartbeat went out at once");
+    assert.equal(hb.running, true);
+    assert.ok(world.sent.some((m) => m.t === "xnext" && m.enabled === true && m.settingsKnown === true), "and work is requested");
+  } finally {
+    world.stopAll();
+  }
+});
+
+test("reader: the heartbeat says it has not been told the settings yet, and reports them once known", async () => {
+  const { world, boot } = workerWorld();
+  try {
+    const w = boot();
+    world.connected = true;
+    await w.runner.heartbeat(true);
+    const hb = world.sent.find((m) => m.t === "xstatus");
+    assert.equal(hb.settingsKnown, false);
+    assert.equal(hb.enabled, null);
+    assert.equal(hb.reader, "error", "the loop was never started: that is visible");
+    w.xSettings = { enabled: true, paused: false, known: true, pace: { ...DEFAULT_PACE } };
+    await w.runner.tick("settings");
+    await turns();
+    const last = world.sent.filter((m) => m.t === "xstatus" || m.t === "xnext").pop();
+    assert.equal(last.enabled, true);
+    assert.equal(last.reader, "running");
+  } finally {
+    world.stopAll();
+  }
+});
+
+test("reader: after a worker restart mid-loop the next alarm brings a new runner back within one alarm period", async () => {
+  const { world, boot } = workerWorld();
+  try {
+    world.connected = true;
+    const a = boot();
+    a.xSettings = { enabled: true, paused: false, known: true, pace: { ...DEFAULT_PACE } };
+    a.runner.start();
+    await turns(20);
+    assert.ok(world.sent.some((m) => m.t === "xnext"));
+    a.dead = true; // Chrome suspends the worker: every pending timer and promise of the old one is gone
+    await turns(5);
+    world.sent.length = 0;
+    world.clock += 30_000; // one alarm period
+    const b = boot(); // a fresh module: settings unknown again, loop not started
+    assert.equal(b.runner.info().running, false);
+    await b.runner.tick("alarm");
+    await turns(20);
+    assert.ok(world.sent.some((m) => m.t === "xstatus"), "heartbeat within one alarm period");
+    assert.equal(b.runner.info().running, true);
+    assert.equal(b.xSettings.known, true, "the settings were asked for, not waited for");
+    assert.ok(world.sent.some((m) => m.t === "xnext" && m.enabled === true), "xnext is sent again");
+  } finally {
+    world.stopAll();
+  }
+});
+
+test("reader: an exception in restore or in the settings never kills the loop, and the error is reported", async () => {
+  const { world, boot } = workerWorld();
+  try {
+    world.connected = true;
+    world.storeBroken = true; // restore() and every store call throw
+    const w = boot();
+    w.xSettings = { enabled: true, paused: false, known: true, pace: { ...DEFAULT_PACE } };
+    world.settingsBroken = 3; // getSettings throws inside the loop and in info()
+    w.runner.start();
+    await turns(40);
+    await w.runner.tick("alarm");
+    await turns(40);
+    assert.equal(w.runner.info().running, true, "still running");
+    assert.ok(world.sent.some((m) => m.t === "xnext"), "work is still requested");
+    assert.ok(w.runner.info().loopError.includes("settings unreadable"), "the error is kept, not lost");
+  } finally {
+    world.stopAll();
+  }
+});
+
+test("reader: a loop stuck on a call that never answers is replaced by the next alarm", async () => {
+  const { world, boot } = workerWorld();
+  try {
+    world.connected = true;
+    const w = boot();
+    w.xSettings = { enabled: true, paused: false, known: true, pace: { ...DEFAULT_PACE } };
+    w.hang = true; // every ask hangs, like a socket that stopped answering
+    w.runner.start();
+    await turns(20);
+    assert.equal(w.runner.info().starts, 1);
+    world.clock += 120_000; // longer than the stall limit
+    w.hang = false;
+    await w.runner.tick("alarm");
+    await turns(20);
+    assert.equal(w.runner.info().starts, 2, "a second loop was started");
+    assert.ok(world.sent.some((m) => m.t === "xnext"), "and it asks for work");
+  } finally {
+    world.stopAll();
+  }
+});
+
+test("reader: a heartbeat goes out while idle or off, at most every 20 s", async () => {
+  const { world, boot } = workerWorld();
+  try {
+    world.connected = true;
+    world.appEnabled = false; // the app has X Monitor off: the reader is idle, and still checks in
+    const w = boot();
+    await w.runner.tick("connect");
+    const count = () => world.sent.filter((m) => m.t === "xstatus").length;
+    await turns();
+    const c1 = count();
+    assert.ok(c1 >= 1, "checked in");
+    assert.ok(world.sent.filter((m) => m.t === "xstatus").every((m) => m.reader === "idle"), "idle, not error");
+    w.runner.stop(); // from here only explicit calls send
+    await w.runner.heartbeat();
+    assert.equal(count(), c1, "throttled");
+    world.clock += 21_000;
+    await w.runner.heartbeat();
+    assert.equal(count(), c1 + 1);
+    assert.equal(world.sent.filter((m) => m.t === "xstatus").pop().enabled, false);
+  } finally {
+    world.stopAll();
+  }
+});
+
+test("background.js asks the app for the X settings after sign-in and wakes the reader from an alarm", () => {
+  const bg = src("background.js");
+  assert.match(bg, /t: "xsettings"/);
+  assert.match(bg, /chrome\.alarms\.create\("xrunner"/);
+  assert.match(bg, /xRunner\.tick\("connect"\)/);
+  assert.match(bg, /xRunner\.tick\("settings"\)/);
+  assert.match(src("sidepanel.js"), /X reader/);
+});

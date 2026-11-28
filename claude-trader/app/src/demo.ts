@@ -112,7 +112,7 @@ export function demoXmon(): XMonitorView {
     ts: NOW, enabled: true, paused: false, mode: "ready", state: "working",
     statusLine: "Checked 34 accounts this hour, 2 rising",
     thesisLine: "1 narrative trending: Same post (3 coins)",
-    extAlive: true, loggedIn: true, pausedReason: "", pausedUntilMs: 0, loadsLastHour: 71, maxPerHour: 120,
+    extAlive: true, extConnected: true, extReader: "running", extRunning: true, extEnabled: true, extLoopError: "", extLastCheckinMs: Date.now(), loggedIn: true, pausedReason: "", pausedUntilMs: 0, loadsLastHour: 71, maxPerHour: 120,
     jobs: { queued: 1, running: 1, done: 48, failed: 3, stale: 2 },
     checkedHour: 34,
     rising: [

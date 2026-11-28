@@ -120,12 +120,21 @@ function mainView() {
 
 function xView() {
   const x = state.xmon;
-  if (!x) return "";
+  if (!x) return state.xreader ? `<section class="card" data-testid="xmon"><h2>X Monitor</h2>${readerLine()}</section>` : "";
   const dot = x.state === "working" ? "pos" : x.state === "paused" || x.state === "not-logged-in" ? "neg" : "";
   return `<section class="card" data-testid="xmon"><h2>X Monitor</h2>
     <div class="note"><span class="${dot}"><b>${esc(x.line || "Off")}</b></span></div>
+    ${readerLine()}
     <div class="note" style="margin-top:4px">${x.state === "off" ? "Turn it on in the app: Settings, X Monitor." : `Pages opened this hour: ${esc(x.loadsLastHour)} of ${esc(x.maxPerHour)}. It only reads x.com in one background tab.`}</div>
   </section>`;
+}
+
+function readerLine() {
+  const r = state.xreader;
+  if (!r) return "";
+  const word = r.reader === "running" ? "running" : r.reader === "error" ? "error" : "idle";
+  const why = r.reader === "error" ? (r.loopError ? ` (${r.loopError})` : " (not running)") : r.reader === "idle" ? (r.settingsKnown === false ? " (waiting for the app's X settings)" : r.enabled === false ? " (X Monitor is off in the app)" : "") : "";
+  return `<div class="note" style="margin-top:4px" data-testid="xreader">X reader: <b class="${word === "error" ? "neg" : word === "running" ? "pos" : ""}">${word}</b>${esc(why)}</div>`;
 }
 
 function posRow(p) {

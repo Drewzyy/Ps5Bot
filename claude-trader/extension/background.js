@@ -61,7 +61,7 @@ function changed() {
 }
 
 function publicState() {
-  return { ...state, prefs };
+  return { ...state, prefs, xreader: xRunner.info() };
 }
 
 function paintBadge() {
@@ -150,9 +150,10 @@ function openSocket(first) {
       onEvent(v.e);
     } else if (v.t === "settings") {
       state = { ...state, settings: v.startup };
-      if (v.xmonitor) xSettings = { enabled: !!v.xmonitor.enabled, paused: !!v.xmonitor.paused, pace: { ...DEFAULT_PACE, ...(v.xmonitor.pace || {}) } };
+      applyXSettings(v.xmonitor);
       changed();
       tabsOnSettings();
+      xRunner.tick("settings");
     } else if (v.id != null && pending.has(v.id)) {
       const r = pending.get(v.id);
       pending.delete(v.id);
@@ -186,6 +187,9 @@ function onSignedIn() {
   clearTimeout(offlineTimer);
   offlineTimer = null;
   setConn("connected");
+  // wake the X reader now and ask the app for the X settings, instead of waiting for them to be pushed (a pushed message can come
+  // before this point, or not at all after a worker restart)
+  xRunner.tick("connect");
   // tell the app which version this is: if it is older than the files on disk, the app answers with a reload
   request({ t: "info", version: chrome.runtime.getManifest().version }, 8000).then((r) => {
     if (r && r.t === "info") {
@@ -268,7 +272,22 @@ async function unpair() {
 // The app queues jobs; this runner opens each page (8 to 15 s apart), collects the page's own data and sends it back.
 // It never clicks, posts, likes or follows. Off until the app says it is on.
 
-let xSettings = { enabled: false, paused: false, pace: { ...DEFAULT_PACE } };
+// `known` is false until the app has told us. Until then the reader stays idle, and says so in its heartbeat.
+let xSettings = { enabled: false, paused: false, known: false, pace: { ...DEFAULT_PACE } };
+function applyXSettings(x) {
+  if (!x || typeof x !== "object") return false;
+  xSettings = { enabled: !!x.enabled, paused: !!x.paused, known: true, pace: { ...DEFAULT_PACE, ...(x.pace || {}) } };
+  return true;
+}
+/** Ask the app for the X settings (the app's value is the default, whatever was or was not pushed). */
+async function refreshXSettings() {
+  const r = await request({ t: "xsettings" }, 8000);
+  const before = JSON.stringify(xSettings);
+  if (r && r.t === "xsettings" && applyXSettings(r.xmonitor) && JSON.stringify(xSettings) !== before) {
+    changed();
+    tabsOnSettings();
+  }
+}
 const xRunner = createXRunner({
   chrome,
   ask: (m) => request(m, 12000),
@@ -277,13 +296,16 @@ const xRunner = createXRunner({
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   rand: Math.random,
   getSettings: () => xSettings,
+  refreshSettings: refreshXSettings,
+  onChange: () => changed(),
   store: {
     get: async (k) => (await store.session.get(k))[k],
     set: (k, v) => store.session.set({ [k]: v }),
   },
   log: (t) => console.log(t),
 });
-xRunner.start();
+xRunner.tick("worker start");
+setInterval(() => xRunner.tick("interval"), 20_000); // while the worker is awake; the alarm below wakes it when it is not
 chrome.tabs.onRemoved.addListener((id) => {
   store.session.get("xTab").then((r) => {
     if (r.xTab === id) store.session.remove("xTab");
@@ -518,7 +540,9 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 chrome.runtime.onStartup.addListener(connect);
 chrome.alarms.create("keepalive", { periodInMinutes: 0.5 });
+chrome.alarms.create("xrunner", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name === "xrunner") xRunner.tick("alarm");
   if (a.name === "keepalive") {
     connect();
     if (state.conn === "connected") ensurePages({ openMissing: false });
