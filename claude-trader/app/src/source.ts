@@ -182,6 +182,9 @@ export interface Api {
   extOpenPages(): Promise<string>;
   getXmonSettings(): Promise<XSettings>;
   setXmonSettings(s: XSettings): Promise<void>;
+  /** Dashboard layout as JSON text, or null when none was saved. Desktop app: SQLite. Browser and demo: localStorage. */
+  layoutGet(): Promise<string | null>;
+  layoutSet(json: string): Promise<void>;
   // ---- Storage (the one data folder)
   storageGet(): Promise<StorageView>;
   /** Folder picker for the data folder. */
@@ -349,6 +352,8 @@ function tauriApi(): Api {
     extOpenPages: () => call("ext_open_pages"),
     getXmonSettings: () => call("get_xmon_settings"),
     setXmonSettings: (settings) => call("set_xmon_settings", { settings }),
+    layoutGet: () => call<string | null>("get_dashboard_layout"),
+    layoutSet: (json) => call("set_dashboard_layout", { json }),
   };
 }
 
@@ -357,6 +362,8 @@ let demoVault: VaultStatus = { settings: { path: "", trades: true, coins: true, 
 
 const ALL_ON: NotifyEvents = { buy: true, sell: true, dailySummary: true, learningChange: true, killSwitch: true, lossLimit: true, health: true, updateInstalled: true };
 const demoConns: ConnStatus[] = (["discord", "webhook"] as ConnName[]).map((conn) => ({ conn, configured: false, hints: {}, events: { ...ALL_ON }, lastError: "", lastOkMs: 0 }));
+
+const LAYOUT_KEY = "claude-trader.dashboardLayout.v1";
 
 function localApi(demo: boolean): Api {
   let saved = "";
@@ -536,6 +543,12 @@ function localApi(demo: boolean): Api {
       needApp();
       if (s.minGapSecs < 5 || s.maxGapSecs < s.minGapSecs || s.maxLoadsPerHour < 1 || s.maxLoadsPerHour > 200) throw new Error("Those pacing numbers are outside the safe range.");
       xset = { ...s };
+    },
+    layoutGet: async () => {
+      try { return localStorage.getItem(LAYOUT_KEY); } catch { return null; }
+    },
+    layoutSet: async (json) => {
+      try { localStorage.setItem(LAYOUT_KEY, json); } catch { /* storage blocked: the layout lasts until the page closes */ }
     },
   };
 }

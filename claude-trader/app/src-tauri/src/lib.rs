@@ -435,6 +435,18 @@ fn set_xmon_settings(settings: engine::xmon::XSettings, paths: tauri::State<AppP
     settings.save(&open_db(&paths)?)
 }
 
+// ---------------------------------------------------------------- dashboard layout (kept in SQLite, not in the window's storage)
+
+#[tauri::command]
+fn get_dashboard_layout(paths: tauri::State<AppPaths>) -> Result<Option<String>, String> {
+    Ok(engine::startup::layout_get(&open_db(&paths)?))
+}
+
+#[tauri::command]
+fn set_dashboard_layout(json: String, paths: tauri::State<AppPaths>) -> Result<(), String> {
+    engine::startup::layout_set(&open_db(&paths)?, &json)
+}
+
 /// Everything that needs the data folder: the Chrome extension copy, startup choices and the engine.
 /// Called at start, or after the first-run question was answered with the default folder.
 pub(crate) fn boot(handle: &tauri::AppHandle) {
@@ -541,6 +553,8 @@ pub fn run() {
             ext_open_pages,
             get_xmon_settings,
             set_xmon_settings,
+            get_dashboard_layout,
+            set_dashboard_layout,
             storage::get_storage,
             storage::storage_check,
             storage::storage_show_folder,

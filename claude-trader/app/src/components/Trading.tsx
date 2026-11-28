@@ -73,7 +73,7 @@ export function PositionChart({ engine }: { engine: EngineState }) {
   const sel = list.find((p) => p.id === pick) ?? list.find(isOpen) ?? list[0];
   const body = useMemo(() => (sel ? <Chart p={sel} /> : null), [sel]);
   return (
-    <section className="card span2">
+    <section className="card">
       <h3>
         <span>Position chart {sel && <ReplayTag on={sel.replay} />}</span>
         {list.length > 1 ? (
@@ -243,7 +243,7 @@ export function PerformanceCard({ engine }: { engine: EngineState }) {
     ["Trades per day", has ? m!.tradesPerDay.toFixed(1) : none],
   ];
   return (
-    <section className="card span2">
+    <section className="card">
       <h3>Performance <span className="hint">{m ? laneName(m.lane) : "all closed trades"}, net of all fees {engine.stats?.replay && <ReplayTag on />}</span></h3>
       {m?.halted && <div className="haltbar">Trading halted: {m.halted}. It needs a manual restart.</div>}
       {m?.paused && !m.halted && <div className="haltbar">Paused: the last 20 trades have a profit factor under 0.8.</div>}

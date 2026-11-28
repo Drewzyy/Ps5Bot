@@ -108,9 +108,37 @@ pub fn find_chrome() -> Option<PathBuf> {
     }
 }
 
+const LAYOUT_KEY: &str = "ui.dashboardLayout";
+const LAYOUT_MAX: usize = 16 * 1024;
+
+/// Dashboard layout (widget order, width, hidden), saved as JSON text from the app window. Display only: it never touches trading.
+pub fn layout_get(db: &Db) -> Option<String> {
+    db.kv_get(LAYOUT_KEY)
+}
+
+pub fn layout_set(db: &Db, json: &str) -> Result<(), String> {
+    if json.len() > LAYOUT_MAX {
+        return Err("The layout is too large to save.".into());
+    }
+    serde_json::from_str::<serde_json::Value>(json).map_err(|_| "The layout is not valid JSON.".to_string())?;
+    db.kv_set(LAYOUT_KEY, json);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_layout_round_trips_and_rejects_junk() {
+        let db = Db::open(":memory:").unwrap();
+        assert_eq!(layout_get(&db), None);
+        layout_set(&db, r#"{"v":1,"items":[]}"#).unwrap();
+        assert_eq!(layout_get(&db).as_deref(), Some(r#"{"v":1,"items":[]}"#));
+        assert!(layout_set(&db, "{oops").is_err());
+        assert!(layout_set(&db, &format!("\"{}\"", "x".repeat(20_000))).is_err());
+        assert_eq!(layout_get(&db).as_deref(), Some(r#"{"v":1,"items":[]}"#));
+    }
 
     #[test]
     fn defaults_open_chrome_and_pump_home_but_do_not_close_tabs() {

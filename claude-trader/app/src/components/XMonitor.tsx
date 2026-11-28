@@ -45,7 +45,7 @@ function CheckRow({ r }: { r: XCheckRow }) {
 export function XCommunityCard({ engine }: { engine: EngineState }) {
   const x = engine.xmon;
   return (
-    <section className="card span2" data-testid="x-community">
+    <section className="card" data-testid="x-community">
       <h3>X community <span className="hint">{x?.demo ? "DEMO data" : x ? x.statusLine : ""}</span></h3>
       {!x ? (
         <div className="empty">X Monitor starts after the engine does. It needs the Chrome extension and a spare X account (see Settings, X Monitor).</div>
@@ -80,7 +80,7 @@ export function XCommunityCard({ engine }: { engine: EngineState }) {
 export function ThesisCard({ engine }: { engine: EngineState }) {
   const x = engine.xmon;
   return (
-    <section className="card span2" data-testid="thesis">
+    <section className="card" data-testid="thesis">
       <h3>Thesis Finder <span className="hint">{x?.demo ? "DEMO data" : "stories from the last 3 hours"}</span></h3>
       {!x ? (
         <div className="empty">Stories appear when coins with an X link show up.</div>

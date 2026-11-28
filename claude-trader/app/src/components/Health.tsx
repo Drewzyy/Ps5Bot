@@ -87,7 +87,7 @@ function Bars({ rows, label }: { rows: { reason: string; count: number }[]; labe
 export function FunnelCard({ engine }: { engine: EngineState }) {
   const f = engine.funnel;
   return (
-    <section className="card span2" data-testid="funnel">
+    <section className="card" data-testid="funnel">
       <h3>Why no trades? <span className="hint">today{f?.demo ? " (DEMO data)" : ""}</span></h3>
       {!f ? (
         <div className="empty">Counts appear here a few seconds after the engine starts. They come from real coins, never made up.</div>

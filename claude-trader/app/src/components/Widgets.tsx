@@ -1,11 +1,7 @@
 import type { Config, RiskVerdict, WatchRow } from "../types";
 import type { EngineState } from "../useEngine";
-import { FeesCard, OpenPositions, PerformanceCard, PositionChart } from "./Trading";
-import { LearningCard } from "./Learning";
 import { SourceLink } from "./links";
 import { reasonLabel } from "../reasons";
-import { FunnelCard } from "./Health";
-import { XCommunityCard, ThesisCard } from "./XMonitor";
 
 const solscan = (mint: string) => `https://solscan.io/token/${mint}`;
 const shortMint = (m: string) => `${m.slice(0, 4)}..${m.slice(-4)}`;
@@ -34,9 +30,9 @@ function VerdictBadge({ v }: { v: RiskVerdict | null }) {
 
 const STATUS_TEXT: Record<WatchRow["status"], string> = { checking: "Checking", blocked: "Blocked", observing: "Watching", scored: "Scored", picked: "Picked" };
 
-function Watchlist({ rows, links }: { rows: WatchRow[]; links: EngineState["links"] }) {
+export function Watchlist({ rows, links }: { rows: WatchRow[]; links: EngineState["links"] }) {
   return (
-    <section className="card span2">
+    <section className="card">
       <h3>Watchlist <span className="hint">{rows.length} coins, newest first</span></h3>
       {rows.length === 0 ? (
         <Empty>No coins yet. Every coin the app looks at appears here, including the ones it skips and the reason why.</Empty>
@@ -73,7 +69,7 @@ function Watchlist({ rows, links }: { rows: WatchRow[]; links: EngineState["link
   );
 }
 
-function ShieldCard({ engine }: { engine: EngineState }) {
+export function ShieldCard({ engine }: { engine: EngineState }) {
   const s = engine.shield;
   const latest = engine.verdicts[0];
   const max = Math.max(1, ...(s?.byReason.map((r) => r.count) ?? [1]));
@@ -131,45 +127,23 @@ function ShieldCard({ engine }: { engine: EngineState }) {
   );
 }
 
-export default function Widgets({ config, openSettings, engine }: { config: Config; openSettings: () => void; engine: EngineState }) {
+export function SettingsSummary({ config, openSettings }: { config: Config; openSettings: () => void }) {
   return (
-    <div className="grid">
-      <FunnelCard engine={engine} />
-
-      <XCommunityCard engine={engine} />
-
-      <ThesisCard engine={engine} />
-
-      <Watchlist rows={engine.watchlist} links={engine.links} />
-
-      <OpenPositions engine={engine} config={config} />
-
-      <ShieldCard engine={engine} />
-
-      <PositionChart engine={engine} />
-
-      <LearningCard engine={engine} />
-
-      <FeesCard lane={engine.stats?.lanes[0]} />
-
-      <PerformanceCard engine={engine} />
-
-      <section className="card">
-        <h3>Settings <span className="hint">key values</span></h3>
-        <Rows
-          rows={[
-            ["Mode", config.mode],
-            ["Bankroll", `${config.paper.bankrollSol} SOL`],
-            ["Trade size", `${config.risk.minTradeSol} to ${config.risk.maxTradeSol} SOL`],
-            ["Hard stop", `${config.exits.hardStopPct}%`],
-            ["Max hold", `${config.exits.maxHoldSeconds / 60} minutes`],
-            ["Daily loss limit", `${config.risk.dailyLossLimitPct}%`],
-          ]}
-        />
-        <div style={{ marginTop: 12 }}>
-          <button className="btn" onClick={openSettings}>Open all settings</button>
-        </div>
-      </section>
-    </div>
+    <section className="card">
+      <h3>Settings <span className="hint">key values</span></h3>
+      <Rows
+        rows={[
+          ["Mode", config.mode],
+          ["Bankroll", `${config.paper.bankrollSol} SOL`],
+          ["Trade size", `${config.risk.minTradeSol} to ${config.risk.maxTradeSol} SOL`],
+          ["Hard stop", `${config.exits.hardStopPct}%`],
+          ["Max hold", `${config.exits.maxHoldSeconds / 60} minutes`],
+          ["Daily loss limit", `${config.risk.dailyLossLimitPct}%`],
+        ]}
+      />
+      <div style={{ marginTop: 12 }}>
+        <button className="btn" onClick={openSettings}>Open all settings</button>
+      </div>
+    </section>
   );
 }

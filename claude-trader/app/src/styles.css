@@ -117,6 +117,38 @@ h1, h2, h3, p { margin: 0; }
 .span2 { grid-column: span 2; }
 @media (max-width: 1000px) { .grid { grid-template-columns: 1fr; } .span2 { grid-column: auto; } }
 
+/* dashboard layout: two columns, half or full width; one column when narrow */
+.dash-bar { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.dash-help { color: var(--muted); font-size: 13px; margin-right: auto; }
+.dash-note { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 13px; color: var(--heading); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.dash-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
+.wcell { min-width: 0; display: flex; flex-direction: column; border-radius: 14px; }
+.wcell.full { grid-column: 1 / -1; }
+.wbody { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.wbody > .card { flex: 1; }
+@media (max-width: 1000px) { .dash-grid { grid-template-columns: 1fr; } .wcell.full { grid-column: auto; } }
+.dash-grid.editing .wcell { outline: 2px dashed var(--line-idle); outline-offset: 3px; }
+.dash-grid.editing .wbody { pointer-events: none; user-select: none; max-height: 340px; overflow: hidden; }
+.dash-grid.editing .wcell.dragging { opacity: .45; }
+.dash-grid.editing .wcell.drop { outline: 2px solid var(--brand); }
+.wedit { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; margin-bottom: 8px; }
+.whandle { cursor: grab; color: var(--muted); display: inline-flex; padding: 4px 6px; border-radius: 6px; }
+.whandle:hover { background: var(--surface-2); color: var(--heading); }
+.wname { color: var(--heading); font-size: 14px; margin-right: auto; }
+.wtools { display: inline-flex; align-items: center; gap: 6px; }
+.wbtn { border: 1px solid var(--line-idle); background: var(--card); color: var(--heading); border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600; }
+.wbtn:hover:not(:disabled) { background: var(--surface-2); }
+.wbtn:disabled { opacity: .4; cursor: default; }
+.wswitch { width: 38px; height: 22px; border-radius: 999px; border: 1px solid var(--line-idle); background: var(--surface-2); position: relative; padding: 0; }
+.wswitch i { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: left .12s; }
+.wswitch.on { background: var(--green); border-color: var(--green); }
+.wswitch.on i { left: 18px; background: var(--on-green); }
+.wedit button:focus-visible, .whandle:focus-visible, .dash-bar button:focus-visible, .dash-hidden button:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.dash-hidden { margin-bottom: 16px; }
+.dash-hidden-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.dash-hidden-row { display: inline-flex; align-items: center; gap: 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; font-size: 13px; color: var(--heading); }
+
 /* graph */
 .graph-wrap { position: relative; width: 100%; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow: hidden; }
 .stage { position: absolute; left: 0; top: 0; width: 1000px; height: 520px; transform-origin: 0 0; }

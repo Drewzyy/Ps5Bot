@@ -1,5 +1,12 @@
 # Claude Trader — STATUS
 
+## M3i: rearrangeable dashboard (display only, no trading change, live stays locked)
+- Dashboard has an Edit layout button. In edit mode every widget (agent graph, activity feed, Why no trades, X community, Thesis Finder, watchlist, open positions, Scam Shield, position chart, What it learned, fees, performance, settings summary) gets a drag handle (native HTML5 drag and drop, no new library), Up and Down buttons (keyboard, with a screen reader announcement), a Half/Full width button and a hide switch. Hidden widgets are listed in edit mode with Show. Done and Reset to default. Two-column grid, one column under 1000 px.
+- Logic is pure in `app/src/layout.ts` (merge of saved plus current widget list: unknown ids dropped, repeats and bad values fixed, new widgets inserted after their default predecessor; reset; hide/show; move; drag target). The top bar and kill switch are not widgets, so they cannot be moved or hidden.
+- Saved in SQLite kv `ui.dashboardLayout` through Tauri commands `get_dashboard_layout` and `set_dashboard_layout` (`engine::startup::layout_get/layout_set`, JSON and 16 KB checked). Browser and demo mode use localStorage inside try/catch. A failed save shows a short note.
+- Tests: `app/src/layout.test.ts` (11, added to the CI node test step), engine test `dashboard_layout_round_trips_and_rejects_junk`. Screenshots (DEMO, viewed): `docs/screenshots/layout-edit-{light,dark}.png`, `layout-edit-rearranged-{light,dark}.png`, `layout-done-{light,dark}.png`. Playwright run: drag, keyboard move, hide, width, reload persistence and 420 px width (no horizontal scroll) checked, 0 console errors.
+- Not verified: the Tauri commands on real Windows (compiled and unit tested only).
+
 ## M3h: everything on the D: drive (one data folder, installer folder page, move tool) (paper only, no keys, live stays locked)
 
 ### Installer (checked against the Tauri bundler's `installer.nsi`, dev branch, read 2026-11-28; NOT run on Windows)

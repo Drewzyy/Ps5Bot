@@ -89,7 +89,7 @@ export function LearningCard({ engine }: { engine: EngineState }) {
   const sp = L?.shadowProgress;
   const eff = L?.efficiency;
   return (
-    <section className="card span2" id="learning-card">
+    <section className="card" id="learning-card">
       <h3>
         <span>What it learned {L?.demo && <span className="demotag">DEMO DATA</span>}</span>
         <span className="hint">only from real recorded trades</span>

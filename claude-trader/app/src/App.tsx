@@ -4,9 +4,7 @@ import { useEngine } from "./useEngine";
 import type { Config } from "./types";
 import defaultConfig from "../../config.json";
 import TopBar from "./components/TopBar";
-import Graph from "./components/Graph";
-import Feed from "./components/Feed";
-import Widgets from "./components/Widgets";
+import Dashboard from "./components/Dashboard";
 import SettingsPage from "./components/SettingsPage";
 import KillUi, { KillBanner } from "./components/Kill";
 import { FeedWarningBar } from "./components/Health";
@@ -66,13 +64,7 @@ export default function App() {
       <KillUi ask={ask} close={() => setAsk(null)} killed={!!engine.kill?.killed} />
       <main className="page">
         {page === "dashboard" ? (
-          <>
-            <Graph engine={engine} config={config} openSettings={() => go("settings")} />
-            <div className="section-title">Activity</div>
-            <Feed items={engine.activity} />
-            <div className="section-title">Widgets</div>
-            <Widgets config={config} openSettings={() => go("settings")} engine={engine} />
-          </>
+          <Dashboard engine={engine} config={config} openSettings={() => go("settings")} />
         ) : (
           <SettingsPage config={config} engine={engine} onConfig={setConfig} replay={() => { go("dashboard"); setTour(true); }} />
         )}
