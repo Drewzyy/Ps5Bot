@@ -621,3 +621,16 @@ code.path { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; w
 table.plain { border-collapse: collapse; width: 100%; font-size: 13px; }
 table.plain td { padding: 4px 8px 4px 0; vertical-align: top; border-bottom: 1px solid var(--line); }
 table.plain td.num { white-space: nowrap; text-align: right; color: var(--muted); }
+
+/* Strategy Lab */
+.lab-table { overflow-x: auto; font-size: 12px; margin: 6px 0; }
+.lab-row { display: grid; grid-template-columns: minmax(130px, 1.6fr) repeat(8, minmax(64px, 1fr)) minmax(120px, 1.4fr); gap: 6px; padding: 4px 0; border-bottom: 1px solid var(--line); align-items: center; min-width: 900px; }
+.lab-head { color: var(--muted); font-weight: 600; }
+.lab-row .lab-pos { color: var(--green-dark); }
+.lab-row .lab-neg { color: var(--red); }
+.lab-tag { margin-left: 6px; }
+.lab-note { font-size: 12px; color: var(--muted); }
+.lab-err { color: var(--red); font-size: 13px; }
+.lab-progress { display: flex; gap: 8px; align-items: center; font-size: 12px; margin: 6px 0; }
+.lab-progress .bar { flex: 1; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
+.lab-progress .bar > div { height: 100%; background: var(--green); }

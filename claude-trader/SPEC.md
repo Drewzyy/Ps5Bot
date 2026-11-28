@@ -276,6 +276,26 @@ A second paper lane next to the dip lane (`sprint` in config.json, lane name `de
 - **Stats** are kept apart like the dip lane's (own risk state, positions, journal rows, JSONL).
 - Not built: trimming a position above 45% of equity (one position is 0.1 to 0.25 SOL of 10).
 
+## 6d. Strategy lanes and the Strategy Lab, PAPER ONLY (added 2026-11-28)
+Every lane is paper only: one paper executor, no signing code, and the live gate script still guards the tree. Each lane has its own entry, exits, stats, journal tag (`lane/<name>` in Obsidian), config under `strategies` with an i explanation, and an on/off switch. All lanes share the Scam Shield veto plus the rug and insider (creation block) gates. Momentum stays the baseline.
+
+| Lane | Entry | Exits | Source | Evidence level |
+|---|---|---|---|---|
+| momentum (baseline) | score >= bar at 60 s (sections 6, 6b) | 5 min rules | own design | none: the live lane is the measurement |
+| dip-40pct, deep-sprint | sections 6b, 6c | as there | earlier research | weak |
+| grad-confirm | progress = real SOL / 85 crosses 55% and holds >= 55% for 60 s, never below (entry - 20) or 30% | sell at 90% of graduation; protective exit if progress drops 20 points; 45 min max. Breaks the 5 minute rule on purpose | nathen-long/pumpfun-graduation-lab (GitHub, read only) | weak: self-reported backtest |
+| early-crowd | decided at 5 min age: >= 21 unique traders, < 20 other wallets in the creation block, < 50% of supply in block 0, creator reputation not bad, Telegram link a bonus | ladder +50% with 10% trail, +100% with 15% trail, -30% stop, 15 min max | mahad1z/memecoin-survival (GitHub, read only) | weak: survival study, not a trading result |
+| breakout | real SOL >= 20 and price 2% above its 60 slot (about 24 s) high | 10% trail, -12% stop, 10 min max | forum and video write-ups | anecdotal |
+| second-wave | ran >= 2x launch, gave back > 50% of peak, then net buy flow over 30 s > 1 SOL with >= 5 distinct buyers | 50% at +50%, 15% trail, -25% stop, 10 min max | Fajargh write-up, lopeprof-design and bayu-okto repos (read only) | weak: offline sims, self-reported, window dependent; one author says nothing was clearly positive |
+
+No third-party code was cloned or run; rules were re-implemented from the descriptions.
+
+Fill drift: every lane signal logs the price at 0 s, 1 s and 2.5 s (`fill_drift` table).
+
+Strategy Lab (dashboard widget plus Settings > Strategy Lab): "Run on recorded data" replays the recorded feed through every lane at 1 s and 2.5 s fill delays with fees and fail rates, in the background with progress. Leaderboard: trades, win rate, net P&L, average, profit factor, max drawdown, 95% bootstrap range of the mean return, the result at 2.5 s, and a verdict: "Promising (CI above 0)", "Losing", "Unclear (CI includes 0)", "Not enough trades" (under 30). Replay is an upper bound because the network checks are skipped; the screen says so. A live paper leaderboard shows every lane. Auto-pause: a lane whose range upper bound is below 0 after >= 30 closed trades stops new entries (momentum excluded by default). Results are written to Obsidian `Lessons/<day> strategy lab.md`.
+
+Scored-coin features: second-wave, breakout and smart-wallet features are logged on every scored coin, with the five score parts.
+
 ## 7. Scam Shield
 
 - Check order: cheap no-RPC checks first, chain checks just before buying. Each check has a 2 s budget and a `required` flag; a required check that times out or is undecided blocks the token.

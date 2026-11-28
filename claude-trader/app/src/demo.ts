@@ -206,5 +206,31 @@ export function demoEvents(): EngineEvent[] {
     bestBlockedBy: [{ reason: "Not enough SOL in the curve", count: 5 }, { reason: "Too few buyers in the last 30 s", count: 3 }, { reason: "Buy/sell ratio too low", count: 2 }],
     picked: 1, bought: 1, rugFallbackPassed: 12, rugFallbackBlocked: 6,
   });
+  // Strategy Lab and the live lane leaderboard: DEMO numbers only.
+  const bd = (trades: number, wins: number, net: number, lo: number | null, hi: number | null, pf: number | null, dd: number, verdict: "promising" | "losing" | "unclear" | "not-enough", verdictText: string) => ({
+    trades, wins, winRatePct: trades ? (wins / trades) * 100 : 0, netPnlSol: net, avgPnlSol: trades ? net / trades : 0, meanRetPct: trades ? (net / trades / 0.1) * 100 : 0,
+    ciLowPct: lo, ciHighPct: hi, profitFactor: pf, maxDrawdownSol: dd, verdict, verdictText,
+  });
+  const NE = "Not enough trades";
+  const labLanes = [
+    { lane: "momentum", name: "Momentum (baseline) (DEMO)", b: bd(41, 15, -0.212, -9.8, 1.2, 0.71, 0.33, "losing", "Losing"), s: bd(39, 13, -0.301, -11.0, -0.4, 0.6, 0.41, "losing", "Losing") },
+    { lane: "dip-40pct", name: "Dip variant (DEMO)", b: bd(12, 5, 0.034, null, null, 1.1, 0.09, "not-enough", NE), s: bd(12, 4, -0.01, null, null, 0.97, 0.1, "not-enough", NE) },
+    { lane: "deep-sprint", name: "Deep sprint (DEMO)", b: bd(7, 3, -0.05, null, null, 0.8, 0.07, "not-enough", NE), s: bd(7, 2, -0.08, null, null, 0.7, 0.09, "not-enough", NE) },
+    { lane: "grad-confirm", name: "Graduation confirm (DEMO)", b: bd(34, 19, 0.388, 0.6, 19.4, 1.62, 0.18, "promising", "Promising (CI above 0)"), s: bd(33, 17, 0.221, -2.1, 15.0, 1.31, 0.22, "unclear", "Unclear (CI includes 0)") },
+    { lane: "early-crowd", name: "Early crowd (DEMO)", b: bd(52, 18, -0.41, -14.2, -0.9, 0.62, 0.55, "losing", "Losing"), s: bd(50, 16, -0.52, -15.9, -2.0, 0.55, 0.61, "losing", "Losing") },
+    { lane: "breakout", name: "Breakout (DEMO)", b: bd(63, 27, 0.051, -3.4, 4.9, 1.04, 0.29, "unclear", "Unclear (CI includes 0)"), s: bd(61, 24, -0.12, -5.1, 2.8, 0.9, 0.35, "unclear", "Unclear (CI includes 0)") },
+    { lane: "second-wave", name: "Second wave (DEMO)", b: bd(22, 9, -0.07, null, null, 0.88, 0.14, "not-enough", NE), s: bd(21, 8, -0.11, null, null, 0.8, 0.16, "not-enough", NE) },
+  ];
+  ev.push({
+    type: "lab", running: false, cancelled: false, startedMs: NOW - 90_000, finishedMs: NOW - 10_000, progressPct: 100, stage: "done", error: "",
+    daysAsked: 0, range: "DEMO data, 2026-11-21 to 2026-11-28", files: 8, launches: 41210, coinsWithTrades: 18842, gaps: 3, minTrades: 30, buyFailPct: 10, sellFailPct: 15,
+    lanes: labLanes.map((l) => ({ lane: l.lane, name: l.name, delayMs: 1000, board: l.b, slowDelayMs: 2500, slow: l.s, coins: 18842, rejected: 18000, skippedGap: 4, skippedOther: 1, failedBuys: 3, driftSignals: l.b.trades, drift1sPct: 1.8, drift25sPct: 4.1, holdoutOk: l.lane === "grad-confirm", holdoutNote: l.lane === "grad-confirm" ? "held up (DEMO)" : "not tested (DEMO)" })),
+    scoreCheck: { coins: 18842, silentCoins: 14100, medianTrades: 2, medianWallets: 2, meanScore: 31, p90Score: 52, maxScore: 94, minScore: 0, reachBarPct: 0.4, parts: [9.1, 4.2, 6.3, 5.0, 6.4], partNames: ["Buy/sell ratio", "Buyers", "Price change", "Volume slope", "Wallets"], blockers: [{ label: "Too few buyers in the last 30 s (DEMO)", count: 9120 }], coinsWith5Buyers: 1900 },
+    limits: "Backtests skip the checks that need the network (RugCheck, X, the funder chain, holders, metadata), so the real bot would take fewer of these trades. Treat every number here as an upper bound.",
+  });
+  ev.push({
+    type: "lanes", ts: NOW, minTrades: 30,
+    lanes: labLanes.map((l) => ({ lane: l.lane, name: l.name, on: l.lane !== "deep-sprint", paused: l.lane === "early-crowd" ? "Paused by itself: the 95% range is below 0 after 52 trades (DEMO)" : "", open: l.lane === "breakout" ? 1 : 0, board: bd(Math.floor(l.b.trades / 3), Math.floor(l.b.wins / 3), l.b.netPnlSol / 3, null, null, l.b.profitFactor, l.b.maxDrawdownSol / 2, "not-enough", NE), driftSignals: 5, drift1sPct: 1.5, drift25sPct: 3.9, switchable: true })),
+  });
   return ev;
 }

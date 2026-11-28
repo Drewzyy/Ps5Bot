@@ -18,6 +18,7 @@ import { ProgressBar, stageText, ACTIVE, FALLBACK_URL } from "./UpdateUi";
 import Connectors from "./Connectors";
 import { XMonitorSettings } from "./XMonitor";
 import { StorageSection } from "./Storage";
+import { LabSettings } from "./Lab";
 
 function show(v: unknown): string {
   if (typeof v === "boolean") return v ? "On" : "Off";
@@ -104,6 +105,7 @@ const GROUPS: { id: string; title: string; keys: string[]; blurb: string }[] = [
   { id: "risk", title: "Risk", keys: ["mode", "paper", "risk"], blurb: "Pretend wallet and hard limits that protect your money. The learning feature can never raise trade size or loosen these." },
   { id: "fees", title: "Fees", keys: ["fees"], blurb: "The costs the app expects to pay on each trade." },
   { id: "fill", title: "Paper fill realism", keys: ["paperFill"], blurb: "Makes pretend trades behave like real ones, including failures." },
+  { id: "strategies", title: "Strategy lanes", keys: ["strategies"], blurb: "The extra paper lanes. Each has its own entry and exits, and all share the Scam Shield veto and the rug and insider gates. Paper only." },
   { id: "learning", title: "Learning", keys: ["learning"], blurb: "How often the app reviews its closed trades, and how long it tests a change before using it." },
 ];
 
@@ -703,6 +705,9 @@ export default function SettingsPage({ config, engine, onConfig, replay }: { con
           </Section>
         );
       })}
+      <Section id="lab" title="Strategy Lab" summary="Replay every lane on your recorded data" open={isOpen("lab")} toggle={() => toggle("lab")}>
+        <LabSettings engine={engine} />
+      </Section>
       <Section id="connections" title="Connections" summary="Helius key and data health" open={isOpen("connections")} toggle={() => toggle("connections")}>
         <p className="acc-blurb">Outside services the app talks to. The key is kept in your computer's secure storage, never in config.json, logs or git.</p>
         <Connections engine={engine} />

@@ -638,6 +638,27 @@ pub fn wash_volume_rule(trades: &[Trade], now_ms: i64) -> CheckResult {
     CheckResult::pass(name, format!("{} distinct buyers in 60 s; top 3 wallets make {share:.0}% of trades.", buyers.len()))
 }
 
+/// Wash volume for the slow strategy lanes (SPEC 6d), which enter minutes after launch: the 60 s test above (15 distinct buyers in
+/// the last minute) fits the momentum lane's moment and would block every slow entry. Here the three busiest wallets must make
+/// under 40% of ALL the coin's trades, judged once there are at least 20 trades.
+pub fn wash_share_rule(trades: &[Trade]) -> CheckResult {
+    let name = "wash_volume";
+    if trades.len() < 20 {
+        return CheckResult::pass(name, format!("{} trades so far: too few to judge the top-3 share.", trades.len()));
+    }
+    let mut per: HashMap<&str, usize> = HashMap::new();
+    for t in trades {
+        *per.entry(t.user.as_str()).or_default() += 1;
+    }
+    let mut counts: Vec<usize> = per.values().copied().collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    let share = counts.iter().take(3).sum::<usize>() as f64 / trades.len() as f64 * 100.0;
+    if share >= 40.0 {
+        return CheckResult::block(name, "WASH_VOLUME", format!("Top 3 wallets make {share:.0}% of all trades (limit 40%)."));
+    }
+    CheckResult::pass(name, format!("Top 3 wallets make {share:.0}% of {} trades.", trades.len()))
+}
+
 // ---------------------------------------------------------------- 7. chase risk (SPEC 11b #7)
 
 /// No entry if the price at decision time is already more than 3x the launch price [est]. Not tied to the age:

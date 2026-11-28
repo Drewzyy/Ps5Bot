@@ -406,6 +406,39 @@ pub fn features(trades: &[Trade], c: &CoinInfo, now_ms: i64, b: &Breakout) -> La
     }
 }
 
+/// Scripted markets (real curve math) shared by the backtest tests and the live watcher tests.
+#[cfg(test)]
+pub mod testmarkets {
+    use crate::replay::Sim;
+
+    /// 30 different wallets push the real SOL reserve to about 48 SOL (56% of graduation) by 95 s.
+    pub fn climb_to_55(s: &mut Sim) {
+        for i in 0..30 {
+            s.trade(5.0 + i as f64 * 3.0, &format!("g{i:02}"), true, 1.6);
+        }
+    }
+
+    /// 25 different wallets trade in the first 5 minutes, 1 SOL each, about every 11 seconds.
+    pub fn crowd_5min(s: &mut Sim) {
+        for i in 0..25 {
+            s.trade(8.0 + i as f64 * 11.5, &format!("c{i:02}"), true, 1.0);
+        }
+    }
+
+    /// Ran to about 4x its launch price, fell back to about 1.1x (70% under the peak), and `returning` buyers come back.
+    pub fn second_wave_market(s: &mut Sim, returning: usize) {
+        for i in 0..10 {
+            s.trade(5.0 + i as f64 * 3.0, &format!("a{i:02}"), true, 3.0);
+        }
+        for i in 0..10 {
+            s.trade(40.0 + i as f64 * 5.0, &format!("d{i:02}"), false, 2.7);
+        }
+        for i in 0..returning {
+            s.trade(110.0 + i as f64 * 4.0, &format!("n{i:02}"), true, 0.6);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

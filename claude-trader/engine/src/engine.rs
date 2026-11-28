@@ -989,7 +989,8 @@ async fn sprint_watch_with(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: ChainF
 /// and non-SOL coins), RugCheck or the on-chain fallback, and X Monitor. Each lane enters at most once per coin; every lane that
 /// finishes without entering leaves one decision row (stage `lane:<name>`) with its reason.
 async fn strategy_watch(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, facts: ChainFacts) {
-    strategy_watch_with(ctx, t, t0, facts, 1000).await;
+    let budget = (t0 + (ctx.cfg.strategies.watch_max_minutes as i64 + 1) * 60_000 - now_ms()).max(1000);
+    strategy_watch_with(ctx, t, t0, facts, 1000, budget).await;
 }
 
 fn creator_reputation(ctx: &Ctx, creator: &str) -> Option<String> {
@@ -1003,18 +1004,19 @@ fn creator_reputation(ctx: &Ctx, creator: &str) -> Option<String> {
     None
 }
 
-async fn strategy_watch_with(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: ChainFacts, tick_ms: u64) {
+async fn strategy_watch_with(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: ChainFacts, tick_ms: u64, budget_ms: i64) {
     let st = ctx.cfg.strategies.clone();
     let styles = st.styles();
     ctx.trader.hold_feed(&t.mint, &t.bonding_curve_key);
     let launch_price = if t.v_tokens_in_bonding_curve > 0.0 { t.v_sol_in_bonding_curve / t.v_tokens_in_bonding_curve } else { 0.0 };
     let has_telegram = !facts.links.telegram.is_empty();
+    let started = now_ms();
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut closest: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     loop {
         tokio::time::sleep(Duration::from_millis(tick_ms)).await;
         let now = now_ms();
-        if ctx.trader.is_killed() || ctx.trader.is_updating() || now - t0 > (st.watch_max_minutes as i64 + 1) * 60_000 {
+        if ctx.trader.is_killed() || ctx.trader.is_updating() || now - started >= budget_ms {
             break;
         }
         if ctx.mon.no_buys() {
@@ -1095,7 +1097,7 @@ async fn shared_veto(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &mut Chain
     if grade.blocks() {
         return Err(format!("Scam Shield pre-buy: {}", grade.code));
     }
-    let d = decide(ctx.shield.pre_buy(trades, facts).into_iter().collect());
+    let d = decide(ctx.shield.pre_buy_lane(trades, facts).into_iter().collect());
     if let Some(b) = &d.block {
         return Err(format!("Scam Shield pre-buy: {}", b.code));
     }
@@ -1661,6 +1663,231 @@ mod tests {
         facts.create_slot = Some(1000);
         sprint_watch_with(ctx.clone(), t.clone(), now_ms(), facts, 20, 600).await;
         assert_eq!(lane_positions(&ctx, "deep-sprint"), 0, "Scam Shield has the last word");
+    }
+
+    // ---------------------------------------------------------------- strategy lanes, live watcher (SPEC 6d)
+
+    /// Put a scripted market into the trade store as if it had been traded live: the coin is `age_secs` old now.
+    fn seed_market(ctx: &Ctx, t: &FeedMsg, age_secs: i64, build: impl FnOnce(&mut crate::replay::Sim)) -> i64 {
+        let t0 = now_ms() - age_secs * 1000;
+        let mut sim = crate::replay::Sim::new(&t.mint);
+        build(&mut sim);
+        sim.out.sort_by_key(|e| e.0);
+        ctx.trader.hold_feed(&t.mint, &t.bonding_curve_key);
+        for (i, (o, tr)) in sim.out.iter().enumerate() {
+            ctx.trader.feed.store.add(Trade { recv_ms: t0 + o, slot: 1002 + (*o / 400) as u64 + i as u64, signature: format!("lane-{i}"), ..tr.clone() });
+        }
+        t0
+    }
+
+    fn lane_rows(ctx: &Ctx, mint: &str, lane: &str) -> Vec<(String, String, String)> {
+        decisions_of(ctx, mint, &format!("lane:{lane}"))
+    }
+
+    fn lane_facts(ctx: &Ctx, t: &FeedMsg) -> ChainFacts {
+        let mut f = clean_facts(ctx, t);
+        f.create_slot = Some(999);
+        f
+    }
+
+    use crate::strategies::testmarkets::{climb_to_55, crowd_5min, second_wave_market};
+
+    #[tokio::test]
+    async fn grad_confirm_buys_in_its_own_lane_only_after_the_hold_and_the_shared_veto_passes() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_market(&ctx, &t, 170, |s| {
+            climb_to_55(s);
+            for i in 0..14 {
+                s.trade(100.0 + i as f64 * 6.0, &format!("h{i:02}"), true, 0.25);
+            }
+        });
+        strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "grad-confirm"), 1, "{:?}", lane_rows(&ctx, &t.mint, "grad-confirm"));
+        for other in ["momentum", "early-crowd", "breakout", "second-wave", "deep-sprint", "dip-40pct"] {
+            assert_eq!(lane_positions(&ctx, other), 0, "{other} stays out of it");
+        }
+        let rows = lane_rows(&ctx, &t.mint, "grad-confirm");
+        assert_eq!((rows[0].0.as_str(), rows[0].2.contains("held above 55%")), ("pass", true), "{rows:?}");
+        // its own exits: progress-based stop, 45 minute hold, no percent ladder
+        let c = ctx.trader.lane_cfg("grad-confirm");
+        assert_eq!(c.exits.max_hold_seconds, 2700);
+        assert!((c.exits.reserve_stops.unwrap().below_entry_sol - 17.0).abs() < 1e-9, "20 points of 85 SOL");
+        // the fill drift of this signal is in the log
+        assert_eq!(ctx.db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM fill_drift WHERE lane='grad-confirm'", [], |r| r.get::<_, i64>(0)).unwrap()), 1);
+        // the closing row of the other lanes says why they did not enter
+        assert!(lane_rows(&ctx, &t.mint, "early-crowd")[0].2.contains("Not entered"));
+    }
+
+    #[tokio::test]
+    async fn a_lane_that_is_switched_off_or_paused_never_enters_and_a_dead_feed_enters_nothing() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_market(&ctx, &t, 170, |s| {
+            climb_to_55(s);
+            for i in 0..14 {
+                s.trade(100.0 + i as f64 * 6.0, &format!("h{i:02}"), true, 0.25);
+            }
+        });
+        ctx.trader.set_lane_enabled("grad-confirm", false).unwrap();
+        strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "grad-confirm"), 0, "switched off");
+        // the same coin, lane back on but paused by the auto-pause
+        ctx.trader.set_lane_enabled("grad-confirm", true).unwrap();
+        ctx.trader.pause_lane("grad-confirm", "test pause");
+        strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "grad-confirm"), 0, "paused");
+        // even a direct entry attempt is refused (the last line of defence is in try_enter)
+        let pick = Pick { mint: t.mint.clone(), symbol: "X".into(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features: EntryFeatures::default(), size_factor: 1.0 };
+        assert_eq!(ctx.trader.try_enter("grad-confirm", &pick).await.unwrap_err(), "LANE_PAUSED");
+        ctx.trader.resume_lane("grad-confirm");
+        ctx.trader.set_lane_enabled("grad-confirm", false).unwrap();
+        assert_eq!(ctx.trader.try_enter("grad-confirm", &pick).await.unwrap_err(), "LANE_OFF");
+        // the feed is down: nothing is judged and nothing is bought (the watch times out without entering)
+        let ctx2 = test_ctx(good_report(), false);
+        let t2 = create();
+        let t02 = seed_market(&ctx2, &t2, 170, |s| {
+            climb_to_55(s);
+            for i in 0..14 {
+                s.trade(100.0 + i as f64 * 6.0, &format!("h{i:02}"), true, 0.25);
+            }
+        });
+        ctx2.mon.last_msg_ms.store(1, Ordering::Relaxed);
+        ctx2.mon.connected.store(false, Ordering::Relaxed);
+        ctx2.mon.down_since_ms.store(now_ms() - 6000, Ordering::Relaxed);
+        let c3 = ctx2.clone();
+        let fut = strategy_watch_with(c3, t2.clone(), t02, lane_facts(&ctx2, &t2), 20, 100_000);
+        let _ = tokio::time::timeout(Duration::from_millis(300), fut).await;
+        assert_eq!(lane_positions(&ctx2, "grad-confirm"), 0, "no entries while the feed is down");
+    }
+
+    #[tokio::test]
+    async fn the_shared_scam_shield_veto_stops_every_strategy_lane_even_when_its_own_rules_say_enter() {
+        let danger = serde_json::json!({"rugged": false, "creator": "c", "token": {"supply": 1.0e15}, "topHolders": [], "risks": [{"name": "Freeze Authority still enabled", "level": "danger"}], "fileMeta": {"image": "i"}});
+        let ctx = test_ctx(vec![Ok(Some(danger))], false);
+        let t = create();
+        let t0 = seed_market(&ctx, &t, 170, |s| {
+            climb_to_55(s);
+            for i in 0..14 {
+                s.trade(100.0 + i as f64 * 6.0, &format!("h{i:02}"), true, 0.25);
+            }
+        });
+        strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "grad-confirm"), 0);
+        let rows = lane_rows(&ctx, &t.mint, "grad-confirm");
+        assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), ("block", "LANE_VETO"), "{rows:?}");
+        assert!(rows[0].2.contains("RugCheck"), "{}", rows[0].2);
+        // a launch-slot whale (the S12 insider gate) blocks it too
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_market(&ctx, &t, 170, |s| {
+            climb_to_55(s);
+            for i in 0..14 {
+                s.trade(100.0 + i as f64 * 6.0, &format!("h{i:02}"), true, 0.25);
+            }
+        });
+        let mut facts = lane_facts(&ctx, &t);
+        facts.launch_trades = launch_buys(1, 400.0, 999, "whale");
+        strategy_watch_with(ctx.clone(), t.clone(), t0, facts, 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "grad-confirm"), 0, "the creation-block insider gate");
+        assert!(lane_rows(&ctx, &t.mint, "grad-confirm")[0].2.contains("launch-grade") || lane_rows(&ctx, &t.mint, "grad-confirm")[0].2.to_lowercase().contains("pre-buy"), "{:?}", lane_rows(&ctx, &t.mint, "grad-confirm"));
+        // a creator on the blacklist: early crowd refuses on reputation
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        ctx.db.blacklist_creator(&t.trader_public_key, "rugged before", now_ms());
+        let t0 = seed_market(&ctx, &t, 301, crowd_5min);
+        strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "early-crowd"), 0);
+        assert!(lane_rows(&ctx, &t.mint, "early-crowd")[0].2.contains("reputation"), "{:?}", lane_rows(&ctx, &t.mint, "early-crowd"));
+    }
+
+    #[tokio::test]
+    async fn early_crowd_enters_with_21_traders_at_5_minutes_and_not_with_20() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_market(&ctx, &t, 301, crowd_5min);
+        strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "early-crowd"), 1, "{:?}", lane_rows(&ctx, &t.mint, "early-crowd"));
+        let c = ctx.trader.lane_cfg("early-crowd");
+        assert_eq!((c.exits.hard_stop_pct, c.exits.max_hold_seconds, c.exits.ladder_trails.len()), (-30.0, 900, 2));
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_market(&ctx, &t, 301, |s| {
+            for i in 0..20 {
+                s.trade(8.0 + i as f64 * 14.0, &format!("c{i:02}"), true, 1.0);
+            }
+        });
+        strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "early-crowd"), 0);
+        let rows = lane_rows(&ctx, &t.mint, "early-crowd");
+        assert!(rows[0].2.contains("20 traders") && rows[0].2.contains("needs 21"), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn breakout_and_second_wave_enter_through_the_live_watcher() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_market(&ctx, &t, 85, |s| {
+            for i in 0..80 {
+                s.trade(5.0 + i as f64, &format!("a{i:02}"), true, 0.4);
+            }
+            s.trade(84.5, "jump", true, 3.0);
+        });
+        strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "breakout"), 1, "{:?}", lane_rows(&ctx, &t.mint, "breakout"));
+        assert_eq!(ctx.trader.lane_cfg("breakout").exits.trailing_stop_pct, 10.0);
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_market(&ctx, &t, 140, |s| second_wave_market(s, 6));
+        strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+        assert_eq!(lane_positions(&ctx, "second-wave"), 1, "{:?}", lane_rows(&ctx, &t.mint, "second-wave"));
+        let c = ctx.trader.lane_cfg("second-wave");
+        assert_eq!((c.exits.tranches.len(), c.exits.tranches[0].at_pct, c.exits.tranches[0].sell_pct, c.exits.trailing_stop_pct, c.exits.hard_stop_pct), (1, 50.0, 50.0, 15.0, -25.0));
+    }
+
+    #[tokio::test]
+    async fn the_score_row_lists_the_five_parts_and_every_scored_coin_gets_the_lane_features() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        seed_busy_coin(&ctx, &t);
+        let facts = clean_facts(&ctx, &t);
+        observe_and_trade(ctx.clone(), t.clone(), now_ms() - 61_000, facts).await;
+        let obs = decisions_of(&ctx, &t.mint, "observation");
+        assert!(obs[0].2.contains("Parts: buy/sell ratio") && obs[0].2.contains("wallets") && obs[0].2.contains("Wallets 16"), "{}", obs[0].2);
+        let f = decisions_of(&ctx, &t.mint, "lane-features");
+        assert_eq!(f.len(), 1, "one features row per scored coin");
+        let j: serde_json::Value = serde_json::from_str(&f[0].2).unwrap();
+        for k in ["peakMultiple", "givebackPct", "netFlow30sSol", "priceVsHighPct", "highWindowTrades", "tradersSoFar", "block0Wallets", "smartWallets"] {
+            assert!(j.get(k).is_some(), "{k} missing in {j}");
+        }
+        assert!(j["smartWallets"].is_null(), "no wallet list exists, so nothing is claimed");
+        // these rows are not Scam Shield checks and do not change today's counts
+        let (checked, ..) = ctx.db.summary(0);
+        let with_rows = ctx.db.with_conn(|c| c.query_row("SELECT COUNT(DISTINCT mint) FROM decisions WHERE stage NOT IN ('observation','x-monitor','sprint','funder') AND stage NOT LIKE 'lane%'", [], |r| r.get::<_, i64>(0)).unwrap()) as u32;
+        assert_eq!(checked, with_rows);
+    }
+
+    #[test]
+    fn no_lane_can_trade_live_there_is_one_paper_executor_and_no_signing_code_in_the_new_files() {
+        // even a config that says "live" gets the paper executor: there is no live executor in this build
+        let mut cfg = Config::from_json(include_str!("../../config.json")).unwrap();
+        cfg.mode = crate::config::Mode::Live;
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let t = Trader::new(cfg.clone(), db, Hub::new(), TradeFeed::offline(), None, 150.0, std::env::temp_dir(), true);
+        assert_eq!(t.exec.name(), "paper");
+        for l in ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave"] {
+            assert!(t.lane(l).is_some(), "{l}");
+        }
+        // the new lanes never reach a live path: no `live` module exists, and the files the lanes live in hold none of the gate's patterns
+        assert!(!std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/live")).exists());
+        for f in ["strategies.rs", "lab.rs", "leaderboard.rs"] {
+            let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(f)).unwrap();
+            // the patterns are built from pieces so this test file does not itself trip the live gate script
+            for (a, b) in [("send", "Transaction"), ("send", "_transaction"), ("sendRaw", "Transaction"), ("Key", "pair"), ("trade", "-local"), ("sign", "Transaction"), ("sign", "_transaction")] {
+                let pat = format!("{a}{b}");
+                assert!(!src.contains(&pat), "{f} must not hold {pat}");
+            }
+        }
     }
 
     #[test]

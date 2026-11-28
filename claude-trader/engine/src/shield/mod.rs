@@ -516,6 +516,19 @@ impl Shield {
         v
     }
 
+    /// Pre-buy checks for the slow strategy lanes (SPEC 6d): the same bundle and coin-type rules as `pre_buy`, with the wash test judged over the
+    /// coin's whole life instead of the last 60 s (a coin 5 or 30 minutes old is not expected to have 15 buyers in the last minute).
+    pub fn pre_buy_lane(&self, trades: &[Trade], facts: &ChainFacts) -> Vec<CheckResult> {
+        let now = now_ms();
+        let slot_txs: Vec<SlotTx> = trades.iter().map(|x| SlotTx { slot: x.slot, payer: x.user.clone(), recv_ms: x.recv_ms }).collect();
+        let ex = if self.cfg.filters.exclude_curve_and_pool_accounts { facts.excluded.clone() } else { HashSet::new() };
+        let sigs: Vec<String> = trades.iter().map(|x| x.signature.clone()).collect();
+        let hit = bundle_rules(&slot_txs, &[], &ex, now).filter(|h| h.code != "BUNDLE_SUPPLY");
+        let mut v = vec![bundle_check(hit, self.cfg.filters.reject_bundle, &sigs), crate::shield::rules::wash_share_rule(trades)];
+        v.extend(curve_type_rules(trades.iter().any(|t| t.mayhem), trades.iter().any(|t| t.non_sol_quote)));
+        v
+    }
+
     /// Momentum-lane only pre-buy checks (the dip-40pct variant waits for a dip and has its own logic):
     /// chase risk (price now more than 3x launch) and falling knife (more than 40% below the window's peak).
     pub fn pre_buy_momentum(&self, t: &FeedMsg, now_mcap_sol: f64, peak_mcap_sol: f64) -> Vec<CheckResult> {

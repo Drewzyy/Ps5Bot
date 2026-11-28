@@ -58,6 +58,8 @@ export type EngineEvent =
   | ({ type: "extension"; ts: number } & ExtensionStatus)
   | ({ type: "feed-health" } & FeedHealth)
   | ({ type: "funnel" } & Funnel)
+  | ({ type: "lab" } & LabView)
+  | ({ type: "lanes" } & LanesView)
   | ({ type: "x-monitor" } & XMonitorView);
 
 /** Mirrors engine/src/xmon/mod.rs XMonitorView: X Monitor and Thesis Finder. */
@@ -603,4 +605,99 @@ export interface ConnStatus {
   events: NotifyEvents;
   lastError: string;
   lastOkMs: number;
+}
+
+// ------------------------------------------------------------------ Strategy Lab (SPEC 6d)
+
+export type BoardVerdict = "promising" | "losing" | "unclear" | "not-enough";
+
+export interface Board {
+  trades: number;
+  wins: number;
+  winRatePct: number;
+  netPnlSol: number;
+  avgPnlSol: number;
+  meanRetPct: number;
+  ciLowPct: number | null;
+  ciHighPct: number | null;
+  profitFactor: number | null;
+  maxDrawdownSol: number;
+  verdict: BoardVerdict;
+  verdictText: string;
+}
+
+export interface LabLane {
+  lane: string;
+  name: string;
+  delayMs: number;
+  board: Board;
+  slowDelayMs: number;
+  slow: Board;
+  coins: number;
+  rejected: number;
+  skippedGap: number;
+  skippedOther: number;
+  failedBuys: number;
+  driftSignals: number;
+  drift1sPct: number;
+  drift25sPct: number;
+  holdoutOk: boolean;
+  holdoutNote: string;
+}
+
+export interface ScoreCheck {
+  coins: number;
+  silentCoins: number;
+  medianTrades: number;
+  medianWallets: number;
+  meanScore: number;
+  p90Score: number;
+  maxScore: number;
+  minScore: number;
+  reachBarPct: number;
+  parts: number[];
+  partNames: string[];
+  blockers: { label: string; count: number }[];
+  coinsWith5Buyers: number;
+}
+
+export interface LabView {
+  running: boolean;
+  cancelled: boolean;
+  startedMs: number;
+  finishedMs: number;
+  progressPct: number;
+  stage: string;
+  error: string;
+  daysAsked: number;
+  range: string;
+  files: number;
+  launches: number;
+  coinsWithTrades: number;
+  gaps: number;
+  minTrades: number;
+  buyFailPct: number;
+  sellFailPct: number;
+  lanes: LabLane[];
+  scoreCheck: ScoreCheck | null;
+  limits: string;
+}
+
+export interface LaneLive {
+  lane: string;
+  name: string;
+  on: boolean;
+  paused: string;
+  open: number;
+  board: Board;
+  driftSignals: number;
+  drift1sPct: number;
+  drift25sPct: number;
+  switchable: boolean;
+}
+
+export interface LanesView {
+  ts: number;
+  minTrades: number;
+  lanes: LaneLive[];
 }

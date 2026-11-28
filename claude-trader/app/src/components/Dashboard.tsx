@@ -9,6 +9,8 @@ import { Watchlist, ShieldCard, SettingsSummary } from "./Widgets";
 import { FeesCard, OpenPositions, PerformanceCard, PositionChart } from "./Trading";
 import { LearningCard } from "./Learning";
 import { FunnelCard } from "./Health";
+import { LabCard } from "./Lab";
+import { openSection } from "../nav";
 import { XCommunityCard, ThesisCard } from "./XMonitor";
 
 const label = (id: string) => WIDGETS.find((w) => w.id === id)?.label ?? id;
@@ -46,6 +48,7 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
       case "shield": return <ShieldCard engine={engine} />;
       case "chart": return <PositionChart engine={engine} />;
       case "learning": return <LearningCard engine={engine} />;
+      case "lab": return <LabCard engine={engine} openSettings={() => openSection("lab")} />;
       case "fees": return <FeesCard lane={engine.stats?.lanes[0]} />;
       case "performance": return <PerformanceCard engine={engine} />;
       case "settings": return <SettingsSummary config={config} openSettings={openSettings} />;

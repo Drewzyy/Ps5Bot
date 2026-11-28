@@ -174,6 +174,16 @@ fn trade_rules(cfg: &Config, trades: &[Trade], now_ms: i64, momentum: Option<(f6
     results.iter().filter(|r| r.blocks()).map(|r| r.code.clone()).collect()
 }
 
+/// `trade_rules` for the slow strategy lanes: the same bundle and coin-type rules, with the wash test over the coin's whole life.
+fn lane_trade_rules(cfg: &Config, trades: &[Trade], now_ms: i64) -> Vec<String> {
+    let slot_txs: Vec<SlotTx> = trades.iter().map(|x| SlotTx { slot: x.slot, payer: x.user.clone(), recv_ms: x.recv_ms }).collect();
+    let sigs: Vec<String> = trades.iter().map(|x| x.signature.clone()).collect();
+    let hit = rules::bundle_rules(&slot_txs, &[], &HashSet::new(), now_ms).filter(|h| h.code != "BUNDLE_SUPPLY");
+    let mut results = vec![rules::bundle_check(hit, cfg.filters.reject_bundle, &sigs), rules::wash_share_rule(trades)];
+    results.extend(rules::curve_type_rules(trades.iter().any(|t| t.mayhem), trades.iter().any(|t| t.non_sol_quote)));
+    results.iter().filter(|r| r.blocks()).map(|r| r.code.clone()).collect()
+}
+
 struct Coin<'a> {
     msg: &'a FeedMsg,
     t0: i64,
@@ -321,7 +331,7 @@ fn decide_strategy(c: &Coin, o: &BtOpts) -> (Verdict, i64) {
                 let curve = seen.iter().max_by_key(|x| (x.slot, x.recv_ms)).map(curve_of);
                 let exp = launch::launch_exposure(&all, &msg.trader_public_key, c.create_slot, curve);
                 let grade_blocks = cfg.filters.graded.enabled && launch::grade(&exp, &cfg.filters.graded).blocks();
-                if grade_blocks || !trade_rules(cfg, seen, t, None).is_empty() {
+                if grade_blocks || !lane_trade_rules(cfg, seen, t).is_empty() {
                     return (Verdict::Reject, t);
                 }
                 return (Verdict::Enter(t), t);
@@ -794,5 +804,296 @@ mod tests {
         let r = run(&rec_of(&scenario("hot").unwrap(), 1_795_000_000_000), &BtOpts::new("dip-40pct", cfg()));
         assert_eq!(r.lane, "dip-40pct");
         assert!(r.trades.len() <= 1);
+    }
+
+    // ---------------------------------------------------------------- strategy lanes on scripted markets (SPEC 6d)
+
+    /// A recording of one coin whose market is scripted with the real curve math. Slots are distinct and start after the creation slot,
+    /// so no launch-group or bundle rule fires. `build` adds trades with `Sim::trade(seconds, wallet, is_buy, sol)`.
+    fn market(build: impl FnOnce(&mut crate::replay::Sim)) -> Recording {
+        let t0 = 1_795_000_000_000;
+        let mut sim = crate::replay::Sim::new("LaneMint");
+        build(&mut sim);
+        sim.out.sort_by_key(|e| e.0);
+        let mut rec = Recording::default();
+        let msg = FeedMsg { mint: "LaneMint".into(), symbol: "LANE".into(), trader_public_key: "Dev".into(), bonding_curve_key: "LaneCurve".into(), v_sol_in_bonding_curve: 30.0, v_tokens_in_bonding_curve: 1.073e9, market_cap_sol: 27.96, tx_type: "create".into(), ..Default::default() };
+        rec.launches.push((t0, msg));
+        let v: Vec<Trade> = sim.out.iter().enumerate().map(|(i, (o, t))| Trade { recv_ms: t0 + o, slot: 1002 + (*o / 400) as u64 + i as u64, ..t.clone() }).collect();
+        rec.trades.insert("LaneMint".into(), v);
+        rec.create_slots.insert("LaneMint".into(), 999);
+        rec.finish();
+        rec
+    }
+
+    use crate::strategies::testmarkets::{climb_to_55, crowd_5min, second_wave_market};
+
+    fn lane_run(lane: &str, rec: &Recording, delay: i64) -> BtReport {
+        run(rec, &BtOpts { delay_ms: delay, ..BtOpts::new(lane, cfg()) })
+    }
+
+    #[test]
+    fn grad_confirm_buys_after_the_60_second_hold_and_sells_at_90_percent_of_graduation_with_a_profit() {
+        let rec = market(|s| {
+            climb_to_55(s);
+            for i in 0..14 {
+                s.trade(100.0 + i as f64 * 6.0, &format!("h{i:02}"), true, 0.25); // holds above the line
+            }
+            for i in 0..14 {
+                s.trade(190.0 + i as f64 * 4.0, &format!("r{i:02}"), true, 2.4); // runs to the graduation line
+            }
+        });
+        let r = lane_run("grad-confirm", &rec, 1000);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        let t = &r.trades[0];
+        assert_eq!(t.reason, "graduation-90pct", "never held through migration");
+        assert!(t.pnl_sol > 0.0, "{t:?}");
+        // the signal came 60 s after the crossing (about 95 s), not at the crossing
+        assert!(t.signal_ms - 1_795_000_000_000 >= 150_000, "{}", t.signal_ms - 1_795_000_000_000);
+        // the fill drift was measured
+        assert_eq!(r.drift.signals, 1);
+    }
+
+    #[test]
+    fn grad_confirm_sells_when_progress_falls_20_points_under_its_entry_and_never_holds_past_45_minutes() {
+        // one big sell takes 18 SOL (21 points) out of the curve after the entry
+        let rec = market(|s| {
+            climb_to_55(s);
+            for i in 0..14 {
+                s.trade(100.0 + i as f64 * 6.0, &format!("h{i:02}"), true, 0.25);
+            }
+            s.trade(200.0, "exit", false, 18.0);
+            for i in 0..10 {
+                s.trade(210.0 + i as f64 * 5.0, &format!("t{i}"), true, 0.1);
+            }
+        });
+        let r = lane_run("grad-confirm", &rec, 1000);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        assert_eq!(r.trades[0].reason, "reserve-stop-entry");
+        assert!(r.trades[0].pnl_sol < 0.0);
+        // a flat coin is closed by the 45 minute limit, not before and not after
+        let flat = market(|s| {
+            climb_to_55(s);
+            for i in 0..80 {
+                s.trade(100.0 + i as f64 * 40.0, &format!("f{i:02}"), i % 2 == 0, 0.05); // a trade every 40 s for 53 minutes
+            }
+        });
+        let f = lane_run("grad-confirm", &flat, 1000);
+        assert_eq!(f.trades.len(), 1, "{}", format_report(&f));
+        assert_eq!(f.trades[0].reason, "max-hold");
+        assert!((f.trades[0].hold_secs - 2700.0).abs() < 5.0, "{}", f.trades[0].hold_secs);
+    }
+
+    #[test]
+    fn grad_confirm_abandons_a_fake_breakout_and_does_not_enter() {
+        // crosses 55% at about 95 s, then a 20 SOL sell takes progress to 33% (under the 35% abandon level)
+        let rec = market(|s| {
+            climb_to_55(s);
+            s.trade(110.0, "dump", false, 20.0);
+            for i in 0..14 {
+                s.trade(125.0 + i as f64 * 5.0, &format!("b{i:02}"), true, 1.5); // a recovery does not bring it back
+            }
+        });
+        let r = lane_run("grad-confirm", &rec, 1000);
+        assert_eq!((r.trades.len(), r.rejected), (0, 1), "{}", format_report(&r));
+    }
+
+    #[test]
+    fn early_crowd_enters_at_5_minutes_and_the_trailing_ladder_locks_in_a_gain() {
+        let rec = market(|s| {
+            crowd_5min(s);
+            for i in 0..9 {
+                s.trade(305.0 + i as f64 * 3.0, &format!("up{i}"), true, 2.5); // runs well over +50%
+            }
+            for i in 0..8 {
+                s.trade(340.0 + i as f64 * 3.0, &format!("dn{i}"), false, 0.6); // gives back more than 10% from the peak
+            }
+            s.trade(380.0, "tail", true, 0.2);
+        });
+        let r = lane_run("early-crowd", &rec, 1000);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        let t = &r.trades[0];
+        assert!(t.signal_ms - 1_795_000_000_000 >= 300_000, "decides at 5 minutes");
+        assert_eq!(t.reason, "ladder-trail", "{t:?}");
+        assert!(t.pnl_sol > 0.0, "{t:?}");
+    }
+
+    #[test]
+    fn early_crowd_stops_out_at_minus_30_percent_and_20_traders_is_not_enough() {
+        let rec = market(|s| {
+            crowd_5min(s);
+            for i in 0..22 {
+                s.trade(306.0 + i as f64 * 2.0, &format!("dn{i:02}"), false, 0.8);
+            }
+        });
+        let r = lane_run("early-crowd", &rec, 1000);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        assert!(["hard-stop", "slow-rug", "whale-sell"].contains(&r.trades[0].reason.as_str()), "{}", r.trades[0].reason);
+        assert!(r.trades[0].pnl_sol < 0.0);
+        // 20 traders: no entry
+        let few = market(|s| {
+            for i in 0..20 {
+                s.trade(8.0 + i as f64 * 14.0, &format!("c{i:02}"), true, 1.0);
+            }
+        });
+        let f = lane_run("early-crowd", &few, 1000);
+        assert_eq!((f.trades.len(), f.rejected), (0, 1));
+    }
+
+    #[test]
+    fn breakout_enters_on_a_new_high_with_20_sol_and_the_10_percent_trail_sells_the_pullback() {
+        let rec = market(|s| {
+            for i in 0..16 {
+                s.trade(5.0 + i as f64 * 5.0, &format!("a{i:02}"), true, 1.0); // 16 SOL by 80 s: under 20, no entry yet
+            }
+            for i in 0..14 {
+                s.trade(85.0 + i as f64 * 3.0, &format!("b{i:02}"), true, 1.0); // through 20 SOL and on up
+            }
+            for i in 0..9 {
+                s.trade(130.0 + i as f64 * 3.0, &format!("s{i}"), false, 0.7); // pullback of more than 10%
+            }
+        });
+        let r = lane_run("breakout", &rec, 1000);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        let t = &r.trades[0];
+        assert_eq!(t.reason, "trailing-stop", "{t:?}");
+        assert!(t.pnl_sol > 0.0, "{t:?}");
+        // under 20 SOL in the curve there is no entry
+        let poor = market(|s| {
+            for i in 0..16 {
+                s.trade(5.0 + i as f64 * 5.0, &format!("a{i:02}"), true, 1.0);
+            }
+        });
+        assert_eq!(lane_run("breakout", &poor, 1000).trades.len(), 0);
+    }
+
+    #[test]
+    fn breakout_stops_at_minus_12_percent_when_the_break_fails() {
+        let rec = market(|s| {
+            for i in 0..22 {
+                s.trade(5.0 + i as f64 * 4.0, &format!("a{i:02}"), true, 1.0);
+            }
+            s.trade(100.0, "dumper", false, 6.5); // the break fails: one sell
+            for i in 0..4 {
+                s.trade(104.0 + i as f64 * 3.0, &format!("t{i}"), true, 0.2);
+            }
+        });
+        let r = lane_run("breakout", &rec, 1000);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        assert!(["hard-stop", "whale-sell", "trailing-stop"].contains(&r.trades[0].reason.as_str()), "{}", r.trades[0].reason);
+        assert!(r.trades[0].pnl_sol < 0.0);
+    }
+
+    #[test]
+    fn second_wave_buys_returning_flow_after_a_2x_run_and_a_50_percent_giveback_then_takes_half_and_trails() {
+        let rec = market(|s| {
+            second_wave_market(s, 6);
+            for i in 0..14 {
+                s.trade(140.0 + i as f64 * 2.0, &format!("up{i:02}"), true, 2.2); // the second wave: well over +50%
+            }
+            for i in 0..11 {
+                s.trade(180.0 + i as f64 * 2.5, &format!("tk{i:02}"), false, 0.9); // gives back more than 15% from the new peak
+            }
+        });
+        let r = lane_run("second-wave", &rec, 1000);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        let t = &r.trades[0];
+        assert!(t.signal_ms - 1_795_000_000_000 >= 120_000);
+        assert_eq!(t.reason, "trailing-stop", "{t:?}");
+        assert!(t.pnl_sol > 0.0, "half sold at +50%, the rest trailed: {t:?}");
+        // only 4 returning buyers: no entry
+        let few = market(|s| second_wave_market(s, 4));
+        assert_eq!(lane_run("second-wave", &few, 1000).trades.len(), 0);
+    }
+
+    #[test]
+    fn second_wave_stops_at_minus_25_percent() {
+        let rec = market(|s| {
+            second_wave_market(s, 6);
+            for i in 0..14 {
+                s.trade(140.0 + i as f64 * 2.5, &format!("dn{i:02}"), false, 0.9);
+            }
+        });
+        let r = lane_run("second-wave", &rec, 1000);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        assert!(r.trades[0].pnl_sol < 0.0);
+        assert!(["hard-stop", "slow-rug", "whale-sell"].contains(&r.trades[0].reason.as_str()), "{}", r.trades[0].reason);
+    }
+
+    #[test]
+    fn every_lane_logs_the_price_it_would_have_got_at_0_1_and_2_5_seconds() {
+        let rec = market(|s| {
+            for i in 0..80 {
+                s.trade(5.0 + i as f64, &format!("a{i:02}"), true, 1.0); // one buy a second: the price keeps moving after the signal
+            }
+        });
+        let r = lane_run("breakout", &rec, 1000);
+        assert_eq!(r.drift.signals, 1);
+        // buying pushes the price up, so a later fill is worse for a buyer
+        assert!(r.drift.mean_1s_pct > 0.0 && r.drift.mean_25s_pct > r.drift.mean_1s_pct, "{:?}", r.drift);
+        assert!(format_report(&r).contains("Fill drift"));
+    }
+
+    #[test]
+    fn a_slower_fill_changes_a_lane_result_and_the_failure_rates_remove_and_delay_trades() {
+        let rec = market(|s| {
+            for i in 0..16 {
+                s.trade(5.0 + i as f64 * 5.0, &format!("a{i:02}"), true, 1.0);
+            }
+            for i in 0..14 {
+                s.trade(85.0 + i as f64 * 3.0, &format!("b{i:02}"), true, 1.0);
+            }
+            for i in 0..9 {
+                s.trade(130.0 + i as f64 * 3.0, &format!("s{i}"), false, 0.7);
+            }
+        });
+        let fast = lane_run("breakout", &rec, 500);
+        let slow = lane_run("breakout", &rec, 2500);
+        assert_eq!((fast.trades.len(), slow.trades.len()), (1, 1));
+        assert!((fast.trades[0].ret - slow.trades[0].ret).abs() > 1e-6, "latency changes the result");
+        // every buy failing: no trade, counted
+        let f = run(&rec, &BtOpts { buy_fail_pct: 100.0, delay_ms: 1000, ..BtOpts::new("breakout", cfg()) });
+        assert_eq!((f.trades.len(), f.failed_buys), (0, 1));
+        // every sell failing: each exit is retried every second, and goes through only when the retry window is over, so the hold is longer
+        let s = run(&rec, &BtOpts { sell_fail_pct: 100.0, delay_ms: 1000, ..BtOpts::new("breakout", cfg()) });
+        assert_eq!(s.trades.len(), 1);
+        assert!(s.trades[0].hold_secs > fast.trades[0].hold_secs + 100.0, "{} vs {}", s.trades[0].hold_secs, fast.trades[0].hold_secs);
+        // the same options always give the same answer
+        let a = run(&rec, &BtOpts { buy_fail_pct: 50.0, sell_fail_pct: 50.0, delay_ms: 1000, ..BtOpts::new("breakout", cfg()) });
+        let b = run(&rec, &BtOpts { buy_fail_pct: 50.0, sell_fail_pct: 50.0, delay_ms: 1000, ..BtOpts::new("breakout", cfg()) });
+        assert_eq!(a.trades, b.trades);
+    }
+
+    #[test]
+    fn a_feed_gap_inside_the_span_a_strategy_lane_used_skips_the_coin_but_a_gap_long_after_does_not() {
+        let t0 = 1_795_000_000_000;
+        let mk = || {
+            market(|s| {
+                for i in 0..22 {
+                    s.trade(5.0 + i as f64 * 4.0, &format!("a{i:02}"), true, 1.0);
+                }
+            })
+        };
+        let mut rec = mk();
+        rec.gaps.push((t0 + 60_000, t0 + 70_000, "reconnect".into()));
+        assert_eq!(lane_run("breakout", &rec, 1000).skipped_gap, 1);
+        let mut later = mk();
+        later.gaps.push((t0 + 10_000_000, t0 + 10_060_000, "much later".into()));
+        assert_eq!(lane_run("breakout", &later, 1000).trades.len(), 1);
+    }
+
+    #[test]
+    fn the_command_replays_the_four_strategy_lanes_too() {
+        let all = all_lanes(&cfg());
+        assert_eq!(all, LANES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let rec = market(|s| {
+            for i in 0..5 {
+                s.trade(5.0 + i as f64 * 4.0, &format!("a{i}"), true, 0.3);
+            }
+        });
+        for l in &all {
+            let r = lane_run(l, &rec, 1000);
+            assert_eq!(&r.lane, l);
+            assert_eq!(r.trades.len(), 0, "{l}: a dead coin is never entered");
+        }
     }
 }
