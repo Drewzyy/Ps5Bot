@@ -111,6 +111,10 @@ pub enum EngineEvent {
     Kill(KillState),
     /// The learning journal: latest entries, changes, next review, efficiency notes.
     Learning(Box<crate::learning::LearningSnapshot>),
+    /// The Strategy Lab: progress and result of a replay of the recorded feed through every lane (SPEC 6d).
+    Lab(Box<crate::lab::LabView>),
+    /// Live paper results of every lane side by side, with the lane switches and auto-pause notes (SPEC 6d). About every 10 s.
+    Lanes(Box<crate::lab::LanesView>),
     /// Checks the current executor cannot run (shown as "skipped in paper"). Sent once at start.
     #[serde(rename_all = "camelCase")]
     Skipped { executor: String, checks: Vec<crate::exec::SkippedCheck> },

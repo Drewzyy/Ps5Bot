@@ -72,6 +72,9 @@ pub struct Trader {
     /// "Closing for an update": not persisted, not the kill switch. No new entries, open positions are sold by the
     /// normal exit path, and a restart (or `cancel_update_close`) clears it.
     updating: std::sync::atomic::AtomicBool,
+    /// Lane on/off switches the user set (kv `lanes.switch`) and lanes the auto-pause stopped (kv `lane.paused:<style>`).
+    switches: Mutex<HashMap<String, bool>>,
+    paused: Mutex<HashMap<String, String>>,
 }
 
 fn pf(x: f64) -> String {
@@ -103,6 +106,8 @@ impl Trader {
         if cfg.sprint.enabled {
             styles.push(cfg.sprint.style.clone());
         }
+        // the extra paper-only strategy lanes (SPEC 6d). They always exist; the on/off switch decides whether they enter.
+        styles.extend(cfg.strategies.styles());
         // the shadow lane only trades while a learning change is being tested (it is idle otherwise)
         styles.push(SHADOW_LANE.to_string());
         let tuned0 = Tuned::from_config(&cfg);
@@ -133,11 +138,19 @@ impl Trader {
                     }
                 }
                 r.halt = db.kv_get(&format!("halt:{s}")).filter(|h| !h.is_empty());
-                let tuned = if cfg.sprint.enabled && *s == cfg.sprint.style { Tuned { cfg: cfg.sprint.lane_config(&cfg), weights: tuned0.weights } } else { tuned0.clone() };
+                let tuned = if cfg.sprint.enabled && *s == cfg.sprint.style {
+                    Tuned { cfg: cfg.sprint.lane_config(&cfg), weights: tuned0.weights }
+                } else if let Some(lc) = cfg.strategies.lane_config(s, &cfg) {
+                    Tuned { cfg: lc, weights: tuned0.weights }
+                } else {
+                    tuned0.clone()
+                };
                 Arc::new(Lane { style: s.clone(), risk: Mutex::new(r), tuned: std::sync::RwLock::new(tuned), live: Mutex::new(HashMap::new()), recent: Mutex::new(VecDeque::new()), reserves: Mutex::new(HashMap::new()) })
             })
             .collect();
         let killed = db.killed_at().is_some();
+        let switches: HashMap<String, bool> = db.kv_get("lanes.switch").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        let paused: HashMap<String, String> = styles.iter().filter_map(|s| db.kv_get(&format!("lane.paused:{s}")).filter(|n| !n.is_empty()).map(|n| (s.clone(), n))).collect();
         let fees = FeeModel::from_config(&cfg);
         let learner = Arc::new(Learner::new(db.clone(), Some(hub.clone()), &cfg));
         Arc::new(Trader {
@@ -159,7 +172,105 @@ impl Trader {
             poll_checks: std::sync::atomic::AtomicU32::new(0),
             killed: std::sync::atomic::AtomicBool::new(killed),
             updating: std::sync::atomic::AtomicBool::new(false),
+            switches: Mutex::new(switches),
+            paused: Mutex::new(paused),
         })
+    }
+
+    // ------------------------------------------------------------ lane switches and auto-pause (SPEC 6d)
+
+    /// Is this lane allowed to enter new trades? The user's switch wins; without one the config's `enabled` decides.
+    pub fn lane_enabled(&self, style: &str) -> bool {
+        if let Some(on) = self.switches.lock().unwrap().get(style) {
+            return *on;
+        }
+        let st = &self.cfg.strategies;
+        if style == self.cfg.sprint.style {
+            self.cfg.sprint.enabled
+        } else if style == st.grad_confirm.style {
+            st.grad_confirm.enabled
+        } else if style == st.early_crowd.style {
+            st.early_crowd.enabled
+        } else if style == st.breakout.style {
+            st.breakout.enabled
+        } else if style == st.second_wave.style {
+            st.second_wave.enabled
+        } else {
+            true
+        }
+    }
+
+    /// Turn a lane on or off (new entries only: open trades are always managed to the end). Saved, so it survives a restart.
+    pub fn set_lane_enabled(&self, style: &str, on: bool) -> Result<(), String> {
+        if self.lane(style).is_none() || style == SHADOW_LANE {
+            return Err(format!("unknown lane {style}"));
+        }
+        let json = {
+            let mut g = self.switches.lock().unwrap();
+            g.insert(style.to_string(), on);
+            serde_json::to_string(&*g).unwrap_or_default()
+        };
+        self.db.kv_set("lanes.switch", &json);
+        self.hub.log(format!("LANES {style} switched {}", if on { "on" } else { "off" }));
+        Ok(())
+    }
+
+    pub fn lane_pause_note(&self, style: &str) -> Option<String> {
+        self.paused.lock().unwrap().get(style).cloned()
+    }
+
+    /// Stop new entries in a lane for a stated reason (auto-pause). Open trades keep their exits.
+    pub fn pause_lane(&self, style: &str, note: &str) {
+        self.paused.lock().unwrap().insert(style.to_string(), note.to_string());
+        self.db.kv_set(&format!("lane.paused:{style}"), note);
+        let now = now_ms();
+        self.hub.log(format!("LANES {style} PAUSED: {note}"));
+        self.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::Executor, text: format!("Lane {style} paused: {note}"), mint: None, source_url: None });
+        self.learner.add_note(now, "lane-paused", &format!("Lane {style}: {note}"), "", "");
+        crate::vault::situation(&self.db, now, "lane-paused", &format!("Lane {style} paused"), note, "");
+    }
+
+    /// Start a paused lane again. Its trades before this moment no longer count toward the next auto-pause.
+    pub fn resume_lane(&self, style: &str) -> bool {
+        let was = self.paused.lock().unwrap().remove(style).is_some();
+        self.db.kv_del(&format!("lane.paused:{style}"));
+        self.db.kv_set(&format!("lane.reset:{style}"), &now_ms().to_string());
+        if was {
+            self.hub.log(format!("LANES {style} resumed by hand"));
+        }
+        was
+    }
+
+    /// Closed trades of a lane since its last manual resume (what the auto-pause counts).
+    pub fn lane_points_since_reset(&self, style: &str) -> Vec<crate::leaderboard::Point> {
+        let reset = self.db.kv_get(&format!("lane.reset:{style}")).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        self.db
+            .load_closed(style, false)
+            .into_iter()
+            .filter(|p| p.exit_ms.unwrap_or(0) > reset && p.size_sol > 0.0)
+            .map(|p| crate::leaderboard::Point { ts: p.exit_ms.unwrap_or(p.entry_ms), pnl_sol: p.pnl_sol, ret: p.pnl_sol / p.size_sol })
+            .collect()
+    }
+
+    /// Check every lane against the auto-pause rule. Returns the lanes paused now.
+    pub fn auto_pause_check(&self) -> Vec<String> {
+        let ap = &self.cfg.strategies.auto_pause;
+        if !ap.enabled {
+            return vec![];
+        }
+        let mut out = vec![];
+        for l in &self.lanes {
+            let s = l.style.as_str();
+            if s == SHADOW_LANE || (s == crate::learning::MAIN_LANE && !ap.include_momentum) || self.lane_pause_note(s).is_some() {
+                continue;
+            }
+            let pts = self.lane_points_since_reset(s);
+            if let Some(note) = crate::leaderboard::pause_reason(&pts, ap.min_trades, self.cfg.learning.bootstrap_resamples) {
+                self.pause_lane(s, &note);
+                out.push(s.to_string());
+            }
+        }
+        out
     }
 
     /// The config a lane is running right now (shipped values plus learning changes).
@@ -433,6 +544,14 @@ impl Trader {
             self.block(style, p, "UPDATING", "An update is being installed. No new entries.");
             return Err("UPDATING".into());
         }
+        if !self.lane_enabled(style) {
+            self.block(style, p, "LANE_OFF", "This lane is switched off.");
+            return Err("LANE_OFF".into());
+        }
+        if let Some(note) = self.lane_pause_note(style) {
+            self.block(style, p, "LANE_PAUSED", &note);
+            return Err("LANE_PAUSED".into());
+        }
         // last line of defence for every lane: our curve math does not hold for mayhem or non-SOL-quote coins
         {
             let seen = self.feed.store.snapshot(&p.mint);
@@ -455,6 +574,8 @@ impl Trader {
             return Err("no curve data".into());
         };
         let size = scaled_size(lane.risk.lock().unwrap().size(), p.size_factor);
+        // fill drift (SPEC 6d): what the same buy would have paid at the signal, 1 s later and 2.5 s later, for every lane
+        self.log_fill_drift(style, p, size, now);
         let (tokens, quote_price, after) = self.exec.quote_buy(&curve, size);
         let sell_impact = if tokens > 0.0 { (1.0 - after.sell(tokens).0 / (after.price() * tokens)) * 100.0 } else { 0.0 };
         let impact = self.exec.buy_impact_pct(&curve, size) + sell_impact;
@@ -531,6 +652,27 @@ impl Trader {
                 Err(e.detail)
             }
         }
+    }
+
+    /// Write the signal-time price now and the prices 1 s and 2.5 s later (average price of a buy of `size`, fees left out) to the
+    /// `fill_drift` table. Never blocks the entry. Missing curve data at a moment leaves that price at 0 (not measured).
+    fn log_fill_drift(self: &Arc<Self>, style: &str, p: &Pick, size: f64, signal_ms: i64) {
+        let me = self.clone();
+        let (style, mint, symbol) = (style.to_string(), p.mint.clone(), p.symbol.clone());
+        let price_now = move |t: &Trader, mint: &str| t.current_curve(mint).and_then(|c| crate::strategies::avg_buy_price(&c, size)).unwrap_or(0.0);
+        let p0 = price_now(self, &mint);
+        let id = self.db.fill_drift_start(&style, &mint, &symbol, signal_ms, size, p0);
+        if cfg!(test) && self.replay {
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let p1 = price_now(&me, &mint);
+            me.db.fill_drift_set(id, 1, p1);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let p25 = price_now(&me, &mint);
+            me.db.fill_drift_set(id, 25, p25);
+        });
     }
 
     // ------------------------------------------------------------ restart
@@ -895,6 +1037,13 @@ impl Trader {
                 me.hub.emit(EngineEvent::Kill(me.kill_state()));
                 if n % 2 == 0 {
                     me.hub.emit(me.stats_event());
+                }
+                // the live paper leaderboard of every lane, and the auto-pause check (SPEC 6d)
+                if n % 30 == 5 {
+                    me.auto_pause_check();
+                }
+                if n % 10 == 5 {
+                    me.hub.emit(EngineEvent::Lanes(Box::new(crate::lab::lanes_view(&me, now_ms()))));
                 }
                 n += 1;
                 let open: usize = me.lanes.iter().map(|l| l.live.lock().unwrap().len()).sum();

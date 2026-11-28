@@ -23,6 +23,9 @@ pub struct Config {
     /// Paper-only deep-curve sprint lane (SPEC 6c). The numbers come from one tiny unreplicated backtest: unverified.
     #[serde(default)]
     pub sprint: Sprint,
+    /// The extra paper-only strategy lanes (SPEC 6d) and the Strategy Lab. Evidence is thin for every one of them: they exist to be measured.
+    #[serde(default)]
+    pub strategies: Strategies,
 }
 
 /// The raw feed recorder. Files live in the app data folder under `recordings/`.
@@ -108,6 +111,305 @@ impl Default for Sprint {
             max_hold_seconds: 600,
             max_open: 3,
         }
+    }
+}
+
+// ---------------------------------------------------------------- strategy lanes (SPEC 6d)
+
+/// Slow "confirm, then ride to graduation" lane (research S1, nathen-long/pumpfun-graduation-lab, self-reported, unverified). It breaks the
+/// old 5 minute rule on purpose: it is a slow strategy, so its max hold is 45 minutes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct GradConfirm {
+    pub enabled: bool,
+    pub style: String,
+    /// Curve progress (real SOL / 85) that starts the confirmation.
+    pub entry_pct: f64,
+    /// It must hold at or above the line for this long (seconds).
+    pub hold_secs: u32,
+    /// Abandon the coin for good if progress falls this many points below the line.
+    pub abandon_drop_pts: f64,
+    /// ...or below this progress, whichever is higher.
+    pub abandon_floor_pct: f64,
+    /// Do not buy when progress is already more than this many points above the line.
+    pub max_above_pts: f64,
+    pub min_age_secs: u32,
+    /// Protective exit: progress falls this many points below the entry progress.
+    pub stop_drop_pts: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for GradConfirm {
+    fn default() -> Self {
+        GradConfirm { enabled: true, style: "grad-confirm".into(), entry_pct: 55.0, hold_secs: 60, abandon_drop_pts: 20.0, abandon_floor_pct: 30.0, max_above_pts: 20.0, min_age_secs: 10, stop_drop_pts: 20.0, max_hold_seconds: 2700, max_open: 5 }
+    }
+}
+
+/// Early crowd lane (research S1, S2, S5 of the web pass: mahad1z/memecoin-survival, quantbloc and bitquery write-ups). Decides once, at 5 minutes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct EarlyCrowd {
+    pub enabled: bool,
+    pub style: String,
+    pub decision_secs: u32,
+    /// Distinct wallets that traded in the first `decisionSecs` seconds.
+    pub min_traders: u32,
+    /// A coin whose creation block holds this many OTHER wallets or more is skipped.
+    pub max_block0_wallets: u32,
+    /// Skip when this share of the supply (or more) was bought in the creation block.
+    pub max_block0_supply_pct: f64,
+    /// A Telegram link counts as this many extra traders (a bonus, never required).
+    pub telegram_bonus_traders: u32,
+    /// Skip a coin that has already fallen this far from its peak.
+    pub max_drop_from_peak_pct: f64,
+    /// GMGN-style trailing ladder: from +50% trail 10%, from +100% trail 15%.
+    pub ladder: Vec<LadderStep>,
+    pub stop_pct: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for EarlyCrowd {
+    fn default() -> Self {
+        EarlyCrowd { enabled: true, style: "early-crowd".into(), decision_secs: 300, min_traders: 21, max_block0_wallets: 20, max_block0_supply_pct: 50.0, telegram_bonus_traders: 3, max_drop_from_peak_pct: 40.0, ladder: vec![LadderStep { at_pct: 50.0, trail_pct: 10.0 }, LadderStep { at_pct: 100.0, trail_pct: 15.0 }], stop_pct: -30.0, max_hold_seconds: 900, max_open: 3 }
+    }
+}
+
+/// Breakout lane (research S8, Fajargh second-wave ride, self-reported, window dependent).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Breakout {
+    pub enabled: bool,
+    pub style: String,
+    pub min_real_sol: f64,
+    /// The price must be this many percent above its high of the last `lookbackSlots` slots.
+    pub breakout_pct: f64,
+    pub lookback_slots: u64,
+    /// Used when trade slots are not known.
+    pub lookback_secs_fallback: u32,
+    pub min_age_secs: u32,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for Breakout {
+    fn default() -> Self {
+        Breakout { enabled: true, style: "breakout".into(), min_real_sol: 20.0, breakout_pct: 2.0, lookback_slots: 60, lookback_secs_fallback: 24, min_age_secs: 60, trail_pct: 10.0, stop_pct: -12.0, max_hold_seconds: 600, max_open: 3 }
+    }
+}
+
+/// Second wave lane (research S6: bayu-okto "Ignition" and lopeprof-design "Arus Pulih", offline sims, self-reported).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SecondWave {
+    pub enabled: bool,
+    pub style: String,
+    /// The coin must have reached this multiple of its launch price...
+    pub min_run_multiple: f64,
+    /// ...then given back more than this share of its peak price.
+    pub giveback_pct: f64,
+    pub flow_window_secs: u32,
+    /// Net buy flow (buys minus sells, in SOL) over the window must be above this...
+    pub min_net_flow_sol: f64,
+    /// ...with at least this many distinct buyers in the window.
+    pub min_buyers: u32,
+    pub min_age_secs: u32,
+    pub tp1_pct: f64,
+    pub tp1_sell_pct: f64,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for SecondWave {
+    fn default() -> Self {
+        SecondWave { enabled: true, style: "second-wave".into(), min_run_multiple: 2.0, giveback_pct: 50.0, flow_window_secs: 30, min_net_flow_sol: 1.0, min_buyers: 5, min_age_secs: 60, tp1_pct: 50.0, tp1_sell_pct: 50.0, trail_pct: 15.0, stop_pct: -25.0, max_hold_seconds: 600, max_open: 3 }
+    }
+}
+
+/// A live paper lane whose 95% range of the mean return is entirely below 0 after enough trades is paused (new entries only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct AutoPause {
+    pub enabled: bool,
+    pub min_trades: u32,
+    /// The momentum lane is the baseline (and feeds the learning loop), so it is only paused when this is on.
+    pub include_momentum: bool,
+}
+
+impl Default for AutoPause {
+    fn default() -> Self {
+        AutoPause { enabled: true, min_trades: 30, include_momentum: false }
+    }
+}
+
+/// The Strategy Lab: replays recorded feed files through every lane.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct LabCfg {
+    /// Entry delays to test, milliseconds. The first one is the headline, the last one is the "slow fill" column.
+    pub delays_ms: Vec<i64>,
+    /// Fewer trades than this and the verdict is "Not enough trades".
+    pub min_trades: u32,
+    /// Use the last N days of recordings (0 = all).
+    pub default_days: u32,
+    pub buy_fail_pct: f64,
+    pub sell_fail_pct: f64,
+}
+
+impl Default for LabCfg {
+    fn default() -> Self {
+        LabCfg { delays_ms: vec![1000, 2500], min_trades: 30, default_days: 0, buy_fail_pct: 10.0, sell_fail_pct: 15.0 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Strategies {
+    pub grad_confirm: GradConfirm,
+    pub early_crowd: EarlyCrowd,
+    pub breakout: Breakout,
+    pub second_wave: SecondWave,
+    /// How long a coin is watched for the slow lanes (minutes from launch), and when a silent coin is dropped.
+    pub watch_max_minutes: u32,
+    pub idle_drop_minutes: u32,
+    pub auto_pause: AutoPause,
+    pub lab: LabCfg,
+}
+
+impl Default for Strategies {
+    fn default() -> Self {
+        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), lab: LabCfg::default() }
+    }
+}
+
+impl Strategies {
+    pub fn styles(&self) -> Vec<String> {
+        vec![self.grad_confirm.style.clone(), self.early_crowd.style.clone(), self.breakout.style.clone(), self.second_wave.style.clone()]
+    }
+
+    /// Lanes switched on in the shipped config (the live switches in the app can still turn one off).
+    pub fn enabled_styles(&self) -> Vec<String> {
+        let mut v = vec![];
+        for (on, s) in [(self.grad_confirm.enabled, &self.grad_confirm.style), (self.early_crowd.enabled, &self.early_crowd.style), (self.breakout.enabled, &self.breakout.style), (self.second_wave.enabled, &self.second_wave.style)] {
+            if on {
+                v.push(s.clone());
+            }
+        }
+        v
+    }
+
+    pub fn max_hold_for(&self, style: &str) -> Option<u32> {
+        if style == self.grad_confirm.style {
+            Some(self.grad_confirm.max_hold_seconds)
+        } else if style == self.early_crowd.style {
+            Some(self.early_crowd.max_hold_seconds)
+        } else if style == self.breakout.style {
+            Some(self.breakout.max_hold_seconds)
+        } else if style == self.second_wave.style {
+            Some(self.second_wave.max_hold_seconds)
+        } else {
+            None
+        }
+    }
+
+    pub fn max_open_for(&self, style: &str) -> usize {
+        (if style == self.grad_confirm.style {
+            self.grad_confirm.max_open
+        } else if style == self.early_crowd.style {
+            self.early_crowd.max_open
+        } else if style == self.breakout.style {
+            self.breakout.max_open
+        } else {
+            self.second_wave.max_open
+        }) as usize
+    }
+
+    /// The config a strategy lane runs on: the shipped config with the lane's own exits. Everything that protects against insiders
+    /// stays on (dev sell, whale sell, cabal dump, slow rug, migration, the sell at 90% of graduation). Only exits change here.
+    pub fn lane_config(&self, style: &str, base: &Config) -> Option<Config> {
+        let mut c = base.clone();
+        let e = &mut c.exits;
+        // start from "everything off", then switch on what the lane uses
+        e.tranches = vec![];
+        e.trailing_stop_pct = 100.0;
+        e.soft_stop_pct = -100.0;
+        e.hard_stop_pct = -100.0;
+        e.sell_below_average_entry = false;
+        e.stall_exit.from_seconds = 1_000_000;
+        e.stall_exit.to_seconds = 1_000_001;
+        e.bleeder_exit.after_seconds = 1_000_000;
+        e.volume_taper.last_below_baseline_pct = 0.0;
+        e.momentum_death.min_buys_per_minute = 0.0;
+        e.reserve_stops = None;
+        e.ladder_trails = vec![];
+        if style == self.grad_confirm.style {
+            let g = &self.grad_confirm;
+            e.max_hold_seconds = g.max_hold_seconds;
+            // "progress" is real SOL / 85, so N points of progress are N * 0.85 SOL
+            e.reserve_stops = Some(ReserveStops { below_entry_sol: g.stop_drop_pts / 100.0 * crate::curve::GRADUATION_REAL_SOL, below_peak_sol: 10_000.0 });
+            // a graduating curve gives SOL back on the way up (up to 32 SOL in the research), so a single big sell is not an exit signal here
+            e.whale_sell_pct_of_curve = 1000.0;
+        } else if style == self.early_crowd.style {
+            let x = &self.early_crowd;
+            e.max_hold_seconds = x.max_hold_seconds;
+            e.hard_stop_pct = x.stop_pct;
+            e.ladder_trails = x.ladder.clone();
+        } else if style == self.breakout.style {
+            let b = &self.breakout;
+            e.max_hold_seconds = b.max_hold_seconds;
+            e.hard_stop_pct = b.stop_pct;
+            e.trailing_stop_pct = b.trail_pct;
+        } else if style == self.second_wave.style {
+            let w = &self.second_wave;
+            e.max_hold_seconds = w.max_hold_seconds;
+            e.hard_stop_pct = w.stop_pct;
+            e.tranches = vec![Tranche { at_pct: w.tp1_pct, sell_pct: w.tp1_sell_pct }];
+            e.trailing_stop_pct = w.trail_pct;
+        } else {
+            return None;
+        }
+        Some(c)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let g = &self.grad_confirm;
+        if !(10.0..=89.0).contains(&g.entry_pct) || g.hold_secs == 0 || g.stop_drop_pts <= 0.0 || g.max_hold_seconds == 0 || g.max_open == 0 {
+            return Err("strategies.gradConfirm: entryPct must be between 10 and 89, and the hold time, the stop and the limits above 0".into());
+        }
+        let x = &self.early_crowd;
+        if x.decision_secs < 30 || x.min_traders == 0 || x.stop_pct >= 0.0 || x.max_hold_seconds == 0 || x.max_open == 0 || x.ladder.iter().any(|l| l.at_pct <= 0.0 || l.trail_pct <= 0.0 || l.trail_pct >= 100.0) {
+            return Err("strategies.earlyCrowd: decisionSecs at least 30, minTraders above 0, a negative stop, ladder steps above 0 with trails under 100".into());
+        }
+        let b = &self.breakout;
+        if b.min_real_sol <= 0.0 || b.min_real_sol >= 0.9 * crate::curve::GRADUATION_REAL_SOL || b.stop_pct >= 0.0 || b.trail_pct <= 0.0 || b.trail_pct >= 100.0 || b.max_hold_seconds == 0 || b.max_open == 0 {
+            return Err("strategies.breakout: minRealSol between 0 and 76.5, a negative stop, a trail between 0 and 100".into());
+        }
+        let w = &self.second_wave;
+        if w.min_run_multiple <= 1.0 || !(0.0..100.0).contains(&w.giveback_pct) || w.flow_window_secs == 0 || w.stop_pct >= 0.0 || w.trail_pct <= 0.0 || w.trail_pct >= 100.0 || !(0.0..=100.0).contains(&w.tp1_sell_pct) || w.max_hold_seconds == 0 || w.max_open == 0 {
+            return Err("strategies.secondWave: the run multiple must be above 1, the give-back under 100%, a negative stop, a trail between 0 and 100".into());
+        }
+        let reserved = ["momentum", "dip-40pct", "deep-sprint", "shadow"];
+        let mine = self.styles();
+        for (i, s) in mine.iter().enumerate() {
+            if s.is_empty() || reserved.contains(&s.as_str()) || mine.iter().skip(i + 1).any(|o| o == s) {
+                return Err("strategies: every lane needs its own name".into());
+            }
+        }
+        if self.watch_max_minutes < 5 || self.watch_max_minutes > 60 || self.idle_drop_minutes == 0 {
+            return Err("strategies.watchMaxMinutes must be between 5 and 60 and idleDropMinutes above 0".into());
+        }
+        if self.lab.delays_ms.is_empty() || self.lab.delays_ms.len() > 4 || self.lab.delays_ms.iter().any(|d| *d < 0 || *d > 30_000) || self.lab.min_trades < 5 {
+            return Err("strategies.lab: 1 to 4 delays between 0 and 30000 ms, and at least 5 trades for a verdict".into());
+        }
+        if !(0.0..=90.0).contains(&self.lab.buy_fail_pct) || !(0.0..=90.0).contains(&self.lab.sell_fail_pct) || self.auto_pause.min_trades < 10 {
+            return Err("strategies: fail rates between 0 and 90%, and the auto-pause needs at least 10 trades".into());
+        }
+        Ok(())
     }
 }
 
@@ -421,6 +723,17 @@ pub struct Exits {
     /// Stops measured in SOL of real curve reserve instead of percent of price (used by the deep-curve sprint lane only).
     #[serde(default)]
     pub reserve_stops: Option<ReserveStops>,
+    /// Trailing ladder for the whole position (early-crowd lane): once the peak gain reaches `atPct`, the position is sold when the
+    /// price falls `trailPct` from its peak. The highest step reached applies. Empty = off.
+    #[serde(default)]
+    pub ladder_trails: Vec<LadderStep>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LadderStep {
+    pub at_pct: f64,
+    pub trail_pct: f64,
 }
 
 /// Sell everything when the real SOL reserve of the curve falls `below_entry_sol` under its value at entry, or `below_peak_sol`
@@ -560,6 +873,7 @@ impl Config {
         if self.filters.graded.max_launch_slot_pull_sol < 0.0 || self.filters.graded.max_single_wallet_pull_sol < 0.0 || !(0.0..=100.0).contains(&self.filters.graded.max_launch_group_supply_pct) {
             return Err("filters.graded: limits cannot be negative and the supply share is a percent from 0 to 100".into());
         }
+        self.strategies.validate()?;
         const STYLES: [&str; 5] = ["momentum", "snipe", "confirmation", "dip-40pct", "graduation-dip"];
         if !STYLES.contains(&self.entry.style.as_str()) {
             return Err(format!("entry.style must be one of {STYLES:?}"));

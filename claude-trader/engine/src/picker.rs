@@ -42,9 +42,10 @@ pub struct Scored {
 pub fn observe(trades: &[Trade], creator: &str, creator_initial_tokens: f64, launch_price: f64, launch_real_sol: f64, age_secs: f64, now_ms: i64) -> Observation {
     let buys: Vec<&Trade> = trades.iter().filter(|t| t.is_buy).collect();
     let sells: Vec<&Trade> = trades.iter().filter(|t| !t.is_buy).collect();
-    let uniq: HashSet<&str> = buys.iter().map(|t| t.user.as_str()).collect();
-    let b30: HashSet<&str> = buys.iter().filter(|t| now_ms - t.recv_ms <= 30_000).map(|t| t.user.as_str()).collect();
-    let wallets: HashSet<&str> = trades.iter().map(|t| t.user.as_str()).collect();
+    // The creator's own buys are not demand: they never count as a unique buyer or a wallet (they still count as buys and sells).
+    let uniq: HashSet<&str> = buys.iter().filter(|t| t.user != creator).map(|t| t.user.as_str()).collect();
+    let b30: HashSet<&str> = buys.iter().filter(|t| t.user != creator && now_ms - t.recv_ms <= 30_000).map(|t| t.user.as_str()).collect();
+    let wallets: HashSet<&str> = trades.iter().filter(|t| t.user != creator).map(|t| t.user.as_str()).collect();
     let half = now_ms - (age_secs * 500.0) as i64; // midpoint of the observed window
     let first = buys.iter().filter(|t| t.recv_ms < half).count() as u32;
     let second = buys.iter().filter(|t| t.recv_ms >= half).count() as u32;
@@ -446,6 +447,53 @@ mod tests {
 
     fn creator_gate(o: &Observation) -> bool {
         score(o, &cfg()).gates.iter().any(|g| g.contains("creator is selling"))
+    }
+
+    /// A coin with the given buys (user, seconds after launch, SOL) and sells, scored at 60 s the way the engine does it.
+    fn scored(buys: &[(&str, i64, f64)], sells: &[(&str, i64)]) -> (Observation, Scored) {
+        let mut v_sol = 30.0;
+        let mut t: Vec<Trade> = vec![];
+        let mut all: Vec<(String, bool, i64, f64)> = buys.iter().map(|b| (b.0.to_string(), true, b.1, b.2)).chain(sells.iter().map(|s| (s.0.to_string(), false, s.1, 0.3))).collect();
+        all.sort_by_key(|a| a.2);
+        let mut real = 0.0;
+        for (u, buy, sec, sol) in all {
+            v_sol += if buy { sol } else { -sol };
+            real += if buy { sol } else { -sol };
+            let mut x = tr(&u, buy, sec * 1000, v_sol, real);
+            x.sol = sol;
+            t.push(x);
+        }
+        let o = observe(&t, "creator", 0.0, 30.0 / 1.073e9, 0.0, 60.0, 60_000);
+        let s = score(&o, &cfg());
+        (o, s)
+    }
+
+    #[test]
+    fn what_a_typical_quiet_coin_scores_and_what_the_bar_takes() {
+        // nothing traded: 0
+        let (_, s) = scored(&[], &[]);
+        assert_eq!(s.score, 0.0);
+        // ONE buy in the first half of the minute: about 30. This is the "score around 30" a quiet day shows.
+        let (o, s) = scored(&[("a", 12, 0.3)], &[]);
+        assert_eq!((o.unique_buyers, o.wallets), (1, 1));
+        assert!((25.0..=35.0).contains(&s.score), "one early buy scores about 30: {} {:?}", s.score, s.parts);
+        // three buyers, all early (activity fading, the normal pump.fun shape): the bar is still far away
+        let (_, s) = scored(&[("a", 8, 0.3), ("b", 15, 0.3), ("c", 25, 0.3)], &[]);
+        assert!(s.score < 80.0 && !s.picked && s.gates.iter().any(|g| g.contains("buyers in 30 s")), "{} {:?}", s.score, s.gates);
+        // 5 buyers whose flow is speeding up: the score clears 80, so the SCORE is not what is wrong with a busy coin
+        let busy: Vec<(&str, i64, f64)> = vec![("a", 10, 0.5), ("b", 35, 0.5), ("c", 40, 0.5), ("d", 45, 0.5), ("e", 50, 0.5), ("f", 55, 0.5)];
+        let (o, s) = scored(&busy, &[]);
+        assert!(o.buyers_30s >= 5 && o.buys_second_half > o.buys_first_half);
+        assert!(s.score >= 80.0, "{} {:?}", s.score, s.parts);
+    }
+
+    #[test]
+    fn the_creators_own_buys_never_count_as_unique_buyers_or_wallets() {
+        let (o, s) = scored(&[("creator", 5, 1.0), ("creator", 20, 1.0), ("creator", 40, 1.0), ("a", 50, 0.3)], &[]);
+        assert_eq!((o.unique_buyers, o.wallets, o.buyers_30s), (1, 1, 1), "the creator is not demand");
+        assert_eq!(o.buys, 4, "their buys are still buys");
+        let part = |n: &str| s.parts.iter().find(|p| p.0 == n).map(|p| p.1).unwrap();
+        assert_eq!((part("unique buyers"), part("wallets")), (5.0, 1.0), "1 of 5 buyers and 1 of 15 wallets");
     }
 
     #[test]

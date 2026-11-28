@@ -631,6 +631,23 @@ pub fn on_backtest(db: &Db, now_ms: i64, reports: &[crate::backtest::BtReport]) 
     write_index(db, &root, now_ms);
 }
 
+/// A finished Strategy Lab run: one Lessons note with the leaderboard (does nothing when the vault is not connected).
+pub fn on_lab(db: &Db, now_ms: i64, view: &crate::lab::LabView) {
+    let Some((root, st)) = root_if_on(db) else { return };
+    if !st.lessons {
+        return;
+    }
+    put(db, &root, &format!("Lessons/{} strategy lab.md", day_of(now_ms)), &render_lab(now_ms, view));
+    write_index(db, &root, now_ms);
+}
+
+pub fn render_lab(ts: i64, v: &crate::lab::LabView) -> String {
+    let mut s = format!("---\n{MARKER}\ntype: strategy-lab\nlanes: {}\ntags: [lesson, strategy-lab, paper-only]\n---\n\n# Strategy Lab\n\n#lesson #strategy-lab\n\nRun {}. ", v.lanes.len(), iso_local(ts));
+    s.push_str(&crate::lab::lessons_text(v));
+    s.push_str("\n[[Index]]\n");
+    s
+}
+
 /// After a learning change was approved or undone.
 pub fn on_lessons_changed(db: &Db, now_ms: i64) {
     let Some((root, st)) = root_if_on(db) else { return };

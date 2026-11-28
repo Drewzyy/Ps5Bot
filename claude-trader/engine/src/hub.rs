@@ -19,6 +19,8 @@ struct History {
     stats: Option<EngineEvent>,
     kill: Option<EngineEvent>,
     learning: Option<EngineEvent>,
+    lab: Option<EngineEvent>,
+    lanes: Option<EngineEvent>,
     skipped: Option<EngineEvent>,
     extension: Option<EngineEvent>,
     feed: Option<EngineEvent>,
@@ -90,6 +92,8 @@ impl Hub {
                 EngineEvent::Stats { .. } => h.stats = Some(e.clone()),
                 EngineEvent::Kill(_) => h.kill = Some(e.clone()),
                 EngineEvent::Learning(_) => h.learning = Some(e.clone()),
+                EngineEvent::Lab(_) => h.lab = Some(e.clone()),
+                EngineEvent::Lanes(_) => h.lanes = Some(e.clone()),
                 EngineEvent::Skipped { .. } => h.skipped = Some(e.clone()),
                 EngineEvent::Extension { .. } => h.extension = Some(e.clone()),
                 // sent every 2 s: only the latest is kept, so they never push real events out of the history
@@ -130,6 +134,8 @@ impl Hub {
         out.extend(h.stats.iter().cloned());
         out.extend(h.kill.iter().cloned());
         out.extend(h.learning.iter().cloned());
+        out.extend(h.lab.iter().cloned());
+        out.extend(h.lanes.iter().cloned());
         out.extend(h.skipped.iter().cloned());
         out.extend(h.extension.iter().cloned());
         out.extend(h.feed.iter().cloned());

@@ -139,6 +139,17 @@ pub fn evaluate_r(pos: &mut Position, m: &Market, cfg: &Config, reserve: Option<
         pos.soft_since_ms = None;
     }
 
+    // 3b. Trailing ladder (early-crowd lane): the highest step the PEAK reached sets how far the price may fall from the peak.
+    if !ex.ladder_trails.is_empty() && pos.peak_price > 0.0 {
+        let peak_pct = pos.pct(pos.peak_price);
+        let step = ex.ladder_trails.iter().filter(|l| peak_pct >= l.at_pct - EPS).max_by(|a, b| a.at_pct.partial_cmp(&b.at_pct).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(l) = step {
+            if price <= pos.peak_price * (1.0 - l.trail_pct / 100.0) + 1e-15 {
+                return Some(ExitAction::all("ladder-trail"));
+            }
+        }
+    }
+
     // 4. Take-profit ladder, then the trailing stop on the last piece.
     let done = pos.tranches_done as usize;
     if done < ex.tranches.len() {
@@ -213,7 +224,15 @@ pub fn next_action(pos: &Position, price: f64, now_ms: i64, cfg: &Config) -> Str
         return format!("Under the soft stop: sells in {wait:.0} s unless it recovers above {:+.0}%", ex.soft_stop_pct);
     }
     if let Some(rs) = &ex.reserve_stops {
-        return format!("Sprint: sells at 90% of graduation, or if the SOL in the curve falls {:.0} SOL under its entry level or {:.0} SOL under its peak (now {pct:+.1}%). Max hold in {left:.0} s", rs.below_entry_sol, rs.below_peak_sol);
+        return format!("Holding for graduation: sells at 90% of graduation, or if the SOL in the curve falls {:.0} SOL under its entry level or {:.0} SOL under its peak (now {pct:+.1}%). Max hold in {left:.0} s", rs.below_entry_sol, rs.below_peak_sol);
+    }
+    if !ex.ladder_trails.is_empty() {
+        let peak_pct = pos.pct(pos.peak_price);
+        let armed = ex.ladder_trails.iter().filter(|l| peak_pct >= l.at_pct).last();
+        return match armed {
+            Some(l) => format!("Trailing: sells everything if the price drops {:.0}% from its peak (now {pct:+.1}%). Stop {:+.0}%. Max hold in {left:.0} s", l.trail_pct, ex.hard_stop_pct),
+            None => format!("Waiting for {:+.0}% to start the trailing ladder (now {pct:+.1}%). Stop {:+.0}%. Max hold in {left:.0} s", ex.ladder_trails[0].at_pct, ex.hard_stop_pct),
+        };
     }
     let done = pos.tranches_done as usize;
     if done < ex.tranches.len() {

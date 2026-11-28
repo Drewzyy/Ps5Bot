@@ -95,6 +95,15 @@
     "maxLaunchSlotPullSol": 16, "maxSingleWalletPullSol": 11,
     "stopBelowEntrySol": 20, "stopBelowPeakSol": 40, "maxHoldSeconds": 600, "maxOpen": 3
   },
+  "strategies": {
+    "gradConfirm": { "enabled": true, "style": "grad-confirm", "entryPct": 55, "holdSecs": 60, "abandonDropPts": 20, "abandonFloorPct": 30, "maxAbovePts": 20, "minAgeSecs": 10, "stopDropPts": 20, "maxHoldSeconds": 2700, "maxOpen": 5 },
+    "earlyCrowd": { "enabled": true, "style": "early-crowd", "decisionSecs": 300, "minTraders": 21, "maxBlock0Wallets": 20, "maxBlock0SupplyPct": 50, "telegramBonusTraders": 3, "maxDropFromPeakPct": 40, "ladder": [ { "atPct": 50, "trailPct": 10 }, { "atPct": 100, "trailPct": 15 } ], "stopPct": -30, "maxHoldSeconds": 900, "maxOpen": 3 },
+    "breakout": { "enabled": true, "style": "breakout", "minRealSol": 20, "breakoutPct": 2, "lookbackSlots": 60, "lookbackSecsFallback": 24, "minAgeSecs": 60, "trailPct": 10, "stopPct": -12, "maxHoldSeconds": 600, "maxOpen": 3 },
+    "secondWave": { "enabled": true, "style": "second-wave", "minRunMultiple": 2, "givebackPct": 50, "flowWindowSecs": 30, "minNetFlowSol": 1, "minBuyers": 5, "minAgeSecs": 60, "tp1Pct": 50, "tp1SellPct": 50, "trailPct": 15, "stopPct": -25, "maxHoldSeconds": 600, "maxOpen": 3 },
+    "watchMaxMinutes": 30, "idleDropMinutes": 4,
+    "autoPause": { "enabled": true, "minTrades": 30, "includeMomentum": false },
+    "lab": { "delaysMs": [1000, 2500], "minTrades": 30, "defaultDays": 0, "buyFailPct": 10, "sellFailPct": 15 }
+  },
   "xMonitor": {
     "weights": { "kol": 30, "engagement": 20, "replies": 10, "growth": 10, "integrity": 10, "community": 10, "narrative": 10 },
     "pointsFactor": 0.15,

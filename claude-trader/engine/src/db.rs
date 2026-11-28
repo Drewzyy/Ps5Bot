@@ -76,7 +76,11 @@ impl Db {
              CREATE TABLE IF NOT EXISTS launch_outcomes(
                 mint TEXT PRIMARY KEY, creator TEXT NOT NULL, ts INTEGER NOT NULL, dead INTEGER NOT NULL,
                 peak_mcap REAL, end_mcap REAL, buyers INTEGER);
-             CREATE INDEX IF NOT EXISTS launch_outcomes_creator ON launch_outcomes(creator);",
+             CREATE INDEX IF NOT EXISTS launch_outcomes_creator ON launch_outcomes(creator);
+             CREATE TABLE IF NOT EXISTS fill_drift(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, lane TEXT NOT NULL, mint TEXT NOT NULL, symbol TEXT, signal_ms INTEGER NOT NULL,
+                size_sol REAL, p0 REAL NOT NULL DEFAULT 0, p1 REAL NOT NULL DEFAULT 0, p25 REAL NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS fill_drift_lane ON fill_drift(lane);",
         )
         .map_err(|e| format!("db schema: {e}"))?;
         // older databases were created before the creator fee column existed
@@ -186,6 +190,35 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// Fill drift (SPEC 6d): a signal's price at 0 s, written now; the 1 s and 2.5 s prices are added by `fill_drift_set`.
+    pub fn fill_drift_start(&self, lane: &str, mint: &str, symbol: &str, signal_ms: i64, size_sol: f64, p0: f64) -> i64 {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute("INSERT INTO fill_drift(lane,mint,symbol,signal_ms,size_sol,p0) VALUES(?,?,?,?,?,?)", params![lane, mint, symbol, signal_ms, size_sol, p0]);
+        c.last_insert_rowid()
+    }
+
+    /// `which` is 1 (price 1 s after the signal) or 25 (2.5 s after).
+    pub fn fill_drift_set(&self, id: i64, which: u8, price: f64) {
+        let col = if which == 1 { "p1" } else { "p25" };
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(&format!("UPDATE fill_drift SET {col}=? WHERE id=?"), params![price, id]);
+    }
+
+    /// (signals measured, mean drift at 1 s in percent, mean drift at 2.5 s in percent) for a lane. Positive = the price moved against
+    /// a buyer. Only signals with all three prices count.
+    pub fn fill_drift_summary(&self, lane: &str) -> (u32, f64, f64) {
+        let c = self.conn.lock().unwrap();
+        let Ok(mut st) = c.prepare("SELECT p0,p1,p25 FROM fill_drift WHERE lane=? AND p0>0 AND p1>0 AND p25>0") else { return (0, 0.0, 0.0) };
+        let rows: Vec<(f64, f64, f64)> = st.query_map(params![lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default();
+        if rows.is_empty() {
+            return (0, 0.0, 0.0);
+        }
+        let n = rows.len() as f64;
+        let d1 = rows.iter().map(|r| crate::strategies::drift_pct(r.0, r.1)).sum::<f64>() / n;
+        let d25 = rows.iter().map(|r| crate::strategies::drift_pct(r.0, r.2)).sum::<f64>() / n;
+        (rows.len() as u32, d1, d25)
+    }
+
     pub fn blacklist_creator(&self, wallet: &str, reason: &str, ts: i64) {
         let c = self.conn.lock().unwrap();
         let _ = c.execute(
@@ -207,14 +240,14 @@ impl Db {
     pub fn summary(&self, since_ms: i64) -> (u32, u32, u32, Vec<ReasonCount>) {
         let c = self.conn.lock().unwrap();
         let checked: u32 = c
-            .query_row("SELECT COUNT(DISTINCT mint) FROM decisions WHERE ts>=? AND stage NOT IN ('observation','x-monitor','sprint','funder')", params![since_ms], |r| r.get(0))
+            .query_row("SELECT COUNT(DISTINCT mint) FROM decisions WHERE ts>=? AND stage NOT IN ('observation','x-monitor','sprint','funder') AND stage NOT LIKE 'lane%'", params![since_ms], |r| r.get(0))
             .unwrap_or(0);
         let blocked: u32 = c
-            .query_row("SELECT COUNT(DISTINCT mint) FROM decisions WHERE ts>=? AND stage NOT IN ('observation','x-monitor','sprint','funder') AND outcome='block'", params![since_ms], |r| r.get(0))
+            .query_row("SELECT COUNT(DISTINCT mint) FROM decisions WHERE ts>=? AND stage NOT IN ('observation','x-monitor','sprint','funder') AND stage NOT LIKE 'lane%' AND outcome='block'", params![since_ms], |r| r.get(0))
             .unwrap_or(0);
         let mut by = vec![];
         if let Ok(mut st) = c.prepare(
-            "SELECT reason, COUNT(*) FROM decisions WHERE ts>=? AND stage NOT IN ('observation','x-monitor','sprint','funder') AND outcome='block' GROUP BY reason ORDER BY COUNT(*) DESC",
+            "SELECT reason, COUNT(*) FROM decisions WHERE ts>=? AND stage NOT IN ('observation','x-monitor','sprint','funder') AND stage NOT LIKE 'lane%' AND outcome='block' GROUP BY reason ORDER BY COUNT(*) DESC",
         ) {
             if let Ok(rows) = st.query_map(params![since_ms], |r| Ok(ReasonCount { reason: r.get(0)?, count: r.get(1)? })) {
                 by = rows.flatten().collect();

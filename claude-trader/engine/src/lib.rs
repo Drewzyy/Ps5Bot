@@ -37,6 +37,9 @@ pub mod datadir;
 pub mod funder;
 pub mod stats;
 pub mod sprint;
+pub mod strategies;
+pub mod leaderboard;
+pub mod lab;
 pub mod backtest;
 
 pub use config::Config;

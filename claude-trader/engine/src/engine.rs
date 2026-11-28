@@ -258,6 +258,9 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     let hub_log = hub.clone();
     let feed = if opts.replay.is_some() { TradeFeed::offline() } else { TradeFeed::spawn(rpc.ws_url(), Some(rpc.clone()), Arc::new(move |s| hub_log.log(s))) };
     let rec_dir = opts.recordings_dir().filter(|_| opts.replay.is_none());
+    // the Strategy Lab replays these same recorded files (SPEC 6d); the last result is shown again after a restart
+    let lab = crate::lab::Lab::new(db.clone(), hub.clone(), opts.config.clone(), rec_dir.clone());
+    lab.emit();
     let trader = Trader::new(opts.config.clone(), db.clone(), hub.clone(), feed, if opts.replay.is_some() { None } else { Some(rpc.clone()) }, sol_usd, std::path::PathBuf::from(&opts.logs_dir), opts.replay.is_some());
     if opts.clear_halt {
         trader.clear_halts();
@@ -278,6 +281,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         let pinned = opts.rpc_pinned;
         let replay = opts.replay.is_some();
         let rec2 = recorder.clone();
+        let lab2 = lab.clone();
         hub.set_command_handler(Arc::new(move |cmd| match cmd {
             "kill" => tr.kill("dashboard"),
             "resume" => tr.resume_trading("dashboard"),
@@ -325,6 +329,31 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 None => serde_json::json!({"enabled": false, "files": 0, "bytes": 0, "off": true}).to_string(),
             },
             c if c.starts_with("undo-change:") || c.starts_with("approve-change:") => tr.learning_command(c),
+            // Strategy Lab (SPEC 6d): `lab-run` or `lab-run:{"days":7}`, `lab-cancel`
+            c if c == "lab-run" || c.starts_with("lab-run:") => {
+                let p: crate::lab::LabParams = c.strip_prefix("lab-run:").and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+                lab2.start(p, now_ms())
+            }
+            "lab-cancel" => lab2.cancel(),
+            // lane switches: `lane-set:<lane>:on|off`, `lane-resume:<lane>` (clears an auto-pause)
+            c if c.starts_with("lane-set:") => {
+                let mut it = c["lane-set:".len()..].splitn(2, ':');
+                let (lane, on) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+                match (on, tr.set_lane_enabled(lane, on == "on")) {
+                    ("on" | "off", Ok(())) => {
+                        hub2.emit(EngineEvent::Lanes(Box::new(crate::lab::lanes_view(&tr, now_ms()))));
+                        format!("{lane} is now {on}")
+                    }
+                    ("on" | "off", Err(e)) => e,
+                    _ => "use on or off".into(),
+                }
+            }
+            c if c.starts_with("lane-resume:") => {
+                let lane = &c["lane-resume:".len()..];
+                let was = tr.resume_lane(lane);
+                hub2.emit(EngineEvent::Lanes(Box::new(crate::lab::lanes_view(&tr, now_ms()))));
+                if was { format!("{lane} resumed") } else { format!("{lane} was not paused") }
+            }
             _ => format!("unknown command {cmd}"),
         }));
     }
@@ -620,6 +649,10 @@ async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
     if ctx.cfg.sprint.enabled && ctx.trader.lane(&ctx.cfg.sprint.style).is_some() {
         tokio::spawn(sprint_watch(ctx.clone(), t.clone(), t0, facts.clone()));
     }
+    // the slow paper-only strategy lanes (SPEC 6d) watch the same coin for up to `watchMaxMinutes`
+    if ctx.cfg.strategies.styles().iter().any(|s| ctx.trader.lane_enabled(s)) {
+        tokio::spawn(strategy_watch(ctx.clone(), t.clone(), t0, facts.clone()));
+    }
     observe_and_trade(ctx, t, t0, facts).await;
 }
 
@@ -685,6 +718,14 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
         if xe.status == crate::xmon::score::XStatus::Ready || blocked {
             ctx.hub.emit(EngineEvent::Pulse { from: AgentId::XMonitor, to: AgentId::TokenPicker, text: format!("{}: X community {}", t.symbol, if blocked { "blocked".to_string() } else { format!("{:.0} (+{} points)", xe.score, xe.points) }) });
         }
+    }
+
+    // numbers for the strategy lanes (second wave, breakout, early crowd, smart wallets), logged for EVERY scored coin so the lanes can be tuned later
+    {
+        let bad = creator_reputation(&ctx, &t.trader_public_key);
+        let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &facts.launch_trades, create_slot: facts.create_slot, has_telegram: !facts.links.telegram.is_empty(), creator_bad: bad.as_deref() };
+        let f = crate::strategies::features(&trades, &info, now, &ctx.cfg.strategies.breakout);
+        ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "lane-features".into(), outcome: "pass".into(), reason: String::new(), detail: serde_json::to_string(&f).unwrap_or_default(), verdict: String::new() });
     }
 
     // serial rugger bookkeeping and "seen trending"
@@ -793,10 +834,12 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
         gates: gates.clone(),
     });
     let reason = if picked { String::new() } else if sc.score < mcfg.observation.min_score { "LOW_SCORE".to_string() } else { "GATE".to_string() };
+    // the five parts are always written, so a low score can be read: which part gave how many points
+    let parts_txt = sc.parts.iter().map(|(n, v)| format!("{n} {v:.0}")).collect::<Vec<_>>().join(", ");
     let detail = if picked {
-        format!("Score {:.1} (needs {}). All entry gates hold.", sc.score, mcfg.observation.min_score)
+        format!("Score {:.1} (needs {}). All entry gates hold. Parts: {parts_txt}. Wallets {}, trades {}.", sc.score, mcfg.observation.min_score, obs.wallets, obs.buys + obs.sells)
     } else {
-        format!("Score {:.1} (needs {}). {}", sc.score, mcfg.observation.min_score, gates.join("; "))
+        format!("Score {:.1} (needs {}). {} Parts: {parts_txt}. Wallets {}, trades {}.", sc.score, mcfg.observation.min_score, gates.join("; "), obs.wallets, obs.buys + obs.sells)
     };
     ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "observation".into(), outcome: if picked { "pass" } else { "block" }.into(), reason, detail: detail.clone(), verdict: String::new() });
     ctx.hub.emit(EngineEvent::Decision { ts: now, agent: AgentId::TokenPicker, text: format!("{}: {detail}", t.symbol) });
@@ -938,6 +981,138 @@ async fn sprint_watch_with(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: ChainF
         ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "sprint".into(), outcome: "block".into(), reason: "SPRINT_GATE".into(), detail: format!("Reached the sprint window but was not entered: {}", why.join("; ")), verdict: String::new() });
     }
     ctx.trader.release_feed(&t.mint);
+}
+
+/// The paper-only strategy lanes (SPEC 6d: grad-confirm, early-crowd, breakout, second-wave). One watcher per coin runs every lane once a
+/// second with the same pure rules the backtester uses (`strategies::verdict_for`). A lane that says "enter" still needs the shared
+/// Scam Shield veto: the graded launch-slot check (insiders and the creation block), the pre-buy rules (bundles, wash volume, mayhem
+/// and non-SOL coins), RugCheck or the on-chain fallback, and X Monitor. Each lane enters at most once per coin; every lane that
+/// finishes without entering leaves one decision row (stage `lane:<name>`) with its reason.
+async fn strategy_watch(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, facts: ChainFacts) {
+    strategy_watch_with(ctx, t, t0, facts, 1000).await;
+}
+
+fn creator_reputation(ctx: &Ctx, creator: &str) -> Option<String> {
+    if let Some(r) = ctx.db.blacklist_reason(creator) {
+        return Some(format!("on the blacklist ({r})"));
+    }
+    let (launches, dead) = ctx.db.creator_outcomes(creator);
+    if launches >= 2 && dead as f64 / launches as f64 >= 0.8 {
+        return Some(format!("{dead} of {launches} earlier launches died"));
+    }
+    None
+}
+
+async fn strategy_watch_with(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: ChainFacts, tick_ms: u64) {
+    let st = ctx.cfg.strategies.clone();
+    let styles = st.styles();
+    ctx.trader.hold_feed(&t.mint, &t.bonding_curve_key);
+    let launch_price = if t.v_tokens_in_bonding_curve > 0.0 { t.v_sol_in_bonding_curve / t.v_tokens_in_bonding_curve } else { 0.0 };
+    let has_telegram = !facts.links.telegram.is_empty();
+    let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut closest: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    loop {
+        tokio::time::sleep(Duration::from_millis(tick_ms)).await;
+        let now = now_ms();
+        if ctx.trader.is_killed() || ctx.trader.is_updating() || now - t0 > (st.watch_max_minutes as i64 + 1) * 60_000 {
+            break;
+        }
+        if ctx.mon.no_buys() {
+            continue; // the feed is down: nothing can be judged, and the lanes never enter blind
+        }
+        let trades = ctx.trader.feed.store.snapshot(&t.mint);
+        let bad = creator_reputation(&ctx, &t.trader_public_key);
+        let launch_trades = facts.launch_trades.clone();
+        let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot: facts.create_slot, has_telegram, creator_bad: bad.as_deref() };
+        let mut veto: Option<Result<f64, String>> = None; // computed once a tick, only when a lane wants in
+        for style in &styles {
+            if done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() {
+                continue;
+            }
+            if let Some(why) = crate::strategies::watch_over(style, &st, &trades, t0, now) {
+                done.insert(style.clone());
+                lane_decision(&ctx, &t, style, "block", "LANE_WINDOW", &format!("Not entered: {}. Closest: {}", why, closest.get(style).cloned().unwrap_or_else(|| "nothing recorded".into())));
+                continue;
+            }
+            if ctx.trader.lane_open(style) >= st.max_open_for(style) {
+                continue;
+            }
+            match crate::strategies::verdict_for(style, &st, &trades, &info, now) {
+                crate::strategies::Verdict::Wait(w) => {
+                    closest.insert(style.clone(), w);
+                }
+                crate::strategies::Verdict::Reject(r) => {
+                    done.insert(style.clone());
+                    lane_decision(&ctx, &t, style, "block", "LANE_RULE", &format!("Not entered: {r}"));
+                }
+                crate::strategies::Verdict::Enter(detail) => {
+                    if veto.is_none() {
+                        veto = Some(shared_veto(&ctx, &t, &trades, &mut facts).await);
+                    }
+                    match veto.clone().unwrap() {
+                        Err(why) => {
+                            done.insert(style.clone());
+                            lane_decision(&ctx, &t, style, "block", "LANE_VETO", &format!("The rules said enter ({detail}) but {why}"));
+                        }
+                        Ok(size_factor) => {
+                            done.insert(style.clone());
+                            let age_secs = (now - t0) as f64 / 1000.0;
+                            let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
+                            let xe = ctx.xmon.evaluate(&t.mint, now);
+                            let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)) };
+                            let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
+                            lane_decision(&ctx, &t, style, "pass", "", &format!("Entry: {detail}"));
+                            ctx.hub.log(format!("TRADE[{style}] {} {detail}", t.symbol));
+                            pulse(&ctx, AgentId::TokenPicker, AgentId::Executor, format!("{} pick {} handed to Executor", crate::lab::lane_label(style), t.symbol), &t.mint);
+                            let _ = ctx.trader.try_enter(style, &pick).await;
+                        }
+                    }
+                }
+            }
+        }
+        if styles.iter().all(|s| done.contains(s)) {
+            break;
+        }
+    }
+    // lanes still undecided when the watch ended get their one closing row
+    for style in &styles {
+        if !done.contains(style) && ctx.trader.lane_enabled(style) && ctx.trader.lane_pause_note(style).is_none() {
+            lane_decision(&ctx, &t, style, "block", "LANE_WINDOW", &format!("Not entered: the watch ended. Closest: {}", closest.get(style).cloned().unwrap_or_else(|| "nothing recorded".into())));
+        }
+    }
+    ctx.trader.release_feed(&t.mint);
+}
+
+fn lane_decision(ctx: &Ctx, t: &FeedMsg, style: &str, outcome: &str, reason: &str, detail: &str) {
+    ctx.db.insert_decision(&DecisionRow { ts: now_ms(), mint: t.mint.clone(), symbol: t.symbol.clone(), stage: format!("lane:{style}"), outcome: outcome.into(), reason: reason.into(), detail: detail.into(), verdict: String::new() });
+}
+
+/// What every strategy lane must pass before a buy, the same as the other lanes: Scam Shield's graded launch-slot check, pre-buy rules,
+/// the RugCheck verdict (or the half-size on-chain fallback), and X Monitor. Ok(size factor) or Err(plain reason).
+async fn shared_veto(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &mut ChainFacts) -> Result<f64, String> {
+    let curve = trades.iter().max_by_key(|x| (x.slot, x.recv_ms)).map(|l| crate::curve::Curve { v_sol: l.v_sol, v_tokens: l.v_tokens, real_sol: l.real_sol });
+    let (_, grade) = ctx.shield.launch_grade(&t.trader_public_key, trades, facts, curve);
+    if grade.blocks() {
+        return Err(format!("Scam Shield pre-buy: {}", grade.code));
+    }
+    let d = decide(ctx.shield.pre_buy(trades, facts).into_iter().collect());
+    if let Some(b) = &d.block {
+        return Err(format!("Scam Shield pre-buy: {}", b.code));
+    }
+    let (gate, recs) = ctx.shield.rug_gate(t, facts).await;
+    for (stage, dd) in &recs {
+        record(ctx, t, stage, dd);
+    }
+    let factor = match gate {
+        RugGate::Full => 1.0,
+        RugGate::Half => FALLBACK_SIZE_FACTOR,
+        RugGate::Block(code) => return Err(format!("Scam Shield: RugCheck / on-chain check ({code})")),
+    };
+    let xe = ctx.xmon.evaluate(&t.mint, now_ms());
+    if xe.is_blocked() {
+        return Err(format!("X Monitor block: {}", xe.blocks.first().cloned().unwrap_or_default()));
+    }
+    Ok(factor)
 }
 
 /// Five minutes after a high-scoring coin was skipped: what did its price do? Recorded as an efficiency note.

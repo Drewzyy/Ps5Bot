@@ -27,7 +27,18 @@ use crate::shield::rules::{self, SlotTx};
 use serde::Serialize;
 use std::collections::HashSet;
 
-pub const LANES: [&str; 3] = ["momentum", "dip-40pct", "deep-sprint"];
+/// The lanes with their shipped names. `all_lanes` gives the names of a given config.
+pub const LANES: [&str; 7] = ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave"];
+
+pub fn all_lanes(cfg: &Config) -> Vec<String> {
+    let mut v = vec!["momentum".to_string(), cfg.entry.paper_variant.style.clone(), cfg.sprint.style.clone()];
+    v.extend(cfg.strategies.styles());
+    v
+}
+
+fn is_strategy_lane(cfg: &Config, lane: &str) -> bool {
+    cfg.strategies.styles().iter().any(|s| s == lane)
+}
 
 #[derive(Debug, Clone)]
 pub struct BtOpts {
@@ -38,12 +49,16 @@ pub struct BtOpts {
     pub size_sol: f64,
     /// Share of the time range (the newest trades) kept as the holdout, in percent.
     pub holdout_pct: f64,
+    /// Share of entries that fail, and of exit attempts that fail and are retried a second later (0 = none). Chosen per coin by a fixed
+    /// pseudo-random draw, so a run is repeatable.
+    pub buy_fail_pct: f64,
+    pub sell_fail_pct: f64,
 }
 
 impl BtOpts {
     pub fn new(lane: &str, cfg: Config) -> BtOpts {
         let size = crate::risk::RiskState::new(&cfg.risk, cfg.paper.bankroll_sol, 0).size();
-        BtOpts { lane: lane.into(), cfg, delay_ms: 2000, size_sol: size, holdout_pct: 30.0 }
+        BtOpts { lane: lane.into(), cfg, delay_ms: 2000, size_sol: size, holdout_pct: 30.0, buy_fail_pct: 0.0, sell_fail_pct: 0.0 }
     }
 }
 
@@ -60,6 +75,8 @@ pub struct BtTrade {
     pub ret: f64,
     pub reason: String,
     pub hold_secs: f64,
+    /// Signal time (the decision), before the delay.
+    pub signal_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
@@ -73,6 +90,17 @@ pub struct Summary {
     pub ci_low_pct: Option<f64>,
     pub ci_high_pct: Option<f64>,
     pub profit_factor: Option<f64>,
+    pub avg_pnl_sol: f64,
+    pub max_drawdown_sol: f64,
+}
+
+/// How far the price moved against a buyer between the signal and 1 s / 2.5 s later, averaged over the lane's signals.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriftStat {
+    pub signals: u32,
+    pub mean_1s_pct: f64,
+    pub mean_25s_pct: f64,
 }
 
 pub fn summarize(trades: &[&BtTrade], resamples: u32) -> Summary {
@@ -90,6 +118,8 @@ pub fn summarize(trades: &[&BtTrade], resamples: u32) -> Summary {
         ci_low_pct: ci.map(|c| c.1 * 100.0),
         ci_high_pct: ci.map(|c| c.2 * 100.0),
         profit_factor: if loss > 0.0 { Some(gain / loss) } else { None },
+        avg_pnl_sol: if trades.is_empty() { 0.0 } else { trades.iter().map(|t| t.pnl_sol).sum::<f64>() / trades.len() as f64 },
+        max_drawdown_sol: crate::leaderboard::max_drawdown(&trades.iter().map(|t| t.pnl_sol).collect::<Vec<_>>()),
     }
 }
 
@@ -104,6 +134,9 @@ pub struct BtReport {
     pub skipped_other: u32,
     /// Coins that reached the lane's decision but did not pass its rules.
     pub rejected: u32,
+    /// Entries lost to the simulated failure rate.
+    pub failed_buys: u32,
+    pub drift: DriftStat,
     pub trades: Vec<BtTrade>,
     pub all: Summary,
     pub train: Summary,
@@ -250,9 +283,92 @@ fn decide_entry(c: &Coin, o: &BtOpts) -> Verdict {
     }
 }
 
+/// Strategy lanes (SPEC 6d): watch the coin second by second (only at moments with a new trade, plus the moments that matter without
+/// one) with the same pure rules the live watcher uses, then apply the checks that run on trades alone. Returns the verdict and the last
+/// moment looked at (the gap check needs the span that was really used).
+fn decide_strategy(c: &Coin, o: &BtOpts) -> (Verdict, i64) {
+    let cfg = &o.cfg;
+    let st = &cfg.strategies;
+    let msg = c.msg;
+    if msg.is_mayhem_mode || crate::pump::quote_is_non_sol(&msg.quote_mint) {
+        return (Verdict::Skip, c.t0);
+    }
+    if rules::creator_holding_rule(rules::creator_initial_pct(msg.initial_buy), cfg.filters.max_creator_holding_pct, &msg.trader_public_key).blocks() {
+        return (Verdict::Reject, c.t0);
+    }
+    let launch_price = if msg.v_tokens_in_bonding_curve > 0.0 { msg.v_sol_in_bonding_curve / msg.v_tokens_in_bonding_curve } else { 0.0 };
+    let info = crate::strategies::CoinInfo { t0: c.t0, creator: &msg.trader_public_key, launch_price, launch_trades: c.launch_trades, create_slot: c.create_slot, has_telegram: false, creator_bad: None };
+    let (mut t, mut n_prev, mut last_eval) = (c.t0, 0usize, c.t0);
+    loop {
+        t += 1000;
+        let n = c.trades.partition_point(|x| x.recv_ms <= t);
+        let seen = &c.trades[..n];
+        if crate::strategies::watch_over(&o.lane, st, seen, c.t0, t).is_some() {
+            return (Verdict::Reject, last_eval);
+        }
+        if n == n_prev && !crate::strategies::is_special_time(&o.lane, st, c.t0, t) {
+            continue;
+        }
+        n_prev = n;
+        last_eval = t;
+        match crate::strategies::verdict_for(&o.lane, st, seen, &info, t) {
+            crate::strategies::Verdict::Reject(_) => return (Verdict::Reject, t),
+            crate::strategies::Verdict::Wait(_) => {}
+            crate::strategies::Verdict::Enter(_) => {
+                // the checks that run on trades alone: the graded launch group and the pre-buy rules (SPEC 5, 7b)
+                let mut all: Vec<Trade> = c.launch_trades.to_vec();
+                all.extend(seen.iter().cloned());
+                let curve = seen.iter().max_by_key(|x| (x.slot, x.recv_ms)).map(curve_of);
+                let exp = launch::launch_exposure(&all, &msg.trader_public_key, c.create_slot, curve);
+                let grade_blocks = cfg.filters.graded.enabled && launch::grade(&exp, &cfg.filters.graded).blocks();
+                if grade_blocks || !trade_rules(cfg, seen, t, None).is_empty() {
+                    return (Verdict::Reject, t);
+                }
+                return (Verdict::Enter(t), t);
+            }
+        }
+    }
+}
+
 /// Buy at the curve `delay` after the decision and manage the position with the real exit engine until it is closed.
-fn run_position(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<BtTrade> {
-    let lane_cfg = if o.lane == "deep-sprint" { o.cfg.sprint.lane_config(&o.cfg) } else { o.cfg.clone() };
+enum Placed {
+    Trade(BtTrade),
+    /// The simulated failure rate removed this entry.
+    BuyFailed,
+    /// The fill could not be priced or moved more than the slippage cap.
+    Refused,
+}
+
+/// A repeatable draw in [0, 100) for one coin, lane, delay and purpose, so the same recording always gives the same result.
+fn draw_pct(mint: &str, lane: &str, delay_ms: i64, salt: u64) -> f64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for b in mint.bytes().chain(lane.bytes()).chain(delay_ms.to_le_bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    crate::curve::Rng::new(h).f64() * 100.0
+}
+
+fn lane_config_for(o: &BtOpts) -> Config {
+    if o.lane == o.cfg.sprint.style {
+        o.cfg.sprint.lane_config(&o.cfg)
+    } else {
+        o.cfg.strategies.lane_config(&o.lane, &o.cfg).unwrap_or_else(|| o.cfg.clone())
+    }
+}
+
+fn run_position(c: &Coin, decision_ms: i64, o: &BtOpts) -> Placed {
+    if o.buy_fail_pct > 0.0 && draw_pct(&c.msg.mint, &o.lane, o.delay_ms, 1) < o.buy_fail_pct {
+        return Placed::BuyFailed;
+    }
+    match run_position_inner(c, decision_ms, o) {
+        Some(t) => Placed::Trade(t),
+        None => Placed::Refused,
+    }
+}
+
+fn run_position_inner(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<BtTrade> {
+    let lane_cfg = lane_config_for(o);
     let fees = FeeModel::from_config(&o.cfg);
     let quote_curve = curve_at(c.trades, decision_ms)?;
     let fill_ms = decision_ms + o.delay_ms;
@@ -291,6 +407,10 @@ fn run_position(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<BtTrade> {
         let market = Market { now_ms: now, price, real_sol: known.real_sol, trades: seen, feed_ok_since_ms: 0, migrated: false };
         let reserve = lane_cfg.exits.reserve_stops.map(|_| Reserve { entry_real_sol: entry_real, peak_real_sol: peak_real });
         let mut action = exits::evaluate_r(&mut pos, &market, &lane_cfg, reserve);
+        // a failed exit attempt is tried again a second later at that moment's price
+        if action.is_some() && o.sell_fail_pct > 0.0 && now <= limit && now <= last_ms + 400_000 && draw_pct(&c.msg.mint, &o.lane, o.delay_ms, 100 + ((now - fill_ms) / step.max(1)) as u64) < o.sell_fail_pct {
+            continue;
+        }
         if action.is_none() && (now > limit || now > last_ms + 400_000) {
             action = Some(exits::ExitAction { reason: "data-end".into(), sell_all: true, fraction: 1.0, of_remaining: true, tranche: None, taper: false });
         }
@@ -314,37 +434,76 @@ fn run_position(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<BtTrade> {
         }
     }
     let exit_ms = pos.exit_ms.unwrap_or(now);
-    Some(BtTrade { mint: pos.mint.clone(), symbol: pos.symbol.clone(), entry_ms: fill_ms, exit_ms, size_sol: size, pnl_sol: pos.pnl_sol, ret: if size > 0.0 { pos.pnl_sol / size } else { 0.0 }, reason: pos.exit_reason.clone(), hold_secs: (exit_ms - fill_ms) as f64 / 1000.0 })
+    Some(BtTrade { mint: pos.mint.clone(), symbol: pos.symbol.clone(), entry_ms: fill_ms, exit_ms, size_sol: size, pnl_sol: pos.pnl_sol, ret: if size > 0.0 { pos.pnl_sol / size } else { 0.0 }, reason: pos.exit_reason.clone(), hold_secs: (exit_ms - fill_ms) as f64 / 1000.0, signal_ms: decision_ms })
 }
 
 /// Run one lane over a whole recording.
 pub fn run(rec: &Recording, o: &BtOpts) -> BtReport {
+    run_with(rec, o, &|_, _| {}, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// `progress(done, total)` is called as coins are processed; setting `cancel` stops early (the report then holds what was done).
+pub fn run_with(rec: &Recording, o: &BtOpts, progress: &dyn Fn(u32, u32), cancel: &std::sync::atomic::AtomicBool) -> BtReport {
     let mut trades_out: Vec<BtTrade> = vec![];
-    let (mut coins, mut skipped_gap, mut skipped_other, mut rejected) = (0u32, 0u32, 0u32, 0u32);
+    let (mut coins, mut skipped_gap, mut skipped_other, mut rejected, mut failed_buys) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let strategy = is_strategy_lane(&o.cfg, &o.lane);
     let hold_after = o.cfg.exits.max_hold_seconds.max(o.cfg.sprint.max_hold_seconds) as i64 * 1000 + 10_000;
     let horizon = match o.lane.as_str() {
         "deep-sprint" => 150_000,
         l if l == o.cfg.entry.paper_variant.style => 240_000,
         _ => o.cfg.entry.min_age_seconds as i64 * 1000,
     } + hold_after;
+    let strategy_hold = o.cfg.strategies.max_hold_for(&o.lane).unwrap_or(0) as i64 * 1000 + 40_000;
+    let gap_in = |from: i64, to: i64| rec.gaps.iter().any(|(g0, g1, _)| *g0 < to && *g1 > from);
     let none: Vec<Trade> = vec![];
-    for (t0, msg) in &rec.launches {
+    let total = rec.launches.len() as u32;
+    let (mut d_n, mut d_1, mut d_25) = (0u32, 0.0f64, 0.0f64);
+    for (i, (t0, msg)) in rec.launches.iter().enumerate() {
+        if i % 50 == 0 {
+            progress(i as u32, total);
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+        }
         coins += 1;
-        if rec.gaps.iter().any(|(from, to, _)| *from < t0 + horizon && *to > *t0) {
+        if !strategy && gap_in(*t0, t0 + horizon) {
             skipped_gap += 1;
             continue;
         }
         let trades = rec.trades.get(&msg.mint).unwrap_or(&none);
         let c = Coin { msg, t0: *t0, trades, launch_trades: rec.launch_trades.get(&msg.mint).map(|v| v.as_slice()).unwrap_or(&[]), create_slot: rec.create_slots.get(&msg.mint).copied() };
-        match decide_entry(&c, o) {
+        let (verdict, used_to) = if strategy { decide_strategy(&c, o) } else { (decide_entry(&c, o), 0) };
+        // a strategy lane watches for up to half an hour and holds for up to 45 minutes, so the gap check covers only the span it really used
+        if strategy {
+            let end = match &verdict {
+                Verdict::Enter(at) => at + o.delay_ms + strategy_hold,
+                _ => used_to,
+            };
+            if !matches!(verdict, Verdict::Skip) && gap_in(*t0, end) {
+                skipped_gap += 1;
+                continue;
+            }
+        }
+        match verdict {
             Verdict::Skip => skipped_other += 1,
             Verdict::Reject => rejected += 1,
-            Verdict::Enter(at) => match run_position(&c, at, o) {
-                Some(t) => trades_out.push(t),
-                None => rejected += 1,
-            },
+            Verdict::Enter(at) => {
+                // fill drift: what the same buy would have paid at the signal, 1 s and 2.5 s later
+                let at_ms = |ms: i64| curve_at(c.trades, ms);
+                if let Some(p) = crate::strategies::fill_prices(&at_ms, at, o.size_sol * (1.0 - FeeModel::from_config(&o.cfg).pct_per_side() / 100.0)) {
+                    d_n += 1;
+                    d_1 += crate::strategies::drift_pct(p.p0, p.p1);
+                    d_25 += crate::strategies::drift_pct(p.p0, p.p25);
+                }
+                match run_position(&c, at, o) {
+                    Placed::Trade(t) => trades_out.push(t),
+                    Placed::BuyFailed => failed_buys += 1,
+                    Placed::Refused => rejected += 1,
+                }
+            }
         }
     }
+    progress(total, total);
     trades_out.sort_by_key(|t| t.entry_ms);
     let n = trades_out.len();
     let hold_n = if n == 0 { 0 } else { ((n as f64 * o.holdout_pct / 100.0).round() as usize).clamp(1, n) };
@@ -360,7 +519,8 @@ pub fn run(rec: &Recording, o: &BtOpts) -> BtReport {
         (Some(a), Some(b)) => format!("{} to {}", day(a.0), day(b.0)),
         _ => "no launches".into(),
     };
-    BtReport { lane: o.lane.clone(), coins, skipped_gap, skipped_other, rejected, all: summarize(&all, rs), train: summarize(&train, rs), holdout: summarize(&hold, rs), holdout_ok: ok, holdout_note: note, delay_ms: o.delay_ms, size_sol: o.size_sol, range, trades: trades_out }
+    let drift = DriftStat { signals: d_n, mean_1s_pct: if d_n > 0 { d_1 / d_n as f64 } else { 0.0 }, mean_25s_pct: if d_n > 0 { d_25 / d_n as f64 } else { 0.0 } };
+    BtReport { lane: o.lane.clone(), coins, skipped_gap, skipped_other, rejected, failed_buys, drift, all: summarize(&all, rs), train: summarize(&train, rs), holdout: summarize(&hold, rs), holdout_ok: ok, holdout_note: note, delay_ms: o.delay_ms, size_sol: o.size_sol, range, trades: trades_out }
 }
 
 fn pct(x: f64) -> String {
@@ -378,7 +538,10 @@ fn line(name: &str, s: &Summary) -> String {
 /// Plain-text report, with the limits of the method printed under the numbers.
 pub fn format_report(r: &BtReport) -> String {
     let mut s = format!("BACKTEST lane {} over {} ({} launches)\n", r.lane, r.range, r.coins);
-    s += &format!("  entry delay {} ms, trade size {} SOL. Skipped: {} coins overlapping a feed gap, {} the lane cannot judge. {} coins did not pass the lane's rules.\n", r.delay_ms, r.size_sol, r.skipped_gap, r.skipped_other, r.rejected);
+    s += &format!("  entry delay {} ms, trade size {} SOL. Skipped: {} coins overlapping a feed gap, {} the lane cannot judge. {} coins did not pass the lane's rules.{}\n", r.delay_ms, r.size_sol, r.skipped_gap, r.skipped_other, r.rejected, if r.failed_buys > 0 { format!(" {} entries lost to the simulated failure rate.", r.failed_buys) } else { String::new() });
+    if r.drift.signals > 0 {
+        s += &format!("  Fill drift over {} signals: the price a buyer would have paid moved {:+.2}% by 1 s and {:+.2}% by 2.5 s.\n", r.drift.signals, r.drift.mean_1s_pct, r.drift.mean_25s_pct);
+    }
     s += &line("all", &r.all);
     s += "\n";
     s += &line("train", &r.train);
@@ -391,7 +554,7 @@ pub fn format_report(r: &BtReport) -> String {
 
 /// `engine-cli backtest ...` (also used by tests): returns the text to print.
 /// `--data DIR` recordings folder, `--lane momentum|dip-40pct|deep-sprint|all`, `--config PATH`, `--delay-ms N` (default 2000),
-/// `--from DAY` / `--to DAY` (UTC, YYYY-MM-DD), `--holdout-pct N` (default 30), `--json`.
+/// `--from DAY` / `--to DAY` (UTC, YYYY-MM-DD), `--holdout-pct N` (default 30), `--buy-fail-pct N`, `--sell-fail-pct N`, `--json`.
 pub fn cli(args: &[String], default_cfg: &std::path::Path) -> Result<String, String> {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
     let cfg_path = arg("--config").map(std::path::PathBuf::from).unwrap_or_else(|| default_cfg.to_path_buf());
@@ -402,7 +565,8 @@ pub fn cli(args: &[String], default_cfg: &std::path::Path) -> Result<String, Str
         return Err(format!("no recording files in {}. The app writes them while it runs (Settings > Recording).", dir.display()));
     }
     let lane = arg("--lane").unwrap_or_else(|| "all".into());
-    let lanes: Vec<&str> = if lane == "all" { LANES.to_vec() } else if LANES.contains(&lane.as_str()) { vec![lane.as_str()] } else { return Err(format!("unknown lane {lane:?}: use momentum, dip-40pct, deep-sprint or all")) };
+    let known = all_lanes(&cfg);
+    let lanes: Vec<&str> = if lane == "all" { known.iter().map(|s| s.as_str()).collect() } else if known.contains(&lane) { vec![lane.as_str()] } else { return Err(format!("unknown lane {lane:?}: use {} or all", known.join(", "))) };
     let mut out = format!("Recording: {} file(s), {} launches, {} coins with trades, {} feed gap(s), {} unreadable line(s).\n", rec.files, rec.launches.len(), rec.trades.len(), rec.gaps.len(), rec.bad_lines);
     let mut reports = vec![];
     for l in lanes {
@@ -415,6 +579,12 @@ pub fn cli(args: &[String], default_cfg: &std::path::Path) -> Result<String, Str
         }
         if let Some(sz) = arg("--size").and_then(|v| v.parse().ok()) {
             o.size_sol = sz;
+        }
+        if let Some(v) = arg("--buy-fail-pct").and_then(|v| v.parse().ok()) {
+            o.buy_fail_pct = v;
+        }
+        if let Some(v) = arg("--sell-fail-pct").and_then(|v| v.parse().ok()) {
+            o.sell_fail_pct = v;
         }
         reports.push(run(&rec, &o));
     }
@@ -557,7 +727,7 @@ mod tests {
 
     #[test]
     fn the_report_splits_a_time_ordered_holdout_and_applies_the_promotion_rule() {
-        let mk = |i: i64, ret: f64| BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 1, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), hold_secs: 1.0 };
+        let mk = |i: i64, ret: f64| BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 1, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), hold_secs: 1.0, signal_ms: i };
         let all: Vec<BtTrade> = (0..60).map(|i| mk(i, if i % 3 == 0 { -0.02 } else { 0.04 })).collect();
         let refs: Vec<&BtTrade> = all.iter().collect();
         let s = summarize(&refs, 2000);
