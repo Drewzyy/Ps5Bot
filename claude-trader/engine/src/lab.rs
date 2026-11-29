@@ -30,6 +30,13 @@ pub fn lane_label(style: &str) -> String {
         "early-crowd" => "Early crowd".into(),
         "breakout" => "Breakout".into(),
         "second-wave" => "Second wave".into(),
+        "sweep-reclaim" => "Sweep and reclaim".into(),
+        "bos-fvg" => "Break and gap".into(),
+        "proof-momentum" => "Momentum after proof".into(),
+        "dip-reclaim" => "Dip reclaim".into(),
+        "attention-early" => "Attention early".into(),
+        "attention-early-clean" => "Attention early, clean".into(),
+        "quick-scalp" => "Quick scalp".into(),
         "shadow" => "Test lane".into(),
         other => other.into(),
     }
@@ -53,6 +60,11 @@ pub struct LabLane {
     pub skipped_gap: u32,
     pub skipped_other: u32,
     pub failed_buys: u32,
+    /// Setups the cost rule turned away, and entries the near-graduation experiment kept out.
+    #[serde(default)]
+    pub cost_rejected: u32,
+    #[serde(default)]
+    pub near_grad_skips: u32,
     /// How far the price moved against a buyer between the signal and 1 s / 2.5 s later (positive = worse).
     pub drift_signals: u32,
     pub drift_1s_pct: f64,
@@ -118,6 +130,9 @@ pub struct LabView {
     pub sell_fail_pct: f64,
     pub lanes: Vec<LabLane>,
     pub score_check: Option<ScoreCheck>,
+    /// The last exit comparison (one lane, three exit sets).
+    #[serde(default)]
+    pub exit_compare: Option<backtest::ExitCompare>,
     pub limits: String,
 }
 
@@ -140,6 +155,8 @@ pub fn lab_lane(fast: &BtReport, slow: &BtReport, min_trades: u32, resamples: u3
         skipped_gap: fast.skipped_gap,
         skipped_other: fast.skipped_other,
         failed_buys: fast.failed_buys,
+        cost_rejected: fast.cost_rejected,
+        near_grad_skips: fast.near_grad_skips,
         drift_signals: fast.drift.signals,
         drift_1s_pct: fast.drift.mean_1s_pct,
         drift_25s_pct: fast.drift.mean_25s_pct,
@@ -288,7 +305,8 @@ impl Lab {
         let days = if params.days > 0 { params.days } else { self.cfg.strategies.lab.default_days };
         self.set(|v| {
             let keep = std::mem::take(&mut v.lanes);
-            *v = LabView { running: true, started_ms: now_ms, stage: "Reading the recorded files".into(), days_asked: days, limits: LIMITS.into(), min_trades: self.cfg.strategies.lab.min_trades, buy_fail_pct: self.cfg.strategies.lab.buy_fail_pct, sell_fail_pct: self.cfg.strategies.lab.sell_fail_pct, lanes: keep, ..Default::default() };
+            let keep_cmp = v.exit_compare.take();
+            *v = LabView { running: true, started_ms: now_ms, stage: "Reading the recorded files".into(), days_asked: days, limits: LIMITS.into(), min_trades: self.cfg.strategies.lab.min_trades, buy_fail_pct: self.cfg.strategies.lab.buy_fail_pct, sell_fail_pct: self.cfg.strategies.lab.sell_fail_pct, lanes: keep, exit_compare: keep_cmp, ..Default::default() };
         });
         self.emit();
         std::thread::spawn(move || {
@@ -314,6 +332,68 @@ impl Lab {
             }
         });
         "Lab run started. It runs in the background.".into()
+    }
+
+    /// Replay one lane's entries with three exit sets and show them side by side. Runs in the background like a Lab run.
+    pub fn start_compare(self: &Arc<Self>, lane: String, days: u32, now_ms: i64) -> String {
+        if !backtest::all_lanes(&self.cfg).iter().any(|l| *l == lane) {
+            return format!("Unknown lane {lane}.");
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return "A Lab run is already going.".into();
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        let lab = self.clone();
+        let days = if days > 0 { days } else { self.cfg.strategies.lab.default_days };
+        self.set(|v| {
+            v.running = true;
+            v.cancelled = false;
+            v.error = String::new();
+            v.started_ms = now_ms;
+            v.progress_pct = 0.0;
+            v.stage = format!("Comparing exits for {}", lane_label(&lane));
+        });
+        self.emit();
+        std::thread::spawn(move || {
+            let res = lab.compare(&lane, days, now_ms);
+            if let Err(e) = res {
+                lab.set(|v| {
+                    v.error = e;
+                    v.stage = "Stopped".into();
+                });
+            }
+            lab.set(|v| {
+                v.running = false;
+                v.finished_ms = crate::rpc::now_ms();
+            });
+            lab.running.store(false, Ordering::SeqCst);
+            if let Ok(j) = serde_json::to_string(&lab.view()) {
+                lab.db.kv_set("lab.last", &j);
+            }
+            lab.emit();
+        });
+        "Exit comparison started. It runs in the background.".into()
+    }
+
+    fn compare(&self, lane: &str, days: u32, now_ms: i64) -> Result<(), String> {
+        let dir = self.rec_dir.clone().ok_or("The raw feed recording is off in this run, so there is nothing to replay.")?;
+        let from = if days > 0 { day_before(now_ms, days) } else { String::new() };
+        let rec = crate::recorder::read_dir(&dir, &from, "")?;
+        if rec.files == 0 {
+            return Err(format!("No recorded files in {}. Leave the app running a day or two first.", dir.display()));
+        }
+        let lab = &self.cfg.strategies.lab;
+        let mut o = BtOpts::new(lane, self.cfg.clone());
+        o.delay_ms = lab.delays_ms[0];
+        o.buy_fail_pct = lab.buy_fail_pct;
+        o.sell_fail_pct = lab.sell_fail_pct;
+        let r = backtest::compare_exits(&rec, &o, &|d, t| self.set(|v| v.progress_pct = (d as f64 / t.max(1) as f64 * 100.0).min(99.0)), &self.cancel);
+        self.set(|v| {
+            v.exit_compare = Some(r);
+            v.progress_pct = 100.0;
+            v.stage = "Done".into();
+        });
+        Ok(())
     }
 
     fn run(&self, days: u32, now_ms: i64) -> Result<(), String> {
@@ -551,8 +631,10 @@ mod tests {
             skipped_other: 2,
             rejected: 90,
             failed_buys: 1,
+            cost_rejected: 0,
+            near_grad_skips: 0,
             drift: backtest::DriftStat { signals: 7, mean_1s_pct: 0.8, mean_25s_pct: 2.1 },
-            trades: (0..40).map(|i| backtest::BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 10, size_sol: 0.1, pnl_sol: ret * 0.1, ret: ret + if i % 2 == 0 { 0.01 } else { -0.01 }, reason: "x".into(), hold_secs: 5.0, signal_ms: i }).collect(),
+            trades: (0..40).map(|i| backtest::BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 10, size_sol: 0.1, pnl_sol: ret * 0.1, ret: ret + if i % 2 == 0 { 0.01 } else { -0.01 }, reason: "x".into(), hold_secs: 5.0, signal_ms: i, peak_pct: 0.0 }).collect(),
             all: Default::default(),
             train: Default::default(),
             holdout: Default::default(),
@@ -606,7 +688,7 @@ mod tests {
         let v = last.expect("the Lab sent events");
         assert!(saw_running && v.error.is_empty(), "{v:?}");
         assert_eq!(v.stage, "Done");
-        assert_eq!(v.lanes.len(), 7, "every lane is replayed: {:?}", v.lanes.iter().map(|l| &l.lane).collect::<Vec<_>>());
+        assert_eq!(v.lanes.len(), 14, "every lane is replayed: {:?}", v.lanes.iter().map(|l| &l.lane).collect::<Vec<_>>());
         for l in &v.lanes {
             assert_eq!((l.delay_ms, l.slow_delay_ms), (1000, 2500), "{}", l.lane);
         }
@@ -614,8 +696,39 @@ mod tests {
         assert_eq!(v.launches, 1);
         // the result is saved and survives a restart
         let again = Lab::new(db, hub, cfg(), Some(dir.clone()));
-        assert_eq!(again.view().lanes.len(), 7);
+        assert_eq!(again.view().lanes.len(), 14);
+        for l in ["sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp"] {
+            assert!(v.lanes.iter().any(|x| x.lane == l), "{l} is in the Lab leaderboard");
+        }
         assert!(!again.view().running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_exit_comparison_runs_in_the_background_and_keeps_the_leaderboard() {
+        let dir = std::env::temp_dir().join(format!("ct-lab-cmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec = crate::recorder::Recorder::new(dir.clone(), crate::config::RecorderCfg::default());
+        let sc = crate::replay::scenario("hot").unwrap();
+        let t0 = 1_795_000_000_000;
+        rec.record_launch(t0, &sc.create);
+        for (o, t) in &sc.events {
+            rec.record_trade(&Trade { recv_ms: t0 + o, ..t.clone() });
+        }
+        rec.flush();
+        let lab = Lab::new(Arc::new(Db::open(":memory:").unwrap()), Hub::new(), cfg(), Some(dir.clone()));
+        assert!(lab.start_compare("nonsense".into(), 0, crate::rpc::now_ms()).contains("Unknown lane"));
+        assert!(lab.start_compare("momentum".into(), 0, crate::rpc::now_ms()).contains("started"));
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if !lab.view().running {
+                break;
+            }
+        }
+        let v = lab.view();
+        let c = v.exit_compare.clone().expect("the comparison is in the view");
+        assert!(v.error.is_empty() && c.lane == "momentum" && c.rows.len() == 3, "{v:?}");
+        assert_eq!(c.rows[0].trades, c.rows[1].trades);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -649,7 +762,7 @@ mod tests {
 
     #[test]
     fn the_lessons_text_has_the_table_and_the_upper_bound_warning() {
-        let row = LabLane { lane: "grad-confirm".into(), name: "Graduation confirm".into(), delay_ms: 1000, board: leaderboard::board(&[], 30, 500), slow_delay_ms: 2500, slow: leaderboard::board(&[], 30, 500), coins: 10, rejected: 9, skipped_gap: 0, skipped_other: 0, failed_buys: 0, drift_signals: 0, drift_1s_pct: 0.0, drift_25s_pct: 0.0, holdout_ok: false, holdout_note: String::new() };
+        let row = LabLane { lane: "grad-confirm".into(), name: "Graduation confirm".into(), delay_ms: 1000, board: leaderboard::board(&[], 30, 500), slow_delay_ms: 2500, slow: leaderboard::board(&[], 30, 500), coins: 10, rejected: 9, skipped_gap: 0, skipped_other: 0, failed_buys: 0, cost_rejected: 0, near_grad_skips: 0, drift_signals: 0, drift_1s_pct: 0.0, drift_25s_pct: 0.0, holdout_ok: false, holdout_note: String::new() };
         let t = lessons_text(&LabView { lanes: vec![row], limits: LIMITS.into(), range: "2026-11-27 to 2026-11-28".into(), ..Default::default() });
         assert!(t.contains("| Graduation confirm |") && t.contains("Not enough trades") && t.contains("upper bound"), "{t}");
     }

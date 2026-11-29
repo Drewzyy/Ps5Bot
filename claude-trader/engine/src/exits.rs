@@ -122,6 +122,11 @@ pub fn evaluate_r(pos: &mut Position, m: &Market, cfg: &Config, reserve: Option<
         }
     }
 
+    // 2b. Structure lanes: the stop and targets fixed at the signal (sweep-reclaim, bos-fvg, dip-reclaim).
+    if let Some(a) = plan_exit(pos, m, price) {
+        return Some(a);
+    }
+
     // 3. Two-layer stop. Hard stop sells at once. Soft stop starts a recovery timer; if the price is still under
     //    the soft level when the timer ends, sell.
     if pct <= ex.hard_stop_pct + EPS {
@@ -193,6 +198,41 @@ pub fn evaluate_r(pos: &mut Position, m: &Market, cfg: &Config, reserve: Option<
     None
 }
 
+/// The levels of a structure lane's plan. The stop is an absolute price; R is the entry price minus the stop; the half sale and the
+/// final target are multiples of R. After the half sale the stop trails under the lowest low of the last few finished candles and
+/// only moves up. Prices are the executable prices of the remaining tokens, like every other exit.
+fn plan_exit(pos: &mut Position, m: &Market, price: f64) -> Option<ExitAction> {
+    let plan = pos.plan.clone()?;
+    let entry = pos.entry_price;
+    if plan.trail_candle_secs > 0 && plan.trail_candles > 0 && pos.tranches_done >= 1 {
+        let cs = crate::setups::candles(m.trades, pos.entry_ms, plan.trail_candle_secs as i64 * 1000, m.now_ms);
+        if cs.len() >= plan.trail_candles as usize {
+            let lvl = cs[cs.len() - plan.trail_candles as usize..].iter().map(|c| c.low).fold(f64::MAX, f64::min);
+            if let Some(p) = pos.plan.as_mut() {
+                if lvl.is_finite() && lvl > p.trail_level {
+                    p.trail_level = lvl;
+                }
+            }
+        }
+    }
+    let trail = pos.plan.as_ref().map(|p| p.trail_level).unwrap_or(0.0);
+    let stop = plan.stop_price.max(trail);
+    if stop > 0.0 && price <= stop {
+        return Some(ExitAction::all(if trail > plan.stop_price { "swing-trail" } else { "structure-stop" }));
+    }
+    let r = entry - plan.stop_price;
+    if r <= 0.0 {
+        return None;
+    }
+    if plan.final_r > 0.0 && price >= entry + plan.final_r * r - 1e-18 {
+        return Some(ExitAction::all(&format!("target-{}r", plan.final_r)));
+    }
+    if plan.half_at_r > 0.0 && pos.tranches_done == 0 && price >= entry + plan.half_at_r * r - 1e-18 {
+        return Some(ExitAction { reason: format!("take-profit-{}r", plan.half_at_r), sell_all: false, fraction: plan.half_sell_pct / 100.0, of_remaining: false, tranche: Some(0), taper: false });
+    }
+    None
+}
+
 /// Price levels for the chart and the Open Positions row.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,11 +246,24 @@ pub fn levels(pos: &Position, cfg: &Config) -> Levels {
     let e = pos.entry_price;
     // a lane with SOL-reserve stops has no percent stop lines to draw
     let line = |pct: f64| if pct <= -99.0 { 0.0 } else { e * (1.0 + pct / 100.0) };
-    Levels {
+    let mut l = Levels {
         soft_stop: line(cfg.exits.soft_stop_pct),
         hard_stop: line(cfg.exits.hard_stop_pct),
         take_profits: cfg.exits.tranches.iter().map(|t| e * (1.0 + t.at_pct / 100.0)).collect(),
+    };
+    if let Some(p) = &pos.plan {
+        // a structure lane: the stop is the plan's price and the targets are multiples of R
+        l.hard_stop = l.hard_stop.max(p.stop_price.max(p.trail_level));
+        let r = e - p.stop_price;
+        if r > 0.0 {
+            for m in [p.half_at_r, p.final_r] {
+                if m > 0.0 {
+                    l.take_profits.push(e + m * r);
+                }
+            }
+        }
     }
+    l
 }
 
 /// Plain-language "what happens next" for the Open Positions widget.
@@ -222,6 +275,18 @@ pub fn next_action(pos: &Position, price: f64, now_ms: i64, cfg: &Config) -> Str
     if let Some(s) = pos.soft_since_ms {
         let wait = (ex.soft_stop_recovery_seconds as f64 - (now_ms - s) as f64 / 1000.0).max(0.0);
         return format!("Under the soft stop: sells in {wait:.0} s unless it recovers above {:+.0}%", ex.soft_stop_pct);
+    }
+    if let Some(pl) = &pos.plan {
+        let r = pos.entry_price - pl.stop_price;
+        let at = |m: f64| pos.entry_price + m * r;
+        let mut t = format!("Structure stop at {:.3e} (R is {:.1}% of the entry).", pl.stop_price.max(pl.trail_level), if pos.entry_price > 0.0 { r / pos.entry_price * 100.0 } else { 0.0 });
+        if pl.half_at_r > 0.0 && pos.tranches_done == 0 {
+            t += &format!(" Sells {:.0}% at {}R ({:.3e}).", pl.half_sell_pct, pl.half_at_r, at(pl.half_at_r));
+        }
+        if pl.final_r > 0.0 {
+            t += &format!(" Sells the rest at {}R ({:.3e}).", pl.final_r, at(pl.final_r));
+        }
+        return format!("{t} Now {pct:+.1}%. Max hold in {left:.0} s");
     }
     if let Some(rs) = &ex.reserve_stops {
         return format!("Holding for graduation: sells at 90% of graduation, or if the SOL in the curve falls {:.0} SOL under its entry level or {:.0} SOL under its peak (now {pct:+.1}%). Max hold in {left:.0} s", rs.below_entry_sol, rs.below_peak_sol);
@@ -561,5 +626,111 @@ mod tests {
         assert!((l.hard_stop - 0.85e-7).abs() < 1e-15 && (l.take_profits[0] - 1.2e-7).abs() < 1e-15);
         let s = next_action(&p, 1.05e-7, T0 + 10_000, &cfg());
         assert!(s.contains("Sell 40% at +20%"), "{s}");
+    }
+
+    // ---------------------------------------------------------------- structure plans (sweep-reclaim, bos-fvg, dip-reclaim)
+
+    fn plan_run(p: &mut Position, lane: &str, secs: f64, pct: f64, trades: &[Trade]) -> Option<ExitAction> {
+        let base = cfg();
+        let lc = base.strategies.lane_config(lane, &base).unwrap();
+        let m = Market { now_ms: T0 + (secs * 1000.0) as i64, price: p.entry_price * (1.0 + pct / 100.0), real_sol: 20.0, trades, feed_ok_since_ms: 0, migrated: false };
+        evaluate(p, &m, &lc)
+    }
+
+    #[test]
+    fn a_sweep_reclaim_position_sells_all_at_its_structure_stop_and_at_2r_and_not_in_between() {
+        let mut p = pos();
+        // stop 5% under the entry, so R is 5% and 2R is +10%
+        p.plan = Some(crate::position::Plan { stop_price: p.entry_price * 0.95, final_r: 2.0, ..Default::default() });
+        let t = busy(60);
+        assert!(plan_run(&mut p, "sweep-reclaim", 10.0, -4.0, &t).is_none());
+        assert!(plan_run(&mut p, "sweep-reclaim", 10.0, 9.0, &t).is_none());
+        let a = plan_run(&mut p, "sweep-reclaim", 10.0, 10.0, &t).unwrap();
+        assert!(a.sell_all && a.reason == "target-2r", "{a:?}");
+        let mut q = pos();
+        q.plan = p.plan.clone();
+        let a = plan_run(&mut q, "sweep-reclaim", 10.0, -5.0, &t).unwrap();
+        assert!(a.sell_all && a.reason == "structure-stop", "{a:?}");
+        // the time stop of the lane (10 minutes) still applies
+        let mut r = pos();
+        r.plan = p.plan.clone();
+        assert_eq!(plan_run(&mut r, "sweep-reclaim", 601.0, 3.0, &busy(10)).unwrap().reason, "max-hold");
+    }
+
+    #[test]
+    fn a_bos_fvg_position_takes_half_at_2r_then_trails_under_the_last_swing_low_or_ends_at_3r() {
+        let mut p = pos();
+        p.plan = Some(crate::position::Plan { stop_price: p.entry_price * 0.95, half_at_r: 2.0, half_sell_pct: 50.0, final_r: 3.0, trail_candle_secs: 15, trail_candles: 2, trail_level: 0.0 });
+        let t = busy(10);
+        assert!(plan_run(&mut p, "bos-fvg", 5.0, 9.0, &t).is_none());
+        let a = plan_run(&mut p, "bos-fvg", 5.0, 10.0, &t).unwrap();
+        assert!(!a.sell_all && (a.fraction - 0.5).abs() < 1e-9 && a.tranche == Some(0) && a.reason == "take-profit-2r", "{a:?}");
+        p.tranches_done = 1; // the half was sold
+        // two finished 15 s candles whose lows are 1.06e-7 (+6%): the stop moves up to that low
+        let mut tt: Vec<Trade> = vec![];
+        for (i, pr) in [(1, 1.07e-7), (8, 1.06e-7), (16, 1.08e-7), (23, 1.065e-7)] {
+            tt.push(Trade { v_sol: pr * 7.0e8, v_tokens: 7.0e8, ..tr("w", true, T0 + (i as i64) * 1000, 0.3, 20.0) });
+        }
+        assert!(plan_run(&mut p, "bos-fvg", 31.0, 8.0, &tt).is_none(), "above the trail level: keeps holding");
+        assert!((p.plan.as_ref().unwrap().trail_level - 1.06e-7).abs() < 1e-15, "{:?}", p.plan);
+        let a = plan_run(&mut p, "bos-fvg", 32.0, 5.9, &tt).unwrap();
+        assert!(a.sell_all && a.reason == "swing-trail", "{a:?}");
+        // the level never moves down, and the final target ends the trade at 3R (+15%)
+        let mut q = pos();
+        q.plan = Some(crate::position::Plan { stop_price: q.entry_price * 0.95, half_at_r: 2.0, half_sell_pct: 50.0, final_r: 3.0, ..Default::default() });
+        q.tranches_done = 1;
+        let a = plan_run(&mut q, "bos-fvg", 5.0, 15.0, &t).unwrap();
+        assert!(a.sell_all && a.reason == "target-3r", "{a:?}");
+    }
+
+    #[test]
+    fn a_plan_survives_a_database_round_trip_and_shows_on_the_chart_levels() {
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let mut p = pos();
+        p.plan = Some(crate::position::Plan { stop_price: 9.5e-8, half_at_r: 2.0, half_sell_pct: 50.0, final_r: 3.0, trail_candle_secs: 15, trail_candles: 4, trail_level: 1.0e-7 });
+        p.id = db.insert_position(&p);
+        db.save_position(&p);
+        let back = db.load_live_positions().into_iter().next().unwrap();
+        assert_eq!(back.plan, p.plan);
+        let base = cfg();
+        let lv = levels(&p, &base.strategies.lane_config("bos-fvg", &base).unwrap());
+        assert!(lv.hard_stop >= 1.0e-7 - 1e-15, "the trailed stop is the stop line");
+        assert_eq!(lv.take_profits.len(), 2);
+        assert!(next_action(&p, 1.0e-7, T0, &base).contains("Structure stop"));
+    }
+
+    #[test]
+    fn the_percent_lanes_use_their_time_stop_and_one_take_profit_step() {
+        let base = cfg();
+        // proof-momentum: sell 50% at +100%; 15 minutes old and under +15%: closed
+        let lc = base.strategies.lane_config("proof-momentum", &base).unwrap();
+        let t = busy(10);
+        let mut p = pos();
+        let m = |secs: f64, pct: f64| Market { now_ms: T0 + (secs * 1000.0) as i64, price: 1.0e-7 * (1.0 + pct / 100.0), real_sol: 20.0, trades: &t, feed_ok_since_ms: 0, migrated: false };
+        let a = evaluate(&mut p, &m(100.0, 100.0), &lc).unwrap();
+        assert!(!a.sell_all && (a.fraction - 0.5).abs() < 1e-9 && a.reason == "take-profit-1");
+        let mut p = pos();
+        assert_eq!(evaluate(&mut p, &m(901.0, 10.0), &lc).unwrap().reason, "stall");
+        let mut p = pos();
+        assert!(evaluate(&mut p, &m(901.0, 16.0), &lc).is_none());
+        let mut p = pos();
+        assert_eq!(evaluate(&mut p, &m(5.0, -30.0), &lc).unwrap().reason, "hard-stop");
+        // quick-scalp: +25% sells everything, 3 minutes under +5% closes, -15% stops
+        let qs = base.strategies.lane_config("quick-scalp", &base).unwrap();
+        let mut p = pos();
+        let a = evaluate(&mut p, &m(30.0, 25.0), &qs).unwrap();
+        assert!(a.reason == "take-profit-1" && a.fraction == 1.0);
+        let mut p = pos();
+        assert_eq!(evaluate(&mut p, &m(181.0, 3.0), &qs).unwrap().reason, "stall");
+        let mut p = pos();
+        assert_eq!(evaluate(&mut p, &m(20.0, -15.0), &qs).unwrap().reason, "hard-stop");
+        // attention-early: trail 25% off the high after the half is sold; 5 min under +20% closes
+        let ae = base.strategies.lane_config("attention-early", &base).unwrap();
+        let mut p = pos();
+        p.tranches_done = 1;
+        p.peak_price = p.entry_price * 3.0;
+        assert_eq!(evaluate(&mut p, &m(100.0, 125.0), &ae).unwrap().reason, "trailing-stop");
+        let mut p = pos();
+        assert_eq!(evaluate(&mut p, &m(301.0, 10.0), &ae).unwrap().reason, "stall");
     }
 }

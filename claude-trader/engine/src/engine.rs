@@ -209,6 +209,8 @@ pub struct Ctx {
     picked: AtomicU32,
     /// The coin lifecycle book of the strategy lanes (SPEC 4g): every launched coin, evaluated over its whole life.
     life: std::sync::Mutex<std::collections::HashMap<String, LifeCoin>>,
+    /// Recent X community scores seen (one per coin), for the running bar of the attention lanes.
+    x_scores: std::sync::Mutex<std::collections::VecDeque<f64>>,
 }
 
 /// Scam Shield's verdict for a coin, computed once and cached. `Unchecked` (never reached the chain stage, for example a
@@ -232,6 +234,8 @@ struct LifeCoin {
     closest: std::collections::HashMap<String, String>,
     /// Lifecycle version last evaluated (the coin is evaluated again only when a trade arrived, or at a special moment).
     seen_version: u64,
+    /// This coin's X score has been added to the running record.
+    x_recorded: bool,
 }
 
 impl Ctx {
@@ -378,6 +382,16 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 lab2.start(p, now_ms())
             }
             "lab-cancel" => lab2.cancel(),
+            c if c.starts_with("lab-compare:") => {
+                #[derive(serde::Deserialize, Default)]
+                #[serde(default)]
+                struct P {
+                    lane: String,
+                    days: u32,
+                }
+                let p: P = serde_json::from_str(&c["lab-compare:".len()..]).unwrap_or_default();
+                lab2.start_compare(p.lane, p.days, now_ms())
+            }
             // lane switches: `lane-set:<lane>:on|off`, `lane-resume:<lane>` (clears an auto-pause)
             c if c.starts_with("lane-set:") => {
                 let mut it = c["lane-set:".len()..].splitn(2, ':');
@@ -446,6 +460,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         observing: AtomicU32::new(0),
         picked: AtomicU32::new(0),
         life: Default::default(),
+        x_scores: Default::default(),
     });
 
     tokio::spawn(life_loop(ctx.clone(), stop.clone()));
@@ -816,7 +831,7 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
     // numbers for the strategy lanes (second wave, breakout, early crowd, smart wallets), logged for EVERY scored coin so the lanes can be tuned later
     {
         let bad = creator_reputation(&ctx, &t.trader_public_key);
-        let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &facts.launch_trades, create_slot: facts.create_slot, has_telegram: !facts.links.telegram.is_empty(), creator_bad: bad.as_deref() };
+        let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &facts.launch_trades, create_slot: facts.create_slot, has_telegram: !facts.links.telegram.is_empty(), creator_bad: bad.as_deref(), ..Default::default() };
         let f = crate::strategies::features(&trades, &info, now, &ctx.cfg.strategies.breakout);
         ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "lane-features".into(), outcome: "pass".into(), reason: String::new(), detail: serde_json::to_string(&f).unwrap_or_default(), verdict: String::new() });
     }
@@ -1093,7 +1108,7 @@ fn creator_reputation(ctx: &Ctx, creator: &str) -> Option<String> {
 }
 
 fn life_register(ctx: &Ctx, t: &FeedMsg, t0: i64, shield: ShieldVerdict, until: i64) {
-    ctx.life.lock().unwrap().entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX });
+    ctx.life.lock().unwrap().entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false });
 }
 
 fn life_set_verdict(ctx: &Ctx, mint: &str, v: ShieldVerdict) {
@@ -1203,7 +1218,31 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
     let launch_trades = facts0.as_ref().map(|f| f.launch_trades.clone()).unwrap_or_default();
     let create_slot = facts0.as_ref().and_then(|f| f.create_slot);
     let has_telegram = facts0.as_ref().map(|f| !f.links.telegram.is_empty()).unwrap_or(false);
-    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref() };
+    // X community score and the running bar for the attention lanes (unknown stays None and never passes)
+    let (mut x_score, mut x_bar) = (None, None);
+    if styles.iter().any(|s| (*s == st.attention_early.style || *s == st.attention_early_clean.style) && ctx.trader.lane_enabled(s)) {
+        let xe = ctx.xmon.evaluate(&t.mint, now);
+        if xe.status == crate::xmon::score::XStatus::Ready {
+            x_score = Some(xe.score);
+            let mut g = ctx.x_scores.lock().unwrap();
+            let v: Vec<f64> = g.iter().copied().collect();
+            x_bar = crate::setups::x_bar(&v, st.x_bar.min_samples as usize, st.x_bar.sd_mult);
+            if !c.x_recorded {
+                c.x_recorded = true;
+                g.push_back(xe.score);
+                while g.len() > st.x_bar.window as usize {
+                    g.pop_front();
+                }
+            }
+        }
+    }
+    let top_holder_pct = facts0.as_ref().and_then(|f| {
+        if f.holders.is_empty() {
+            return None;
+        }
+        Some(f.holders.iter().filter(|h| !f.excluded.contains(&h.owner)).map(|h| h.pct).fold(0.0, f64::max))
+    });
+    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref(), creator_initial_tokens: t.initial_buy, x_score, x_bar, top_holder_pct };
     let mut veto: Option<Result<f64, String>> = None; // computed once a tick, only when a lane wants in
     for style in &styles {
         if c.done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() {
@@ -1263,6 +1302,11 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                         lane_decision(ctx, &t, style, "pass", "", &format!("Entry: {detail}"));
                         ctx.hub.log(format!("TRADE[{style}] {} {detail}", t.symbol));
                         pulse(ctx, AgentId::TokenPicker, AgentId::Executor, format!("{} pick {} handed to Executor", crate::lab::lane_label(style), t.symbol), &t.mint);
+                        if let Some(Ok(sp)) = crate::setups::setup_for(style, &lst, &trades, &info, now) {
+                            if let Some(pl) = sp.plan {
+                                ctx.trader.set_plan(style, &t.mint, pl);
+                            }
+                        }
                         let _ = ctx.trader.try_enter(style, &pick).await;
                     }
                 }
@@ -1299,6 +1343,11 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                     let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
                     let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: None };
                     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
+                    if let Some(Ok(sp)) = crate::setups::setup_for(style, &sst, &trades, &info, now) {
+                        if let Some(pl) = sp.plan {
+                            ctx.trader.set_plan(&sh, &t.mint, pl);
+                        }
+                    }
                     let _ = ctx.trader.try_enter(&sh, &pick).await;
                 }
             }
@@ -1484,7 +1533,7 @@ mod tests {
         let trader = Trader::new(cfg.clone(), db.clone(), hub.clone(), TradeFeed::offline(), None, 150.0, dir, true);
         let rc = Arc::new(crate::shield::net::RugCheck::scripted(answers, vec![Duration::from_millis(5); 3]));
         let shield = Shield::with_rugcheck(cfg.clone(), db.clone(), rpc, ShieldOpts { relax_egress: false }, rc);
-        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default() })
+        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default(), x_scores: Default::default() })
     }
 
     fn create() -> FeedMsg {
@@ -2237,12 +2286,12 @@ mod tests {
         let db = Arc::new(Db::open(":memory:").unwrap());
         let t = Trader::new(cfg.clone(), db, Hub::new(), TradeFeed::offline(), None, 150.0, std::env::temp_dir(), true);
         assert_eq!(t.exec.name(), "paper");
-        for l in ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave"] {
+        for l in ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp"] {
             assert!(t.lane(l).is_some(), "{l}");
         }
         // the new lanes never reach a live path: no `live` module exists, and the files the lanes live in hold none of the gate's patterns
         assert!(!std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/live")).exists());
-        for f in ["strategies.rs", "lab.rs", "leaderboard.rs"] {
+        for f in ["strategies.rs", "setups.rs", "lab.rs", "leaderboard.rs"] {
             let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(f)).unwrap();
             // the patterns are built from pieces so this test file does not itself trip the live gate script
             for (a, b) in [("send", "Transaction"), ("send", "_transaction"), ("sendRaw", "Transaction"), ("Key", "pair"), ("trade", "-local"), ("sign", "Transaction"), ("sign", "_transaction")] {

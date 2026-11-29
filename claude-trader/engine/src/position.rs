@@ -47,6 +47,25 @@ pub struct StageSell {
     pub fees_sol: f64,
 }
 
+/// Levels a structure lane (sweep-reclaim, bos-fvg, dip-reclaim) fixed at its signal. The stop is an absolute price; targets are
+/// multiples of R, where R = entry price minus the stop. Saved with the position, so a restart keeps the same levels.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Plan {
+    /// Sell everything when the price is at or under this (SOL per token).
+    pub stop_price: f64,
+    /// Sell `halfSellPct` of the position at this many R (0 = no half-way sale).
+    pub half_at_r: f64,
+    pub half_sell_pct: f64,
+    /// Sell everything at this many R (0 = no fixed target; the percent exits decide).
+    pub final_r: f64,
+    /// After the half sale the stop trails under the lowest low of the last `trailCandles` finished candles of this length (0 = off).
+    pub trail_candle_secs: u32,
+    pub trail_candles: u32,
+    /// The trailing level reached so far (it only moves up).
+    pub trail_level: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Position {
     pub id: i64,
@@ -89,6 +108,8 @@ pub struct Position {
     pub slippage_pct: f64,
     /// "trade" or "failed-buy" (a buy that never filled: no trade, only fees).
     pub kind: String,
+    /// Structure levels of the lane that opened it (None for every other lane).
+    pub plan: Option<Plan>,
 }
 
 impl Position {
@@ -127,6 +148,7 @@ impl Position {
             pnl_pct: 0.0,
             slippage_pct: 0.0,
             kind: "trade".into(),
+            plan: None,
         }
     }
 

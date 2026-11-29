@@ -85,6 +85,7 @@ impl Db {
         .map_err(|e| format!("db schema: {e}"))?;
         // older databases were created before the creator fee column existed
         let _ = conn.execute("ALTER TABLE positions ADD COLUMN fee_creator REAL", []);
+        let _ = conn.execute("ALTER TABLE positions ADD COLUMN plan TEXT", []);
         Ok(Db { conn: Mutex::new(conn) })
     }
 
@@ -304,12 +305,12 @@ impl Db {
             "UPDATE positions SET lane=?,mint=?,symbol=?,creator=?,curve=?,state=?,kind=?,entry_ms=?,size_sol=?,entry_price=?,entry_mcap_usd=?,sol_usd=?,
              tokens_initial=?,tokens_remaining=?,realized_sol=?,gross_exit_sol=?,tokens_sold=?,fee_pump_fun=?,fee_pump_portal=?,fee_tx=?,fee_priority=?,fee_jito=?,
              buy_fixed_sol=?,failed_sol=?,peak_price=?,tranches_done=?,soft_since_ms=?,taper_done=?,last_price=?,sell_fails=?,exit_ms=?,exit_reason=?,stages=?,
-             pnl_sol=?,pnl_pct=?,slippage_pct=?,fee_creator=? WHERE id=?",
+             pnl_sol=?,pnl_pct=?,slippage_pct=?,fee_creator=?,plan=? WHERE id=?",
             params![
                 p.lane, p.mint, p.symbol, p.creator, p.curve, p.state.as_str(), p.kind, p.entry_ms, p.size_sol, p.entry_price, p.entry_mcap_usd, p.sol_usd,
                 p.tokens_initial, p.tokens_remaining, p.realized_sol, p.gross_exit_sol, p.tokens_sold, p.fees.pump_fun, p.fees.pump_portal, p.fees.tx,
                 p.fees.priority, p.fees.jito, p.buy_fixed_sol, p.failed_sol, p.peak_price, p.tranches_done, p.soft_since_ms, p.taper_done as i64,
-                p.last_price, p.sell_fails, p.exit_ms, p.exit_reason, stages, p.pnl_sol, p.pnl_pct, p.slippage_pct, p.fees.creator, p.id
+                p.last_price, p.sell_fails, p.exit_ms, p.exit_reason, stages, p.pnl_sol, p.pnl_pct, p.slippage_pct, p.fees.creator, p.plan.as_ref().and_then(|x| serde_json::to_string(x).ok()), p.id
             ],
         );
     }
@@ -319,7 +320,7 @@ impl Db {
         let sql = format!(
             "SELECT id,lane,mint,symbol,creator,curve,state,kind,entry_ms,size_sol,entry_price,entry_mcap_usd,sol_usd,tokens_initial,tokens_remaining,realized_sol,
              gross_exit_sol,tokens_sold,fee_pump_fun,fee_pump_portal,fee_tx,fee_priority,fee_jito,buy_fixed_sol,failed_sol,peak_price,tranches_done,soft_since_ms,
-             taper_done,last_price,sell_fails,exit_ms,exit_reason,stages,pnl_sol,pnl_pct,slippage_pct,fee_creator FROM positions WHERE {where_sql}"
+             taper_done,last_price,sell_fails,exit_ms,exit_reason,stages,pnl_sol,pnl_pct,slippage_pct,fee_creator,plan FROM positions WHERE {where_sql}"
         );
         let Ok(mut st) = c.prepare(&sql) else { return vec![] };
         let rows = st.query_map(args, |r| {
@@ -359,6 +360,7 @@ impl Db {
                 pnl_sol: f(34)?,
                 pnl_pct: f(35)?,
                 slippage_pct: f(36)?,
+                plan: r.get::<_, Option<String>>(38)?.and_then(|j| serde_json::from_str(&j).ok()),
             })
         });
         rows.map(|it| it.flatten().collect()).unwrap_or_default()

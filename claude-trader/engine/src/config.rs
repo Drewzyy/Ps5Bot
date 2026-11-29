@@ -231,6 +231,257 @@ impl Default for SecondWave {
     }
 }
 
+
+// ---- the added lanes (SPEC 6d, second batch). All paper only. Every number is our own starting guess, untested.
+
+/// Sweep and reclaim (adapted from TJR's forex/futures "liquidity sweep" idea; no proven edge on bonding curves). 5 s candles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SweepReclaim {
+    pub enabled: bool,
+    pub style: String,
+    pub candle_secs: u32,
+    /// The swing low is the lowest low of this many candles.
+    pub swing_lookback: u32,
+    /// A candle low must break the swing low by at least this many percent.
+    pub min_sweep_pct: f64,
+    /// ...and price must close back above the swing low within this many candles.
+    pub reclaim_within: u32,
+    /// Buy SOL must be at least this many times sell SOL in the reclaim candles.
+    pub min_flow_ratio: f64,
+    pub min_buyers: u32,
+    /// Curve SOL must be higher than this many seconds earlier.
+    pub curve_rising_secs: u32,
+    pub stop_buffer_pct: f64,
+    /// Target in multiples of R (R = entry minus stop).
+    pub target_r: f64,
+    /// Skip when the stop is further than this many percent below the entry.
+    pub max_stop_pct: f64,
+    pub min_age_secs: u32,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for SweepReclaim {
+    fn default() -> Self {
+        SweepReclaim { enabled: true, style: "sweep-reclaim".into(), candle_secs: 5, swing_lookback: 12, min_sweep_pct: 0.5, reclaim_within: 3, min_flow_ratio: 2.0, min_buyers: 3, curve_rising_secs: 60, stop_buffer_pct: 0.5, target_r: 2.0, max_stop_pct: 15.0, min_age_secs: 60, size_sol: 0.1, max_hold_seconds: 600, max_open: 3 }
+    }
+}
+
+/// Break of structure then a fair value gap pullback (adapted from TJR; no proven edge on bonding curves). 15 s candles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct BosFvg {
+    pub enabled: bool,
+    pub style: String,
+    pub candle_secs: u32,
+    /// Break of structure: a close above the high of this many earlier candles.
+    pub bos_lookback: u32,
+    /// The middle candle of the gap must have a body at least this many times the average body.
+    pub min_body_mult: f64,
+    /// Price must come back to the gap midpoint within this many seconds of the break.
+    pub entry_window_secs: u32,
+    pub stop_buffer_pct: f64,
+    pub half_at_r: f64,
+    pub half_sell_pct: f64,
+    pub final_r: f64,
+    /// After the half is sold, the stop trails under the lowest low of this many finished candles.
+    pub trail_candles: u32,
+    pub max_stop_pct: f64,
+    pub min_age_secs: u32,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for BosFvg {
+    fn default() -> Self {
+        BosFvg { enabled: true, style: "bos-fvg".into(), candle_secs: 15, bos_lookback: 8, min_body_mult: 2.0, entry_window_secs: 180, stop_buffer_pct: 0.5, half_at_r: 2.0, half_sell_pct: 50.0, final_r: 3.0, trail_candles: 4, max_stop_pct: 25.0, min_age_secs: 60, size_sol: 0.1, max_hold_seconds: 900, max_open: 3 }
+    }
+}
+
+/// Momentum after proof (generic heuristic; the Megga research found no actual rules, so this is NOT his method).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct ProofMomentum {
+    pub enabled: bool,
+    pub style: String,
+    pub min_progress_pct: f64,
+    pub max_progress_pct: f64,
+    pub min_buyers: u32,
+    pub min_buy_sell_ratio: f64,
+    pub ratio_window_secs: u32,
+    pub max_creator_pct: f64,
+    pub tp1_pct: f64,
+    pub tp1_sell_pct: f64,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    /// Close when this old and still under `timeStopMinPct`.
+    pub time_stop_secs: u32,
+    pub time_stop_min_pct: f64,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for ProofMomentum {
+    fn default() -> Self {
+        ProofMomentum { enabled: true, style: "proof-momentum".into(), min_progress_pct: 35.0, max_progress_pct: 60.0, min_buyers: 40, min_buy_sell_ratio: 1.5, ratio_window_secs: 300, max_creator_pct: 5.0, tp1_pct: 100.0, tp1_sell_pct: 50.0, trail_pct: 30.0, stop_pct: -30.0, time_stop_secs: 900, time_stop_min_pct: 15.0, size_sol: 0.1, max_hold_seconds: 1800, max_open: 3 }
+    }
+}
+
+/// Dip reclaim (generic heuristic): a coin that reached high progress, pulled back, and turns up again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct DipReclaim {
+    pub enabled: bool,
+    pub style: String,
+    pub min_peak_progress_pct: f64,
+    pub min_pullback_pct: f64,
+    pub max_pullback_pct: f64,
+    pub candle_secs: u32,
+    pub min_buy_sell_ratio: f64,
+    pub ratio_window_secs: u32,
+    pub stop_buffer_pct: f64,
+    pub tp1_pct: f64,
+    pub tp1_sell_pct: f64,
+    pub trail_pct: f64,
+    /// Widest loss allowed; the stop below the pullback low is used when it is closer.
+    pub stop_pct: f64,
+    pub time_stop_secs: u32,
+    pub time_stop_min_pct: f64,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for DipReclaim {
+    fn default() -> Self {
+        DipReclaim { enabled: true, style: "dip-reclaim".into(), min_peak_progress_pct: 70.0, min_pullback_pct: 20.0, max_pullback_pct: 35.0, candle_secs: 60, min_buy_sell_ratio: 1.3, ratio_window_secs: 300, stop_buffer_pct: 0.5, tp1_pct: 100.0, tp1_sell_pct: 50.0, trail_pct: 30.0, stop_pct: -30.0, time_stop_secs: 900, time_stop_min_pct: 15.0, size_sol: 0.1, max_hold_seconds: 1800, max_open: 3 }
+    }
+}
+
+/// Attention early (inspired by traders' public talk about being early on coins people are talking about; no exact rules were
+/// published, every threshold is our guess). Needs an X community score above the running median plus a spread; with no score it skips.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct AttentionEarly {
+    pub enabled: bool,
+    pub style: String,
+    pub min_progress_pct: f64,
+    pub max_progress_pct: f64,
+    pub min_buyers: u32,
+    pub window_secs: u32,
+    pub min_buy_sell_ratio: f64,
+    pub tp1_pct: f64,
+    pub tp1_sell_pct: f64,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    pub time_stop_secs: u32,
+    pub time_stop_min_pct: f64,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for AttentionEarly {
+    fn default() -> Self {
+        AttentionEarly { enabled: true, style: "attention-early".into(), min_progress_pct: 8.0, max_progress_pct: 30.0, min_buyers: 25, window_secs: 60, min_buy_sell_ratio: 2.0, tp1_pct: 100.0, tp1_sell_pct: 50.0, trail_pct: 25.0, stop_pct: -30.0, time_stop_secs: 300, time_stop_min_pct: 20.0, size_sol: 0.1, max_hold_seconds: 900, max_open: 3 }
+    }
+}
+
+/// Attention early plus clean-launch filters, run beside `attention-early` to measure what the filters add.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct AttentionClean {
+    pub enabled: bool,
+    pub style: String,
+    pub max_creator_pct: f64,
+    /// The biggest holder that is not the curve may hold at most this share of the supply.
+    pub max_top_holder_pct: f64,
+    /// At most this many buys by other wallets in the creation slot.
+    pub max_creation_slot_buys: u32,
+    pub size_sol: f64,
+    pub max_open: u32,
+}
+
+impl Default for AttentionClean {
+    fn default() -> Self {
+        AttentionClean { enabled: true, style: "attention-early-clean".into(), max_creator_pct: 5.0, max_top_holder_pct: 8.0, max_creation_slot_buys: 3, size_sol: 0.1, max_open: 3 }
+    }
+}
+
+/// Quick scalp (inspired by a trader who talks about small quick profits on small coins; no exact rules published). Few positions on purpose.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct QuickScalp {
+    pub enabled: bool,
+    pub style: String,
+    pub max_progress_pct: f64,
+    pub min_buyers: u32,
+    pub window_secs: u32,
+    pub min_buy_sell_ratio: f64,
+    pub max_creator_pct: f64,
+    pub tp_pct: f64,
+    pub stop_pct: f64,
+    pub time_stop_secs: u32,
+    pub time_stop_min_pct: f64,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    /// A concentration test: at most this many at once.
+    pub max_open: u32,
+}
+
+impl Default for QuickScalp {
+    fn default() -> Self {
+        QuickScalp { enabled: true, style: "quick-scalp".into(), max_progress_pct: 60.0, min_buyers: 25, window_secs: 60, min_buy_sell_ratio: 1.5, max_creator_pct: 10.0, tp_pct: 25.0, stop_pct: -15.0, time_stop_secs: 180, time_stop_min_pct: 5.0, size_sol: 0.1, max_hold_seconds: 600, max_open: 2 }
+    }
+}
+
+/// Experiment: do not enter momentum-type lanes on a coin that is already this far along the curve (not graduation confirm, which sells
+/// at 90% by design, and not the deep sprint). Off by default. Every skip is logged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SkipNearGraduation {
+    pub enabled: bool,
+    pub at_progress_pct: f64,
+}
+
+impl Default for SkipNearGraduation {
+    fn default() -> Self {
+        SkipNearGraduation { enabled: false, at_progress_pct: 85.0 }
+    }
+}
+
+/// The "above the running median plus a spread" bar for the attention lanes, from the X scores this app has seen.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct XBar {
+    /// Fewer scores seen than this and there is no bar yet, so the attention lanes skip.
+    pub min_samples: u32,
+    /// Bar = median + this many standard deviations.
+    pub sd_mult: f64,
+    /// How many recent scores the running numbers use.
+    pub window: u32,
+}
+
+impl Default for XBar {
+    fn default() -> Self {
+        XBar { min_samples: 20, sd_mult: 1.0, window: 200 }
+    }
+}
+
+/// What the generic lane list needs to know about an added lane.
+#[derive(Debug, Clone)]
+pub struct ExtraLane {
+    pub style: String,
+    pub enabled: bool,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+    pub size_sol: f64,
+}
+
 /// A live paper lane whose 95% range of the mean return is entirely below 0 after enough trades is paused (new entries only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
@@ -274,6 +525,18 @@ pub struct Strategies {
     pub early_crowd: EarlyCrowd,
     pub breakout: Breakout,
     pub second_wave: SecondWave,
+    pub sweep_reclaim: SweepReclaim,
+    pub bos_fvg: BosFvg,
+    pub proof_momentum: ProofMomentum,
+    pub dip_reclaim: DipReclaim,
+    pub attention_early: AttentionEarly,
+    pub attention_early_clean: AttentionClean,
+    pub quick_scalp: QuickScalp,
+    /// The four adapted lanes (sweep-reclaim, bos-fvg, proof-momentum, dip-reclaim) reject a setup whose round-trip cost is more than
+    /// this share of R (the distance to the stop). 0 turns the rule off.
+    pub max_cost_pct_of_r: f64,
+    pub skip_near_graduation: SkipNearGraduation,
+    pub x_bar: XBar,
     /// How long a coin is watched for the slow lanes (minutes from launch), and when a silent coin is dropped.
     pub watch_max_minutes: u32,
     pub idle_drop_minutes: u32,
@@ -283,13 +546,63 @@ pub struct Strategies {
 
 impl Default for Strategies {
     fn default() -> Self {
-        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), lab: LabCfg::default() }
+        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), lab: LabCfg::default() }
     }
+}
+
+/// Percent exits shared by the generic added lanes: one take-profit step, a trail on the rest, a stop, a time stop.
+#[allow(clippy::too_many_arguments)]
+fn percent_exits(e: &mut Exits, max_hold: u32, stop_pct: f64, tp_pct: f64, tp_sell_pct: f64, trail_pct: f64, time_stop_secs: u32, time_stop_min_pct: f64) {
+    e.max_hold_seconds = max_hold;
+    e.hard_stop_pct = stop_pct;
+    e.tranches = vec![Tranche { at_pct: tp_pct, sell_pct: tp_sell_pct }];
+    e.trailing_stop_pct = trail_pct;
+    e.stall_exit.from_seconds = time_stop_secs;
+    e.stall_exit.to_seconds = 1_000_000;
+    e.stall_exit.min_pct = time_stop_min_pct;
 }
 
 impl Strategies {
     pub fn styles(&self) -> Vec<String> {
-        vec![self.grad_confirm.style.clone(), self.early_crowd.style.clone(), self.breakout.style.clone(), self.second_wave.style.clone()]
+        let mut v = vec![self.grad_confirm.style.clone(), self.early_crowd.style.clone(), self.breakout.style.clone(), self.second_wave.style.clone()];
+        v.extend(self.extra_lanes().into_iter().map(|l| l.style));
+        v
+    }
+
+    /// The added lanes (second batch), in display order.
+    pub fn extra_lanes(&self) -> Vec<ExtraLane> {
+        let x = |style: &str, enabled: bool, max_hold_seconds: u32, max_open: u32, size_sol: f64| ExtraLane { style: style.into(), enabled, max_hold_seconds, max_open, size_sol };
+        let (a, ac) = (&self.attention_early, &self.attention_early_clean);
+        vec![
+            x(&self.sweep_reclaim.style, self.sweep_reclaim.enabled, self.sweep_reclaim.max_hold_seconds, self.sweep_reclaim.max_open, self.sweep_reclaim.size_sol),
+            x(&self.bos_fvg.style, self.bos_fvg.enabled, self.bos_fvg.max_hold_seconds, self.bos_fvg.max_open, self.bos_fvg.size_sol),
+            x(&self.proof_momentum.style, self.proof_momentum.enabled, self.proof_momentum.max_hold_seconds, self.proof_momentum.max_open, self.proof_momentum.size_sol),
+            x(&self.dip_reclaim.style, self.dip_reclaim.enabled, self.dip_reclaim.max_hold_seconds, self.dip_reclaim.max_open, self.dip_reclaim.size_sol),
+            x(&a.style, a.enabled, a.max_hold_seconds, a.max_open, a.size_sol),
+            x(&ac.style, ac.enabled, a.max_hold_seconds, ac.max_open, ac.size_sol),
+            x(&self.quick_scalp.style, self.quick_scalp.enabled, self.quick_scalp.max_hold_seconds, self.quick_scalp.max_open, self.quick_scalp.size_sol),
+        ]
+    }
+
+    pub fn extra_lane(&self, style: &str) -> Option<ExtraLane> {
+        self.extra_lanes().into_iter().find(|l| l.style == style)
+    }
+
+    /// The four adapted lanes that obey the cost-versus-R rule.
+    pub fn uses_cost_rule(&self, style: &str) -> bool {
+        self.max_cost_pct_of_r > 0.0 && [&self.sweep_reclaim.style, &self.bos_fvg.style, &self.proof_momentum.style, &self.dip_reclaim.style].iter().any(|s| s.as_str() == style)
+    }
+
+    /// Fixed trade size of an added lane (a test lane uses its lane's size).
+    pub fn fixed_size_for(&self, style: &str) -> Option<f64> {
+        let base = style.strip_prefix("shadow-").unwrap_or(style);
+        self.extra_lane(base).map(|l| l.size_sol)
+    }
+
+    /// Momentum-type lanes the "skip near graduation" experiment applies to: everything except graduation confirm and the deep sprint.
+    pub fn near_graduation_applies(&self, style: &str, sprint_style: &str) -> bool {
+        let base = style.strip_prefix("shadow-").unwrap_or(style);
+        base != self.grad_confirm.style && base != sprint_style
     }
 
     /// Lanes switched on in the shipped config (the live switches in the app can still turn one off).
@@ -300,6 +613,7 @@ impl Strategies {
                 v.push(s.clone());
             }
         }
+        v.extend(self.extra_lanes().into_iter().filter(|l| l.enabled).map(|l| l.style));
         v
     }
 
@@ -313,7 +627,7 @@ impl Strategies {
         } else if style == self.second_wave.style {
             Some(self.second_wave.max_hold_seconds)
         } else {
-            None
+            self.extra_lane(style).map(|l| l.max_hold_seconds)
         }
     }
 
@@ -324,6 +638,8 @@ impl Strategies {
             self.early_crowd.max_open
         } else if style == self.breakout.style {
             self.breakout.max_open
+        } else if let Some(l) = self.extra_lane(style) {
+            l.max_open
         } else {
             self.second_wave.max_open
         }) as usize
@@ -370,6 +686,23 @@ impl Strategies {
             e.hard_stop_pct = w.stop_pct;
             e.tranches = vec![Tranche { at_pct: w.tp1_pct, sell_pct: w.tp1_sell_pct }];
             e.trailing_stop_pct = w.trail_pct;
+        } else if style == self.sweep_reclaim.style {
+            // the stop and the 2R target are structural (a plan stored on the position), so only the time stop is set here
+            e.max_hold_seconds = self.sweep_reclaim.max_hold_seconds;
+        } else if style == self.bos_fvg.style {
+            e.max_hold_seconds = self.bos_fvg.max_hold_seconds;
+        } else if style == self.proof_momentum.style {
+            let p = &self.proof_momentum;
+            percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, p.time_stop_secs, p.time_stop_min_pct);
+        } else if style == self.dip_reclaim.style {
+            let p = &self.dip_reclaim;
+            percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, p.time_stop_secs, p.time_stop_min_pct);
+        } else if style == self.attention_early.style || style == self.attention_early_clean.style {
+            let p = &self.attention_early;
+            percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, p.time_stop_secs, p.time_stop_min_pct);
+        } else if style == self.quick_scalp.style {
+            let p = &self.quick_scalp;
+            percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp_pct, 100.0, 100.0, p.time_stop_secs, p.time_stop_min_pct);
         } else {
             return None;
         }
@@ -392,6 +725,24 @@ impl Strategies {
         let w = &self.second_wave;
         if w.min_run_multiple <= 1.0 || !(0.0..100.0).contains(&w.giveback_pct) || w.flow_window_secs == 0 || w.stop_pct >= 0.0 || w.trail_pct <= 0.0 || w.trail_pct >= 100.0 || !(0.0..=100.0).contains(&w.tp1_sell_pct) || w.max_hold_seconds == 0 || w.max_open == 0 {
             return Err("strategies.secondWave: the run multiple must be above 1, the give-back under 100%, a negative stop, a trail between 0 and 100".into());
+        }
+        let (sr, bf, pm, dr, ae, aq) = (&self.sweep_reclaim, &self.bos_fvg, &self.proof_momentum, &self.dip_reclaim, &self.attention_early, &self.quick_scalp);
+        if sr.candle_secs == 0 || sr.swing_lookback < 2 || sr.reclaim_within == 0 || sr.min_sweep_pct < 0.0 || sr.target_r <= 0.0 || sr.max_stop_pct <= 0.0 || sr.size_sol <= 0.0 || sr.max_hold_seconds == 0 || sr.max_open == 0 {
+            return Err("strategies.sweepReclaim: candle length, lookback and reclaim window above 0, a positive target and stop limit".into());
+        }
+        if bf.candle_secs == 0 || bf.bos_lookback < 2 || bf.min_body_mult <= 0.0 || bf.half_at_r <= 0.0 || bf.final_r <= bf.half_at_r || !(0.0..=100.0).contains(&bf.half_sell_pct) || bf.size_sol <= 0.0 || bf.max_hold_seconds == 0 || bf.max_open == 0 {
+            return Err("strategies.bosFvg: the final target must be above the half-way target, a sell share between 0 and 100".into());
+        }
+        for (name, min_p, max_p, stop, trail, size, open) in [("proofMomentum", pm.min_progress_pct, pm.max_progress_pct, pm.stop_pct, pm.trail_pct, pm.size_sol, pm.max_open), ("dipReclaim", dr.min_peak_progress_pct, 100.0, dr.stop_pct, dr.trail_pct, dr.size_sol, dr.max_open), ("attentionEarly", ae.min_progress_pct, ae.max_progress_pct, ae.stop_pct, ae.trail_pct, ae.size_sol, ae.max_open), ("quickScalp", 0.0, aq.max_progress_pct, aq.stop_pct, 50.0, aq.size_sol, aq.max_open)] {
+            if min_p >= max_p || stop >= 0.0 || trail <= 0.0 || trail > 100.0 || size <= 0.0 || open == 0 {
+                return Err(format!("strategies.{name}: the progress range must be ascending, a negative stop, a trail between 0 and 100, a positive size and at least 1 position"));
+            }
+        }
+        if dr.min_pullback_pct <= 0.0 || dr.max_pullback_pct <= dr.min_pullback_pct || self.attention_early_clean.size_sol <= 0.0 || self.attention_early_clean.max_open == 0 {
+            return Err("strategies.dipReclaim: the pullback range must be ascending and above 0".into());
+        }
+        if self.max_cost_pct_of_r < 0.0 || !(0.0..=100.0).contains(&self.skip_near_graduation.at_progress_pct) || self.x_bar.min_samples == 0 || self.x_bar.window < self.x_bar.min_samples {
+            return Err("strategies: maxCostPctOfR cannot be negative, the near-graduation line is 0 to 100, and the X bar needs a window of at least minSamples".into());
         }
         let reserved = ["momentum", "dip-40pct", "deep-sprint", "shadow"];
         let mine = self.styles();

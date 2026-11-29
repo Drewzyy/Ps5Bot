@@ -150,6 +150,70 @@ pub const SECOND_WAVE_PARAMS: &[Param] = &[
     Param { key: "secondWave.trailPct", label: "Trailing stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.strategies.second_wave.trail_pct, set: |t, v| { t.cfg.strategies.second_wave.trail_pct = v; redo_sw(t) } },
     Param { key: "secondWave.stopPct", label: "Stop loss (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.strategies.second_wave.stop_pct, set: |t, v| { t.cfg.strategies.second_wave.stop_pct = v; redo_sw(t) } },
 ];
+
+// ---- the added lanes (second batch). Each may tune only its own thresholds, within 20% of the shipped value.
+macro_rules! lane_param {
+    ($key:expr, $label:expr, int $kind:expr, $($path:ident).+, $redo:expr) => {
+        Param { key: $key, label: $label, integer: true, kind: $kind, get: |t| t.cfg.strategies.$($path).+ as f64, set: |t, v| { t.cfg.strategies.$($path).+ = v as _; $redo(t) } }
+    };
+    ($key:expr, $label:expr, $kind:expr, $($path:ident).+, $redo:expr) => {
+        Param { key: $key, label: $label, integer: false, kind: $kind, get: |t| t.cfg.strategies.$($path).+, set: |t, v| { t.cfg.strategies.$($path).+ = v; $redo(t) } }
+    };
+}
+fn redo_added(t: &mut Tuned, style: String) {
+    redo_strategy_exits(t, &style)
+}
+fn redo_sr(t: &mut Tuned) { let s = t.cfg.strategies.sweep_reclaim.style.clone(); redo_added(t, s) }
+fn redo_bf(t: &mut Tuned) { let s = t.cfg.strategies.bos_fvg.style.clone(); redo_added(t, s) }
+fn redo_pm(t: &mut Tuned) { let s = t.cfg.strategies.proof_momentum.style.clone(); redo_added(t, s) }
+fn redo_dr(t: &mut Tuned) { let s = t.cfg.strategies.dip_reclaim.style.clone(); redo_added(t, s) }
+fn redo_ae(t: &mut Tuned) { let s = t.cfg.strategies.attention_early.style.clone(); redo_added(t, s) }
+fn redo_ac(t: &mut Tuned) { let s = t.cfg.strategies.attention_early_clean.style.clone(); redo_added(t, s) }
+fn redo_qs(t: &mut Tuned) { let s = t.cfg.strategies.quick_scalp.style.clone(); redo_added(t, s) }
+
+pub const SWEEP_RECLAIM_PARAMS: &[Param] = &[
+    lane_param!("sweepReclaim.minSweepPct", "Sweep depth needed (%)", Kind::Entry(true), sweep_reclaim.min_sweep_pct, redo_sr),
+    lane_param!("sweepReclaim.minFlowRatio", "Buy SOL over sell SOL needed", Kind::Entry(true), sweep_reclaim.min_flow_ratio, redo_sr),
+    lane_param!("sweepReclaim.minBuyers", "Buyers needed in the reclaim", int Kind::Entry(true), sweep_reclaim.min_buyers, redo_sr),
+    lane_param!("sweepReclaim.targetR", "Target (times R)", Kind::Exit, sweep_reclaim.target_r, redo_sr),
+];
+pub const BOS_FVG_PARAMS: &[Param] = &[
+    lane_param!("bosFvg.minBodyMult", "Gap candle body (times the average)", Kind::Entry(true), bos_fvg.min_body_mult, redo_bf),
+    lane_param!("bosFvg.entryWindowSecs", "Time allowed for the pullback (s)", int Kind::Entry(false), bos_fvg.entry_window_secs, redo_bf),
+    lane_param!("bosFvg.halfAtR", "Half sold at (times R)", Kind::Exit, bos_fvg.half_at_r, redo_bf),
+    lane_param!("bosFvg.finalR", "Final target (times R)", Kind::Exit, bos_fvg.final_r, redo_bf),
+];
+pub const PROOF_MOMENTUM_PARAMS: &[Param] = &[
+    lane_param!("proofMomentum.minBuyers", "Unique buyers needed", int Kind::Entry(true), proof_momentum.min_buyers, redo_pm),
+    lane_param!("proofMomentum.minBuySellRatio", "Buys over sells needed", Kind::Entry(true), proof_momentum.min_buy_sell_ratio, redo_pm),
+    lane_param!("proofMomentum.trailPct", "Trailing stop (%)", Kind::Exit, proof_momentum.trail_pct, redo_pm),
+    lane_param!("proofMomentum.stopPct", "Stop loss (%)", Kind::Exit, proof_momentum.stop_pct, redo_pm),
+];
+pub const DIP_RECLAIM_PARAMS: &[Param] = &[
+    lane_param!("dipReclaim.minPullbackPct", "Smallest pullback (%)", Kind::Entry(true), dip_reclaim.min_pullback_pct, redo_dr),
+    lane_param!("dipReclaim.minBuySellRatio", "Buys over sells needed", Kind::Entry(true), dip_reclaim.min_buy_sell_ratio, redo_dr),
+    lane_param!("dipReclaim.trailPct", "Trailing stop (%)", Kind::Exit, dip_reclaim.trail_pct, redo_dr),
+    lane_param!("dipReclaim.stopPct", "Widest loss (%)", Kind::Exit, dip_reclaim.stop_pct, redo_dr),
+];
+pub const ATTENTION_EARLY_PARAMS: &[Param] = &[
+    lane_param!("attentionEarly.minBuyers", "Buyers needed in the window", int Kind::Entry(true), attention_early.min_buyers, redo_ae),
+    lane_param!("attentionEarly.minBuySellRatio", "Buys over sells needed", Kind::Entry(true), attention_early.min_buy_sell_ratio, redo_ae),
+    lane_param!("attentionEarly.trailPct", "Trailing stop (%)", Kind::Exit, attention_early.trail_pct, redo_ae),
+    lane_param!("attentionEarly.stopPct", "Stop loss (%)", Kind::Exit, attention_early.stop_pct, redo_ae),
+];
+pub const ATTENTION_CLEAN_PARAMS: &[Param] = &[
+    lane_param!("attentionEarly.minBuyers", "Buyers needed in the window", int Kind::Entry(true), attention_early.min_buyers, redo_ac),
+    lane_param!("attentionEarly.minBuySellRatio", "Buys over sells needed", Kind::Entry(true), attention_early.min_buy_sell_ratio, redo_ac),
+    lane_param!("attentionEarlyClean.maxTopHolderPct", "Biggest holder allowed (%)", Kind::Entry(false), attention_early_clean.max_top_holder_pct, redo_ac),
+    lane_param!("attentionEarly.stopPct", "Stop loss (%)", Kind::Exit, attention_early.stop_pct, redo_ac),
+];
+pub const QUICK_SCALP_PARAMS: &[Param] = &[
+    lane_param!("quickScalp.minBuyers", "Buyers needed in the window", int Kind::Entry(true), quick_scalp.min_buyers, redo_qs),
+    lane_param!("quickScalp.minBuySellRatio", "Buys over sells needed", Kind::Entry(true), quick_scalp.min_buy_sell_ratio, redo_qs),
+    lane_param!("quickScalp.tpPct", "Take profit (%)", Kind::Exit, quick_scalp.tp_pct, redo_qs),
+    lane_param!("quickScalp.stopPct", "Stop loss (%)", Kind::Exit, quick_scalp.stop_pct, redo_qs),
+];
+
 /// The sprint lane's entry gates sit next to Scam Shield's launch-slot checks, so only its exits are tunable.
 pub const SPRINT_PARAMS: &[Param] = &[
     Param { key: "sprint.stopBelowEntrySol", label: "Sell when the curve falls this many SOL below entry", integer: false, kind: Kind::Exit, get: |t| t.cfg.sprint.stop_below_entry_sol, set: |t, v| { t.cfg.sprint.stop_below_entry_sol = v; redo_sprint(t) } },
@@ -179,6 +243,20 @@ fn family(cfg: &Config, lane: &str) -> &'static str {
         "grad-confirm"
     } else if lane == st.second_wave.style {
         "second-wave"
+    } else if lane == st.sweep_reclaim.style {
+        "sweep-reclaim"
+    } else if lane == st.bos_fvg.style {
+        "bos-fvg"
+    } else if lane == st.proof_momentum.style {
+        "proof-momentum"
+    } else if lane == st.dip_reclaim.style {
+        "dip-reclaim"
+    } else if lane == st.attention_early.style {
+        "attention-early"
+    } else if lane == st.attention_early_clean.style {
+        "attention-early-clean"
+    } else if lane == st.quick_scalp.style {
+        "quick-scalp"
     } else {
         ""
     }
@@ -194,6 +272,13 @@ pub fn lane_params(cfg: &Config, lane: &str) -> &'static [Param] {
         "breakout" => BREAKOUT_PARAMS,
         "grad-confirm" => GRAD_CONFIRM_PARAMS,
         "second-wave" => SECOND_WAVE_PARAMS,
+        "sweep-reclaim" => SWEEP_RECLAIM_PARAMS,
+        "bos-fvg" => BOS_FVG_PARAMS,
+        "proof-momentum" => PROOF_MOMENTUM_PARAMS,
+        "dip-reclaim" => DIP_RECLAIM_PARAMS,
+        "attention-early" => ATTENTION_EARLY_PARAMS,
+        "attention-early-clean" => ATTENTION_CLEAN_PARAMS,
+        "quick-scalp" => QUICK_SCALP_PARAMS,
         _ => &[],
     }
 }
@@ -207,7 +292,7 @@ pub fn lane_baseline(cfg: &Config, lane: &str) -> Tuned {
     let t0 = Tuned::from_config(cfg);
     match family(cfg, lane) {
         "sprint" => Tuned { cfg: cfg.sprint.lane_config(cfg), weights: t0.weights },
-        "early-crowd" | "breakout" | "grad-confirm" | "second-wave" => Tuned { cfg: cfg.strategies.lane_config(lane, cfg).unwrap_or_else(|| cfg.clone()), weights: t0.weights },
+        "early-crowd" | "breakout" | "grad-confirm" | "second-wave" | "sweep-reclaim" | "bos-fvg" | "proof-momentum" | "dip-reclaim" | "attention-early" | "attention-early-clean" | "quick-scalp" => Tuned { cfg: cfg.strategies.lane_config(lane, cfg).unwrap_or_else(|| cfg.clone()), weights: t0.weights },
         _ => t0,
     }
 }
@@ -1880,6 +1965,9 @@ fn gate_for_feature(cfg: &Config, lane: &str, feature: &str) -> Option<&'static 
         ("grad-confirm", "curve SOL at entry") => Some("gradConfirm.entryPct"),
         ("early-crowd", "unique buyers at entry") => Some("earlyCrowd.minTraders"),
         ("second-wave", "unique buyers at entry") => Some("secondWave.minBuyers"),
+        ("proof-momentum", "unique buyers at entry") => Some("proofMomentum.minBuyers"),
+        ("attention-early", "unique buyers at entry") => Some("attentionEarly.minBuyers"),
+        ("quick-scalp", "unique buyers at entry") => Some("quickScalp.minBuyers"),
         _ => None,
     }
 }
@@ -1888,6 +1976,9 @@ fn trail_key(cfg: &Config, lane: &str) -> Option<&'static str> {
     match family(cfg, lane) {
         "breakout" => Some("breakout.trailPct"),
         "second-wave" => Some("secondWave.trailPct"),
+        "proof-momentum" => Some("proofMomentum.trailPct"),
+        "dip-reclaim" => Some("dipReclaim.trailPct"),
+        "attention-early" => Some("attentionEarly.trailPct"),
         "dip" => Some("exits.trailingStopPct"),
         _ => None,
     }

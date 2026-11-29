@@ -41,6 +41,13 @@ pub struct CoinInfo<'a> {
     pub has_telegram: bool,
     /// Plain reason when the creator has a bad record (blacklist, serial dead launcher), else None.
     pub creator_bad: Option<&'a str>,
+    /// Tokens the creator bought at launch (from the create message).
+    pub creator_initial_tokens: f64,
+    /// X community score of the coin and the running bar (median plus spread). None = unknown, which never passes.
+    pub x_score: Option<f64>,
+    pub x_bar: Option<f64>,
+    /// Share of the supply held by the biggest holder that is not the curve. None = not measured.
+    pub top_holder_pct: Option<f64>,
 }
 
 fn progress_pct(real_sol: f64) -> f64 {
@@ -282,6 +289,8 @@ pub fn verdict_for(style: &str, st: &crate::config::Strategies, trades: &[Trade]
         breakout(&st.breakout, trades, c, now_ms)
     } else if style == st.second_wave.style {
         second_wave(&st.second_wave, trades, c, now_ms)
+    } else if let Some(v) = crate::setups::verdict(style, st, trades, c, now_ms) {
+        v
     } else {
         Verdict::Reject("not a strategy lane".into())
     }
@@ -315,7 +324,7 @@ pub fn is_special_time(style: &str, st: &crate::config::Strategies, t0: i64, now
     } else if style == st.grad_confirm.style {
         age % 5000 == 0 // the 60 s hold ends at a time no trade marks
     } else {
-        false
+        crate::setups::is_special_time(style, st, t0, now_ms)
     }
 }
 
@@ -457,7 +466,7 @@ mod tests {
     }
 
     fn info<'a>(launch: &'a [Trade]) -> CoinInfo<'a> {
-        CoinInfo { t0: T0, creator: "creator", launch_price: 3.0e-8, launch_trades: launch, create_slot: Some(1000), has_telegram: false, creator_bad: None }
+        CoinInfo { t0: T0, creator: "creator", launch_price: 3.0e-8, launch_trades: launch, create_slot: Some(1000), has_telegram: false, creator_bad: None, ..Default::default() }
     }
 
     // ---------------------------------------------------------------- grad-confirm

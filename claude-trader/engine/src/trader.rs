@@ -78,6 +78,8 @@ pub struct Trader {
     /// Lanes (not momentum) with a learning test on: lane -> true when the test changes an exit only. Kept in memory so the
     /// once-a-second lane loop never asks the database.
     testing: Mutex<HashMap<String, bool>>,
+    /// Structure levels a lane fixed at its signal, waiting for the entry of that (lane, coin) to pick them up.
+    plans: Mutex<HashMap<(String, String), crate::position::Plan>>,
 }
 
 fn pf(x: f64) -> String {
@@ -185,6 +187,7 @@ impl Trader {
             switches: Mutex::new(switches),
             paused: Mutex::new(paused),
             testing: Mutex::new(HashMap::new()),
+            plans: Mutex::new(HashMap::new()),
         })
     }
 
@@ -206,9 +209,27 @@ impl Trader {
             st.breakout.enabled
         } else if style == st.second_wave.style {
             st.second_wave.enabled
+        } else if let Some(l) = st.extra_lane(style) {
+            l.enabled
         } else {
             true
         }
+    }
+
+    /// A structure lane's levels for its next entry on this coin (set just before `try_enter`).
+    pub fn set_plan(&self, style: &str, mint: &str, plan: crate::position::Plan) {
+        self.plans.lock().unwrap().insert((style.to_string(), mint.to_string()), plan);
+    }
+
+    fn take_plan(&self, style: &str, mint: &str) -> Option<crate::position::Plan> {
+        self.plans.lock().unwrap().remove(&(style.to_string(), mint.to_string()))
+    }
+
+    /// How often the "skip near graduation" experiment kept a lane out of a coin: (lane, count), most first.
+    pub fn near_graduation_skips(&self) -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> = self.lanes.iter().map(|l| (l.style.clone(), self.db.kv_get(&format!("near-grad:{}", l.style)).and_then(|x| x.parse().ok()).unwrap_or(0u64))).filter(|(_, n)| *n > 0).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
     }
 
     /// Turn a lane on or off (new entries only: open trades are always managed to the end). Saved, so it survives a restart.
@@ -639,13 +660,34 @@ impl Trader {
             self.block(style, p, "NO_CURVE_DATA", "No curve data for this coin yet.");
             return Err("no curve data".into());
         };
-        let size = scaled_size(lane.risk.lock().unwrap().size(), p.size_factor);
+        // experiment: momentum-type lanes stay out of a coin that is already near graduation (off by default, every skip counted)
+        let ng = &self.cfg.strategies.skip_near_graduation;
+        if ng.enabled && self.cfg.strategies.near_graduation_applies(style, &self.cfg.sprint.style) && curve.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0 >= ng.at_progress_pct {
+            let n = self.db.kv_get(&format!("near-grad:{style}")).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0) + 1;
+            self.db.kv_set(&format!("near-grad:{style}"), &n.to_string());
+            self.take_plan(style, &p.mint);
+            self.block(style, p, "NEAR_GRADUATION", &format!("Experiment: progress {:.0}% is at or above the {:.0}% line (skip number {n} for this lane).", curve.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0, ng.at_progress_pct));
+            return Err("NEAR_GRADUATION".into());
+        }
+        let size = scaled_size(self.cfg.strategies.fixed_size_for(style).unwrap_or_else(|| lane.risk.lock().unwrap().size()), p.size_factor);
         // fill drift (SPEC 6d): what the same buy would have paid at the signal, 1 s later and 2.5 s later, for every lane
         self.log_fill_drift(style, p, size, now);
         let (tokens, quote_price, after) = self.exec.quote_buy(&curve, size);
         let sell_impact = if tokens > 0.0 { (1.0 - after.sell(tokens).0 / (after.price() * tokens)) * 100.0 } else { 0.0 };
         let impact = self.exec.buy_impact_pct(&curve, size) + sell_impact;
         let lane_cfg = self.lane_cfg(style);
+        let plan = self.take_plan(style, &p.mint);
+        // the cost rule of the four adapted lanes: the round trip must not cost more than a set share of R
+        let base_style = style.strip_prefix("shadow-").unwrap_or(style);
+        if self.cfg.strategies.uses_cost_rule(base_style) {
+            let be = crate::curve::break_even_pct(size, &self.fees, impact);
+            if let Some(r) = crate::setups::risk_pct(plan.as_ref(), quote_price, lane_cfg.exits.hard_stop_pct) {
+                if let Some(why) = crate::setups::cost_too_high(r, be, self.cfg.strategies.max_cost_pct_of_r) {
+                    self.block(style, p, "COST_VS_R", &why);
+                    return Err("COST_VS_R".into());
+                }
+            }
+        }
         let tp1 = lane_cfg.exits.tranches.first().map(|t| t.at_pct).unwrap_or(20.0);
         {
             let mut r = lane.risk.lock().unwrap();
@@ -658,6 +700,7 @@ impl Trader {
         }
         // SPEC 11b #24: the position is in SQLite BEFORE the buy goes out.
         let mut pos = Position::new_buying(style, &p.mint, &p.symbol, &p.creator, &p.curve_key, size, now, self.sol_usd);
+        pos.plan = plan;
         pos.id = self.db.insert_position(&pos);
         lane.live.lock().unwrap().insert(pos.id, pos.clone());
         self.hold_feed(&p.mint, &p.curve_key);
@@ -1239,6 +1282,50 @@ mod tests {
         let ec = lanes.iter().find(|l| l.lane == "early-crowd").unwrap();
         assert!((ec.total_pnl_sol - 0.2).abs() < 1e-9 && ec.trades_today == 2);
         assert_eq!(lanes[0].trades_today, 0, "momentum did not trade");
+    }
+
+    #[tokio::test]
+    async fn the_cost_rule_turns_away_a_narrow_setup_and_a_wide_one_enters_with_its_plan_saved_at_the_fixed_size() {
+        let dir = std::env::temp_dir().join(format!("ct-costr-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(test_cfg(), db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        let price = t.current_curve("TESTMINT").unwrap().price();
+        // R = 10%: the round trip (about 8%) is far above 20% of it
+        t.set_plan("sweep-reclaim", "TESTMINT", crate::position::Plan { stop_price: price * 0.9, final_r: 2.0, ..Default::default() });
+        assert_eq!(t.try_enter("sweep-reclaim", &pick()).await.unwrap_err(), "COST_VS_R");
+        assert_eq!(t.open_count(), 0);
+        let rows = db.decisions_for_mint("TESTMINT");
+        assert!(rows.iter().any(|d| d.reason == "COST_VS_R" && d.detail.contains("20%")), "{rows:?}");
+        // R = 50%: the same cost is under 20% of it
+        t.set_plan("sweep-reclaim", "TESTMINT", crate::position::Plan { stop_price: price * 0.5, final_r: 2.0, ..Default::default() });
+        let id = t.try_enter("sweep-reclaim", &pick()).await.unwrap();
+        let p = db.position_by_id(id).unwrap();
+        assert!((p.size_sol - 0.1).abs() < 1e-9, "fixed size");
+        assert_eq!(p.plan.as_ref().map(|x| x.final_r), Some(2.0), "the levels are saved with the position");
+        // the percent-stop lane with a 30% stop is judged on R = 30%
+        let mut cfg = test_cfg();
+        cfg.strategies.max_cost_pct_of_r = 0.0;
+        assert!(!cfg.strategies.uses_cost_rule("proof-momentum"), "0 turns it off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_near_graduation_experiment_skips_momentum_type_lanes_and_counts_each_skip_but_not_grad_confirm() {
+        let dir = std::env::temp_dir().join(format!("ct-neargrad-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let mut cfg = test_cfg();
+        cfg.strategies.skip_near_graduation = crate::config::SkipNearGraduation { enabled: true, at_progress_pct: 0.0 };
+        let (t, _h) = mk(cfg, db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        assert_eq!(t.try_enter("momentum", &pick()).await.unwrap_err(), "NEAR_GRADUATION");
+        assert_eq!(t.try_enter("quick-scalp", &pick()).await.unwrap_err(), "NEAR_GRADUATION");
+        assert_eq!(t.try_enter("momentum", &pick()).await.unwrap_err(), "NEAR_GRADUATION");
+        assert_eq!(t.near_graduation_skips(), vec![("momentum".to_string(), 2), ("quick-scalp".to_string(), 1)]);
+        assert!(t.try_enter("grad-confirm", &pick()).await.is_ok(), "graduation confirm sells at 90% by design and is not skipped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

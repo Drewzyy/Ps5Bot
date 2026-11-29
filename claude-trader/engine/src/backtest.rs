@@ -28,7 +28,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 /// The lanes with their shipped names. `all_lanes` gives the names of a given config.
-pub const LANES: [&str; 7] = ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave"];
+pub const LANES: [&str; 14] = ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp"];
 
 pub fn all_lanes(cfg: &Config) -> Vec<String> {
     let mut v = vec!["momentum".to_string(), cfg.entry.paper_variant.style.clone(), cfg.sprint.style.clone()];
@@ -53,12 +53,14 @@ pub struct BtOpts {
     /// pseudo-random draw, so a run is repeatable.
     pub buy_fail_pct: f64,
     pub sell_fail_pct: f64,
+    /// Replace the lane's exits with one of the Lab's comparison sets (the entries stay the same). None = the lane's own exits.
+    pub exit_set: Option<ExitSet>,
 }
 
 impl BtOpts {
     pub fn new(lane: &str, cfg: Config) -> BtOpts {
         let size = crate::risk::RiskState::new(&cfg.risk, cfg.paper.bankroll_sol, 0).size();
-        BtOpts { lane: lane.into(), cfg, delay_ms: 2000, size_sol: size, holdout_pct: 30.0, buy_fail_pct: 0.0, sell_fail_pct: 0.0 }
+        BtOpts { lane: lane.into(), cfg, delay_ms: 2000, size_sol: size, holdout_pct: 30.0, buy_fail_pct: 0.0, sell_fail_pct: 0.0, exit_set: None }
     }
 }
 
@@ -77,6 +79,122 @@ pub struct BtTrade {
     pub hold_secs: f64,
     /// Signal time (the decision), before the delay.
     pub signal_ms: i64,
+    /// The best gain the price showed while the trade was open, in percent of the entry price.
+    #[serde(default)]
+    pub peak_pct: f64,
+}
+
+
+// ------------------------------------------------------------------ exit comparison (Strategy Lab)
+
+/// The three exit sets the Lab compares on the SAME entries of one lane. All three carry the same -30% stop, so only the way out differs.
+/// Which sets to compare was suggested by a trader's public talk about "initials out" and exit ladders; he published no exact rules,
+/// so these are our own versions, untested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub enum ExitSet {
+    /// 50% at 2x, then a 25% trail on the rest.
+    HalfAt2xThenTrail,
+    /// 25% each at 2x, 3x, 5x and 10x.
+    Ladder,
+    /// No partials, a 25% trail from the start.
+    TrailOnly,
+}
+
+impl ExitSet {
+    pub const ALL: [ExitSet; 3] = [ExitSet::HalfAt2xThenTrail, ExitSet::Ladder, ExitSet::TrailOnly];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ExitSet::HalfAt2xThenTrail => "50% at 2x, then a 25% trail",
+            ExitSet::Ladder => "25% each at 2x, 3x, 5x, 10x (-30% stop)",
+            ExitSet::TrailOnly => "No partials, 25% trail",
+        }
+    }
+
+    /// Put this exit set on a lane's exits. The insider exits, the graduation sale and the max hold of the lane stay.
+    pub fn apply(&self, e: &mut crate::config::Exits) {
+        use crate::config::Tranche;
+        e.hard_stop_pct = -30.0;
+        e.soft_stop_pct = -100.0;
+        e.ladder_trails = vec![];
+        e.reserve_stops = None;
+        e.sell_below_average_entry = false;
+        e.stall_exit.from_seconds = 1_000_000;
+        e.stall_exit.to_seconds = 1_000_001;
+        match self {
+            ExitSet::HalfAt2xThenTrail => {
+                e.tranches = vec![Tranche { at_pct: 100.0, sell_pct: 50.0 }];
+                e.trailing_stop_pct = 25.0;
+            }
+            ExitSet::Ladder => {
+                e.tranches = [(100.0, 25.0), (200.0, 25.0), (400.0, 25.0), (900.0, 25.0)].iter().map(|(a, s)| Tranche { at_pct: *a, sell_pct: *s }).collect();
+                e.trailing_stop_pct = 100.0;
+            }
+            ExitSet::TrailOnly => {
+                e.tranches = vec![];
+                e.trailing_stop_pct = 25.0;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExitRow {
+    pub label: String,
+    pub trades: u32,
+    pub win_rate_pct: f64,
+    /// Mean net return per trade, percent of the trade size.
+    pub mean_ret_pct: f64,
+    /// Expectancy: mean net P/L per trade in SOL.
+    pub expectancy_sol: f64,
+    pub total_pnl_sol: f64,
+    pub ci_low_pct: Option<f64>,
+    pub ci_high_pct: Option<f64>,
+    /// Trades whose price reached 3x or more at some point (the tail).
+    pub big_winners: u32,
+    /// Of the gain those trades showed at their best, the share the exit kept on average (percent). None with no such trades.
+    pub tail_capture_pct: Option<f64>,
+}
+
+/// One lane's entries replayed with each exit set.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExitCompare {
+    pub lane: String,
+    pub name: String,
+    pub rows: Vec<ExitRow>,
+    pub note: String,
+}
+
+/// Share of the best-moment gain kept, over the trades whose price reached `big_pct` (3x = +200%).
+pub fn tail_capture(trades: &[BtTrade], big_pct: f64) -> (u32, Option<f64>) {
+    let big: Vec<&BtTrade> = trades.iter().filter(|t| t.peak_pct >= big_pct).collect();
+    if big.is_empty() {
+        return (0, None);
+    }
+    let share = |t: &&BtTrade| (t.ret * 100.0 / t.peak_pct).clamp(0.0, 1.0);
+    (big.len() as u32, Some(big.iter().map(share).sum::<f64>() / big.len() as f64 * 100.0))
+}
+
+pub fn exit_row(set: ExitSet, trades: &[BtTrade], resamples: u32) -> ExitRow {
+    let refs: Vec<&BtTrade> = trades.iter().collect();
+    let s = summarize(&refs, resamples);
+    let (big, cap) = tail_capture(trades, 200.0);
+    ExitRow { label: set.label().into(), trades: s.trades, win_rate_pct: s.win_rate_pct, mean_ret_pct: s.mean_ret_pct, expectancy_sol: s.avg_pnl_sol, total_pnl_sol: s.total_pnl_sol, ci_low_pct: s.ci_low_pct, ci_high_pct: s.ci_high_pct, big_winners: big, tail_capture_pct: cap }
+}
+
+/// Replay `base.lane` three times over the recording, once per exit set. The entries are identical (same rules, same delay), so the
+/// rows differ only by the way out.
+pub fn compare_exits(rec: &Recording, base: &BtOpts, progress: &dyn Fn(u32, u32), cancel: &std::sync::atomic::AtomicBool) -> ExitCompare {
+    let mut rows = vec![];
+    for (i, set) in ExitSet::ALL.iter().enumerate() {
+        let mut o = base.clone();
+        o.exit_set = Some(*set);
+        let r = run_with(rec, &o, &|d, t| progress(i as u32 * t + d, 3 * t.max(1)), cancel);
+        rows.push(exit_row(*set, &r.trades, base.cfg.learning.bootstrap_resamples));
+    }
+    ExitCompare { lane: base.lane.clone(), name: crate::lab::lane_label(&base.lane), rows, note: "Same entries, same fills, three ways out, all with a -30% stop. Replays skip the network checks, so treat the numbers as an upper bound. Expectancy is the average net result of one trade; tail capture is the share of the best gain kept on trades that reached 3x.".into() }
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
@@ -136,6 +254,12 @@ pub struct BtReport {
     pub rejected: u32,
     /// Entries lost to the simulated failure rate.
     pub failed_buys: u32,
+    /// Setups the cost rule turned away (round-trip cost above the set share of R).
+    #[serde(default)]
+    pub cost_rejected: u32,
+    /// Entries the "skip near graduation" experiment kept out.
+    #[serde(default)]
+    pub near_grad_skips: u32,
     pub drift: DriftStat,
     pub trades: Vec<BtTrade>,
     pub all: Summary,
@@ -307,7 +431,7 @@ fn decide_strategy(c: &Coin, o: &BtOpts) -> (Verdict, i64) {
         return (Verdict::Reject, c.t0);
     }
     let launch_price = if msg.v_tokens_in_bonding_curve > 0.0 { msg.v_sol_in_bonding_curve / msg.v_tokens_in_bonding_curve } else { 0.0 };
-    let info = crate::strategies::CoinInfo { t0: c.t0, creator: &msg.trader_public_key, launch_price, launch_trades: c.launch_trades, create_slot: c.create_slot, has_telegram: false, creator_bad: None };
+    let info = crate::strategies::CoinInfo { t0: c.t0, creator: &msg.trader_public_key, launch_price, launch_trades: c.launch_trades, create_slot: c.create_slot, has_telegram: false, creator_bad: None, creator_initial_tokens: msg.initial_buy, ..Default::default() };
     let (mut t, mut n_prev, mut last_eval) = (c.t0, 0usize, c.t0);
     loop {
         t += 1000;
@@ -351,6 +475,10 @@ enum Placed {
     BuyFailed,
     /// The fill could not be priced or moved more than the slippage cap.
     Refused,
+    /// The cost rule turned the setup away.
+    CostRejected,
+    /// The "skip near graduation" experiment turned the entry away.
+    NearGrad,
 }
 
 /// A repeatable draw in [0, 100) for one coin, lane, delay and purpose, so the same recording always gives the same result.
@@ -376,13 +504,20 @@ fn run_position(c: &Coin, decision_ms: i64, o: &BtOpts) -> Placed {
         return Placed::BuyFailed;
     }
     match run_position_inner(c, decision_ms, o) {
-        Some(t) => Placed::Trade(t),
-        None => Placed::Refused,
+        Ok(t) => Placed::Trade(t),
+        Err(p) => p,
     }
 }
 
-fn run_position_inner(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<BtTrade> {
-    let lane_cfg = lane_config_for(o);
+fn run_position_inner(c: &Coin, decision_ms: i64, o: &BtOpts) -> Result<BtTrade, Placed> {
+    run_position_core(c, decision_ms, o).ok_or(Placed::Refused).and_then(|r| r)
+}
+
+fn run_position_core(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<Result<BtTrade, Placed>> {
+    let mut lane_cfg = lane_config_for(o);
+    if let Some(set) = &o.exit_set {
+        set.apply(&mut lane_cfg.exits);
+    }
     let fees = FeeModel::from_config(&o.cfg);
     let quote_curve = curve_at(c.trades, decision_ms)?;
     let fill_ms = decision_ms + o.delay_ms;
@@ -397,9 +532,29 @@ fn run_position_inner(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<BtTrade>
     if slip > crate::paper::BUY_SLIPPAGE_CAP_PCT {
         return None; // the same refusal the paper executor makes
     }
+    let st = &o.cfg.strategies;
+    // experiment: momentum-type lanes skip a coin already near graduation
+    if st.skip_near_graduation.enabled && st.near_graduation_applies(&o.lane, &o.cfg.sprint.style) && quote_curve.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0 >= st.skip_near_graduation.at_progress_pct {
+        return Some(Err(Placed::NearGrad));
+    }
+    // structure levels fixed at the signal, and the cost rule of the four adapted lanes
+    let info = crate::strategies::CoinInfo { t0: c.t0, creator: &c.msg.trader_public_key, launch_price: 0.0, launch_trades: c.launch_trades, create_slot: c.create_slot, creator_initial_tokens: c.msg.initial_buy, ..Default::default() };
+    let plan = if o.exit_set.is_some() { None } else { crate::setups::setup_for(&o.lane, st, upto(c.trades, decision_ms), &info, decision_ms).and_then(|r| r.ok()).and_then(|s| s.plan) };
+    if st.uses_cost_rule(&o.lane) {
+        let (qtokens, qafter) = quote_curve.buy(into);
+        let buy_imp = if quote_curve.price() > 0.0 { (quoted / quote_curve.price() - 1.0) * 100.0 } else { 0.0 };
+        let sell_imp = if qtokens > 0.0 { (1.0 - qafter.sell(qtokens).0 / (qafter.price() * qtokens)) * 100.0 } else { 0.0 };
+        let be = crate::curve::break_even_pct(size, &fees, buy_imp + sell_imp);
+        if let Some(r) = crate::setups::risk_pct(plan.as_ref(), quoted, lane_cfg.exits.hard_stop_pct) {
+            if crate::setups::cost_too_high(r, be, st.max_cost_pct_of_r).is_some() {
+                return Some(Err(Placed::CostRejected));
+            }
+        }
+    }
     let _ = after;
     let mut pos = Position::new_buying(&o.lane, &c.msg.mint, &c.msg.symbol, &c.msg.trader_public_key, &c.msg.bonding_curve_key, size, fill_ms, 150.0);
     pos.fill_buy(avg, tokens, 0.0, &fees.trade_fees(size, fees.priority_for_attempt(0)), slip).ok()?;
+    pos.plan = plan;
     let entry_real = fill_curve.real_sol;
     let mut peak_real = entry_real;
     let step = lane_cfg.exits.exit_loop_ms.max(100) as i64;
@@ -448,7 +603,7 @@ fn run_position_inner(c: &Coin, decision_ms: i64, o: &BtOpts) -> Option<BtTrade>
         }
     }
     let exit_ms = pos.exit_ms.unwrap_or(now);
-    Some(BtTrade { mint: pos.mint.clone(), symbol: pos.symbol.clone(), entry_ms: fill_ms, exit_ms, size_sol: size, pnl_sol: pos.pnl_sol, ret: if size > 0.0 { pos.pnl_sol / size } else { 0.0 }, reason: pos.exit_reason.clone(), hold_secs: (exit_ms - fill_ms) as f64 / 1000.0, signal_ms: decision_ms })
+    Some(Ok(BtTrade { mint: pos.mint.clone(), symbol: pos.symbol.clone(), entry_ms: fill_ms, exit_ms, size_sol: size, pnl_sol: pos.pnl_sol, ret: if size > 0.0 { pos.pnl_sol / size } else { 0.0 }, reason: pos.exit_reason.clone(), hold_secs: (exit_ms - fill_ms) as f64 / 1000.0, signal_ms: decision_ms, peak_pct: if pos.entry_price > 0.0 { (pos.peak_price / pos.entry_price - 1.0) * 100.0 } else { 0.0 } }))
 }
 
 /// Run one lane over a whole recording.
@@ -472,6 +627,7 @@ pub fn run_with(rec: &Recording, o: &BtOpts, progress: &dyn Fn(u32, u32), cancel
     let none: Vec<Trade> = vec![];
     let total = rec.launches.len() as u32;
     let (mut d_n, mut d_1, mut d_25) = (0u32, 0.0f64, 0.0f64);
+    let (mut cost_rejected, mut near_grad) = (0u32, 0u32);
     for (i, (t0, msg)) in rec.launches.iter().enumerate() {
         if i % 50 == 0 {
             progress(i as u32, total);
@@ -513,6 +669,8 @@ pub fn run_with(rec: &Recording, o: &BtOpts, progress: &dyn Fn(u32, u32), cancel
                     Placed::Trade(t) => trades_out.push(t),
                     Placed::BuyFailed => failed_buys += 1,
                     Placed::Refused => rejected += 1,
+                    Placed::CostRejected => cost_rejected += 1,
+                    Placed::NearGrad => near_grad += 1,
                 }
             }
         }
@@ -534,7 +692,7 @@ pub fn run_with(rec: &Recording, o: &BtOpts, progress: &dyn Fn(u32, u32), cancel
         _ => "no launches".into(),
     };
     let drift = DriftStat { signals: d_n, mean_1s_pct: if d_n > 0 { d_1 / d_n as f64 } else { 0.0 }, mean_25s_pct: if d_n > 0 { d_25 / d_n as f64 } else { 0.0 } };
-    BtReport { lane: o.lane.clone(), coins, skipped_gap, skipped_other, rejected, failed_buys, drift, all: summarize(&all, rs), train: summarize(&train, rs), holdout: summarize(&hold, rs), holdout_ok: ok, holdout_note: note, delay_ms: o.delay_ms, size_sol: o.size_sol, range, trades: trades_out }
+    BtReport { lane: o.lane.clone(), coins, skipped_gap, skipped_other, rejected, failed_buys, cost_rejected, near_grad_skips: near_grad, drift, all: summarize(&all, rs), train: summarize(&train, rs), holdout: summarize(&hold, rs), holdout_ok: ok, holdout_note: note, delay_ms: o.delay_ms, size_sol: o.size_sol, range, trades: trades_out }
 }
 
 fn pct(x: f64) -> String {
@@ -741,7 +899,7 @@ mod tests {
 
     #[test]
     fn the_report_splits_a_time_ordered_holdout_and_applies_the_promotion_rule() {
-        let mk = |i: i64, ret: f64| BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 1, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), hold_secs: 1.0, signal_ms: i };
+        let mk = |i: i64, ret: f64| BtTrade { mint: format!("m{i}"), symbol: "S".into(), entry_ms: i, exit_ms: i + 1, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), hold_secs: 1.0, signal_ms: i, peak_pct: 0.0 };
         let all: Vec<BtTrade> = (0..60).map(|i| mk(i, if i % 3 == 0 { -0.02 } else { 0.04 })).collect();
         let refs: Vec<&BtTrade> = all.iter().collect();
         let s = summarize(&refs, 2000);
@@ -1098,6 +1256,173 @@ mod tests {
             let r = lane_run(l, &rec, 1000);
             assert_eq!(&r.lane, l);
             assert_eq!(r.trades.len(), 0, "{l}: a dead coin is never entered");
+        }
+    }
+
+    // ---------------------------------------------------------------- the added lanes (setups.rs) on scripted markets
+
+    /// 42 buyers (0.8 SOL each) and 14 small sells over 150 s: about 38% progress, ratio 3, so proof-momentum signals near 140 s.
+    fn proof_base(s: &mut crate::replay::Sim) {
+        for i in 0..42 {
+            s.trade(5.0 + i as f64 * 3.4, &format!("p{i:02}"), true, 0.8);
+        }
+        for i in 0..14 {
+            s.trade(8.0 + i as f64 * 10.0, &format!("q{i:02}"), false, 0.1);
+        }
+    }
+
+    fn relaxed() -> Config {
+        let mut c = cfg();
+        c.strategies.max_cost_pct_of_r = 100.0; // so the lane tests below are about the lane, not the cost rule
+        c
+    }
+
+    fn lane_run_with(lane: &str, cfg: Config, rec: &Recording) -> BtReport {
+        run(rec, &BtOpts { delay_ms: 1000, ..BtOpts::new(lane, cfg) })
+    }
+
+    #[test]
+    fn proof_momentum_enters_on_a_proven_crowd_sells_half_at_plus_100_and_trails_the_rest() {
+        let rec = market(|s| {
+            proof_base(s);
+            for i in 0..16 {
+                s.trade(165.0 + i as f64 * 3.0, &format!("up{i:02}"), true, 2.0); // the run
+            }
+            for i in 0..18 {
+                s.trade(225.0 + i as f64 * 3.0, &format!("dn{i:02}"), false, 1.0); // gives it back
+            }
+        });
+        let r = lane_run_with("proof-momentum", relaxed(), &rec);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        let t = &r.trades[0];
+        assert!(t.signal_ms - 1_795_000_000_000 >= 130_000, "needed 40 buyers first");
+        assert!(["trailing-stop", "slow-rug"].contains(&t.reason.as_str()), "the rest left through the trail or the slow-rug guard: {t:?}");
+        assert!(t.pnl_sol > 0.0 && t.peak_pct > 100.0, "half sold at +100%, the rest trailed: {t:?}");
+        // 39 buyers is not enough
+        let few = market(|s| {
+            for i in 0..39 {
+                s.trade(5.0 + i as f64 * 3.4, &format!("p{i:02}"), true, 0.85);
+            }
+        });
+        assert_eq!(lane_run_with("proof-momentum", relaxed(), &few).trades.len(), 0);
+    }
+
+    #[test]
+    fn proof_momentum_stops_out_at_minus_30_percent() {
+        let rec = market(|s| {
+            proof_base(s);
+            for i in 0..16 {
+                s.trade(165.0 + i as f64 * 2.0, &format!("dn{i:02}"), false, 1.0);
+            }
+        });
+        let r = lane_run_with("proof-momentum", relaxed(), &rec);
+        assert_eq!(r.trades.len(), 1, "{}", format_report(&r));
+        assert!(["hard-stop", "whale-sell", "slow-rug"].contains(&r.trades[0].reason.as_str()), "a protective exit: {:?}", r.trades[0]);
+        assert!(r.trades[0].pnl_sol < 0.0);
+    }
+
+    #[test]
+    fn the_cost_rule_in_the_replay_turns_a_30_percent_stop_setup_away_by_default_and_the_relaxed_rule_lets_it_in() {
+        let rec = market(|s| {
+            proof_base(s);
+            for i in 0..16 {
+                s.trade(165.0 + i as f64 * 3.0, &format!("up{i:02}"), true, 2.0);
+            }
+        });
+        // break-even is about 8% of the entry price, which is more than 20% of a 30% risk (6%)
+        let strict = lane_run_with("proof-momentum", cfg(), &rec);
+        assert_eq!((strict.trades.len(), strict.cost_rejected), (0, 1), "{}", format_report(&strict));
+        assert_eq!(lane_run_with("proof-momentum", relaxed(), &rec).cost_rejected, 0);
+        // a lane outside the rule is not judged by it
+        let mut c = cfg();
+        c.strategies.quick_scalp.min_buyers = 25;
+        assert_eq!(lane_run_with("quick-scalp", c, &rec).cost_rejected, 0);
+    }
+
+    #[test]
+    fn quick_scalp_takes_plus_25_percent_in_one_sale_and_stops_at_minus_15() {
+        let build = |up: bool| {
+            market(move |s| {
+                for i in 0..28 {
+                    s.trade(5.0 + i as f64 * 2.0, &format!("p{i:02}"), true, 0.6);
+                }
+                for i in 0..6 {
+                    s.trade(6.0 + i as f64 * 9.0, &format!("q{i:02}"), false, 0.05);
+                }
+                for i in 0..if up { 10 } else { 16 } {
+                    s.trade(70.0 + i as f64 * 2.0, &format!("m{i:02}"), up, if up { 1.4 } else { 0.8 });
+                }
+            })
+        };
+        let win = lane_run_with("quick-scalp", cfg(), &build(true));
+        assert_eq!(win.trades.len(), 1, "{}", format_report(&win));
+        assert_eq!(win.trades[0].reason, "take-profit-1", "{:?}", win.trades[0]);
+        assert!(win.trades[0].pnl_sol > 0.0);
+        let lose = lane_run_with("quick-scalp", cfg(), &build(false));
+        assert_eq!(lose.trades.len(), 1, "{}", format_report(&lose));
+        assert!(["hard-stop", "stall", "whale-sell", "slow-rug"].contains(&lose.trades[0].reason.as_str()) && lose.trades[0].pnl_sol < 0.0, "{:?}", lose.trades[0]);
+    }
+
+    #[test]
+    fn the_attention_lanes_never_trade_in_a_replay_because_no_x_score_exists_there() {
+        let rec = market(|s| {
+            proof_base(s);
+        });
+        for l in ["attention-early", "attention-early-clean"] {
+            let r = lane_run_with(l, relaxed(), &rec);
+            assert_eq!(r.trades.len(), 0, "{l}: unknown never passes");
+        }
+    }
+
+    #[test]
+    fn the_near_graduation_experiment_is_counted_in_the_replay() {
+        let rec = market(|s| {
+            proof_base(s);
+            for i in 0..16 {
+                s.trade(165.0 + i as f64 * 3.0, &format!("up{i:02}"), true, 2.0);
+            }
+        });
+        let mut c = relaxed();
+        c.strategies.skip_near_graduation = crate::config::SkipNearGraduation { enabled: true, at_progress_pct: 10.0 };
+        let r = lane_run_with("proof-momentum", c, &rec);
+        assert_eq!((r.trades.len(), r.near_grad_skips), (0, 1), "{}", format_report(&r));
+    }
+
+    #[test]
+    fn exit_comparison_replays_the_same_entries_with_three_exit_sets_and_measures_expectancy_and_tail_capture() {
+        let rec = market(|s| {
+            proof_base(s);
+            for i in 0..16 {
+                s.trade(165.0 + i as f64 * 3.0, &format!("up{i:02}"), true, 2.0);
+            }
+            for i in 0..18 {
+                s.trade(225.0 + i as f64 * 3.0, &format!("dn{i:02}"), false, 1.0);
+            }
+        });
+        let o = BtOpts { delay_ms: 1000, ..BtOpts::new("proof-momentum", relaxed()) };
+        let cmp = compare_exits(&rec, &o, &|_, _| {}, &std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(cmp.rows.len(), 3);
+        assert!(cmp.rows[0].label.contains("50% at 2x") && cmp.rows[1].label.contains("2x, 3x, 5x, 10x") && cmp.rows[2].label.contains("No partials"));
+        assert!(cmp.rows.iter().all(|r| r.trades == 1), "the entries are the same: {:?}", cmp.rows);
+        // different exits, different money on the same entry
+        let e: Vec<f64> = cmp.rows.iter().map(|r| r.expectancy_sol).collect();
+        assert!(e[0] != e[1] || e[1] != e[2], "{e:?}");
+        assert!(cmp.note.contains("upper bound"));
+        // the real path of the lane is untouched by the comparison
+        assert!(o.exit_set.is_none());
+    }
+
+    #[test]
+    fn tail_capture_is_the_share_of_the_best_gain_kept_on_trades_that_reached_3x() {
+        let mk = |ret: f64, peak: f64| BtTrade { mint: "m".into(), symbol: "s".into(), entry_ms: 0, exit_ms: 1, size_sol: 0.1, pnl_sol: ret * 0.1, ret, reason: "x".into(), hold_secs: 1.0, signal_ms: 0, peak_pct: peak };
+        let (n, cap) = tail_capture(&[mk(1.0, 400.0), mk(2.0, 400.0), mk(0.1, 50.0)], 200.0);
+        assert_eq!(n, 2);
+        assert!((cap.unwrap() - 37.5).abs() < 1e-9, "(25% + 50%) / 2");
+        assert_eq!(tail_capture(&[mk(0.1, 50.0)], 200.0), (0, None));
+        for set in ExitSet::ALL {
+            let mut e = cfg().exits;
+            set.apply(&mut e);
+            assert_eq!(e.hard_stop_pct, -30.0, "{}", set.label());
         }
     }
 }

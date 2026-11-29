@@ -1,0 +1,868 @@
+//! Added paper lanes (SPEC 6d, second batch): sweep-reclaim, bos-fvg, proof-momentum, dip-reclaim, attention-early,
+//! attention-early-clean and quick-scalp. PAPER ONLY. Pure rules like `strategies.rs`: each function looks at the trades known at
+//! `now_ms` and answers wait, reject or enter, and the live watcher and the backtester call the same code.
+//!
+//! Honest status of every rule here: the first two are ADAPTATIONS of forex and futures ideas (liquidity sweep, break of structure,
+//! fair value gap) that have no proven edge on bonding curves; proof-momentum and dip-reclaim are generic heuristics (the research on
+//! the streamer they were first filed under found no actual rules from him); the attention and scalp lanes are inspired by what
+//! traders said in public, none of whom published exact rules. Every threshold is our own untested starting guess.
+
+use crate::config::{AttentionClean, AttentionEarly, BosFvg, DipReclaim, ProofMomentum, QuickScalp, Strategies, SweepReclaim};
+use crate::curve::GRADUATION_REAL_SOL;
+use crate::position::Plan;
+use crate::pump::{Trade, SUPPLY_TOKENS};
+use crate::strategies::{CoinInfo, Verdict};
+use std::collections::HashSet;
+
+/// What a rule found: the plain reason and the levels fixed at the signal (None for the lanes whose exits are plain percentages).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setup {
+    pub reason: String,
+    pub plan: Option<Plan>,
+}
+
+pub type Out = Result<Setup, Verdict>;
+
+fn wait<T>(s: impl Into<String>) -> Result<T, Verdict> {
+    Err(Verdict::Wait(s.into()))
+}
+fn reject<T>(s: impl Into<String>) -> Result<T, Verdict> {
+    Err(Verdict::Reject(s.into()))
+}
+
+// ------------------------------------------------------------------ candles
+
+/// One finished candle. Candles start at the coin's creation time (`t0`), so their edges fall on whole seconds of the coin's age.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candle {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub buy_sol: f64,
+    pub sell_sol: f64,
+    pub real_sol: f64,
+}
+
+impl Candle {
+    pub fn body(&self) -> f64 {
+        (self.close - self.open).abs()
+    }
+}
+
+/// Finished candles of `width_ms` up to `now_ms` (a candle counts once its end is at or before `now_ms`). A stretch with no trades
+/// becomes flat candles at the last close with no volume, so "the last 12 candles" always means the last 12 slots of time.
+pub fn candles(trades: &[Trade], t0: i64, width_ms: i64, now_ms: i64) -> Vec<Candle> {
+    if width_ms <= 0 {
+        return vec![];
+    }
+    let mut v: Vec<&Trade> = trades.iter().filter(|t| t.recv_ms <= now_ms && t.recv_ms >= t0 && t.price() > 0.0).collect();
+    v.sort_by_key(|t| (t.recv_ms, t.slot));
+    let Some(first) = v.first() else { return vec![] };
+    let last_done = (now_ms - t0).div_euclid(width_ms) - 1; // index of the last finished slot
+    let first_slot = (first.recv_ms - t0).div_euclid(width_ms);
+    let mut out: Vec<Candle> = vec![];
+    let mut i = 0usize;
+    for slot in first_slot..=last_done {
+        let (from, to) = (t0 + slot * width_ms, t0 + (slot + 1) * width_ms);
+        let mut c: Option<Candle> = None;
+        while i < v.len() && v[i].recv_ms < to {
+            let t = v[i];
+            i += 1;
+            let p = t.price();
+            let c2 = c.get_or_insert(Candle { start_ms: from, end_ms: to, open: p, high: p, low: p, close: p, buy_sol: 0.0, sell_sol: 0.0, real_sol: t.real_sol });
+            c2.high = c2.high.max(p);
+            c2.low = c2.low.min(p);
+            c2.close = p;
+            c2.real_sol = t.real_sol;
+            if t.is_buy {
+                c2.buy_sol += t.sol;
+            } else {
+                c2.sell_sol += t.sol;
+            }
+        }
+        match c {
+            Some(c) => out.push(c),
+            None => {
+                let (p, r) = out.last().map(|c| (c.close, c.real_sol)).unwrap_or((0.0, 0.0));
+                if p > 0.0 {
+                    out.push(Candle { start_ms: from, end_ms: to, open: p, high: p, low: p, close: p, buy_sol: 0.0, sell_sol: 0.0, real_sol: r });
+                }
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ shared measurements
+
+fn progress_pct(real_sol: f64) -> f64 {
+    real_sol / GRADUATION_REAL_SOL * 100.0
+}
+
+fn latest(trades: &[Trade]) -> Option<&Trade> {
+    trades.iter().max_by_key(|t| (t.slot, t.recv_ms))
+}
+
+fn creator_sold(trades: &[Trade], creator: &str) -> bool {
+    trades.iter().any(|t| !t.is_buy && t.user == creator)
+}
+
+/// Share of the supply the creator holds now: the first buy plus later buys minus sells.
+pub fn creator_pct(trades: &[Trade], c: &CoinInfo) -> f64 {
+    let bought: f64 = trades.iter().filter(|t| t.user == c.creator && t.is_buy).map(|t| t.tokens).sum();
+    let sold: f64 = trades.iter().filter(|t| t.user == c.creator && !t.is_buy).map(|t| t.tokens).sum();
+    ((c.creator_initial_tokens + bought - sold).max(0.0)) / SUPPLY_TOKENS * 100.0
+}
+
+/// Distinct buyers other than the creator in (from, to].
+fn buyers_between(trades: &[Trade], creator: &str, from: i64, to: i64) -> u32 {
+    trades.iter().filter(|t| t.is_buy && t.user != creator && t.recv_ms > from && t.recv_ms <= to).map(|t| t.user.as_str()).collect::<HashSet<_>>().len() as u32
+}
+
+/// Buys divided by sells (trade counts) in the last `secs` seconds. No sells: the buy count.
+fn count_ratio(trades: &[Trade], now_ms: i64, secs: u32) -> (f64, u32, u32) {
+    let from = now_ms - secs as i64 * 1000;
+    let w: Vec<&Trade> = trades.iter().filter(|t| t.recv_ms > from && t.recv_ms <= now_ms).collect();
+    let buys = w.iter().filter(|t| t.is_buy).count() as u32;
+    let sells = w.len() as u32 - buys;
+    (if sells == 0 { buys as f64 } else { buys as f64 / sells as f64 }, buys, sells)
+}
+
+/// Real curve SOL at the last trade at or before `at_ms` (0 when there was none: the curve starts empty).
+fn real_sol_at(trades: &[Trade], at_ms: i64) -> f64 {
+    trades.iter().filter(|t| t.recv_ms <= at_ms).max_by_key(|t| (t.slot, t.recv_ms)).map(|t| t.real_sol).unwrap_or(0.0)
+}
+
+fn age_secs(c: &CoinInfo, now_ms: i64) -> f64 {
+    (now_ms - c.t0) as f64 / 1000.0
+}
+
+// ------------------------------------------------------------------ cost versus R
+
+/// The setup's risk R as a percent of the entry price: the distance to the structural stop, or the lane's percent stop when that is
+/// closer. None when the lane has neither.
+pub fn risk_pct(plan: Option<&Plan>, entry_price: f64, hard_stop_pct: f64) -> Option<f64> {
+    let mut r: Option<f64> = None;
+    if let Some(p) = plan {
+        if entry_price > 0.0 && p.stop_price > 0.0 {
+            r = Some((entry_price - p.stop_price) / entry_price * 100.0);
+        }
+    }
+    if hard_stop_pct > -100.0 && hard_stop_pct < 0.0 {
+        r = Some(r.map_or(-hard_stop_pct, |x| x.min(-hard_stop_pct)));
+    }
+    r
+}
+
+/// The cost rule: the round-trip cost (fees both ways, fixed fees, rent, price impact: the break-even move) must not be more than
+/// `maxPct` percent of R. Returns the plain reason when it is.
+pub fn cost_too_high(r_pct: f64, cost_pct: f64, max_pct_of_r: f64) -> Option<String> {
+    if max_pct_of_r <= 0.0 {
+        return None;
+    }
+    if r_pct <= 0.0 || cost_pct > r_pct * max_pct_of_r / 100.0 {
+        return Some(format!("round-trip cost {cost_pct:.1}% is more than {max_pct_of_r:.0}% of R ({r_pct:.1}% to the stop)"));
+    }
+    None
+}
+
+// ------------------------------------------------------------------ sweep-reclaim (TJR adaptation)
+
+/// Swing low = the lowest low of the last `swingLookback` candles. A candle low breaks it by `minSweepPct` or more, and a candle
+/// closes back above the swing low within `reclaimWithin` candles (that candle is the signal). The candles from the sweep to the
+/// reclaim need buy SOL at least `minFlowRatio` times sell SOL, `minBuyers` distinct buyers, and the curve must hold more SOL than
+/// `curveRisingSecs` earlier. Stop: the sweep low minus `stopBufferPct`. Target: `targetR` times R.
+pub fn sweep_reclaim(s: &SweepReclaim, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    if age_secs(c, now_ms) < s.min_age_secs as f64 {
+        return wait("coin too young");
+    }
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    if progress_pct(last.real_sol) >= 90.0 {
+        return reject("already at the graduation line");
+    }
+    let cs = candles(trades, c.t0, s.candle_secs as i64 * 1000, now_ms);
+    let (lb, rw) = (s.swing_lookback as usize, s.reclaim_within as usize);
+    let n = cs.len();
+    if n < lb + 1 {
+        return wait(format!("{n} candles (needs {})", lb + 1));
+    }
+    let mut swept = false;
+    for si in n.saturating_sub(rw).max(lb)..n {
+        let l = cs[si - lb..si].iter().map(|k| k.low).fold(f64::MAX, f64::min);
+        if cs[si].low > l * (1.0 - s.min_sweep_pct / 100.0) {
+            continue;
+        }
+        swept = true;
+        // the first candle from the sweep on that closes back above the swing low, within the window
+        let Some(ri) = (si..(si + rw).min(n)).find(|&k| cs[k].close > l) else { continue };
+        if ri != n - 1 {
+            continue; // an older reclaim: its moment has passed
+        }
+        let win = &cs[si..=ri];
+        let (buy, sell) = (win.iter().map(|k| k.buy_sol).sum::<f64>(), win.iter().map(|k| k.sell_sol).sum::<f64>());
+        if buy <= 0.0 || buy < s.min_flow_ratio * sell {
+            return wait(format!("reclaim flow {buy:.2} SOL buys against {sell:.2} SOL sells (needs {}x)", s.min_flow_ratio));
+        }
+        let buyers = buyers_between(trades, c.creator, win[0].start_ms - 1, win[win.len() - 1].end_ms);
+        if buyers < s.min_buyers {
+            return wait(format!("{buyers} buyers in the reclaim (needs {})", s.min_buyers));
+        }
+        let (now_real, before) = (last.real_sol, real_sol_at(trades, now_ms - s.curve_rising_secs as i64 * 1000));
+        if now_real <= before {
+            return wait(format!("curve SOL {now_real:.1} is not above {before:.1} from {} s ago", s.curve_rising_secs));
+        }
+        let low = win.iter().map(|k| k.low).fold(f64::MAX, f64::min);
+        let stop = low * (1.0 - s.stop_buffer_pct / 100.0);
+        let price = last.price();
+        let r_pct = (price - stop) / price * 100.0;
+        if r_pct <= 0.0 {
+            return wait("the stop is not below the price");
+        }
+        if r_pct > s.max_stop_pct {
+            return wait(format!("the stop would be {r_pct:.1}% away (limit {}%)", s.max_stop_pct));
+        }
+        let reason = format!("swept {:.1}% under the {}-candle low and reclaimed it, {buyers} buyers, buys {buy:.2} against sells {sell:.2} SOL, stop {r_pct:.1}% away, target {}R", (1.0 - low / l) * 100.0, lb, s.target_r);
+        return Ok(Setup { reason, plan: Some(Plan { stop_price: stop, final_r: s.target_r, ..Default::default() }) });
+    }
+    wait(if swept { "swept the low, waiting for the reclaim" } else { "no sweep of the swing low" })
+}
+
+// ------------------------------------------------------------------ bos-fvg (TJR adaptation)
+
+/// Break of structure (a close above the high of the last `bosLookback` candles), leaving a three-candle gap (candle 1 high under
+/// candle 3 low) whose middle candle has a body of at least `minBodyMult` times the average. Enter when the price comes back to the
+/// middle of the gap within `entryWindowSecs`, with net buy flow of zero or more and more distinct buyers than just before.
+/// Stop under the gap low. Half off at `halfAtR`, the rest at `finalR` or under the last swing low.
+pub fn bos_fvg(b: &BosFvg, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    if age_secs(c, now_ms) < b.min_age_secs as f64 {
+        return wait("coin too young");
+    }
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    if progress_pct(last.real_sol) >= 90.0 {
+        return reject("already at the graduation line");
+    }
+    let w = b.candle_secs as i64 * 1000;
+    let cs = candles(trades, c.t0, w, now_ms);
+    let lb = b.bos_lookback as usize;
+    let n = cs.len();
+    if n < lb + 3 {
+        return wait(format!("{n} candles (needs {})", lb + 3));
+    }
+    let price = last.price();
+    let mut why = "no break of structure with a gap".to_string();
+    for i in (lb + 2..n).rev() {
+        let (c1, c2, c3) = (&cs[i - 2], &cs[i - 1], &cs[i]);
+        if now_ms - c3.end_ms > b.entry_window_secs as i64 * 1000 {
+            break;
+        }
+        if !(c1.high < c3.low) || c2.close <= c2.open {
+            continue;
+        }
+        let avg_body = cs[i - 2 - lb..i - 2].iter().map(|k| k.body()).sum::<f64>() / lb as f64;
+        if c2.body() < b.min_body_mult * avg_body || c2.body() <= 0.0 {
+            continue;
+        }
+        // break of structure by the middle or the last candle of the gap
+        let bos = |k: usize| cs[k].close > cs[k - lb..k].iter().map(|x| x.high).fold(0.0, f64::max);
+        if !(bos(i - 1) || bos(i)) {
+            why = "a gap formed without a break of structure".into();
+            continue;
+        }
+        let mid = (c1.high + c3.low) / 2.0;
+        let stop = c1.high * (1.0 - b.stop_buffer_pct / 100.0);
+        if price < stop {
+            why = "the price fell under the gap: setup invalid".into();
+            continue;
+        }
+        if price > mid {
+            why = format!("waiting for the pullback to the gap middle ({mid:.3e}, price {price:.3e})");
+            continue;
+        }
+        let from = c3.end_ms;
+        let net: f64 = trades.iter().filter(|t| t.recv_ms > from && t.recv_ms <= now_ms).map(|t| if t.is_buy { t.sol } else { -t.sol }).sum();
+        if net < 0.0 {
+            why = format!("net flow during the pullback is {net:+.2} SOL");
+            continue;
+        }
+        let len = (now_ms - from).max(w);
+        let (after, before) = (buyers_between(trades, c.creator, from, now_ms), buyers_between(trades, c.creator, from - len, from));
+        if after <= before {
+            why = format!("buyers are not rising ({after} now, {before} before)");
+            continue;
+        }
+        let r_pct = (price - stop) / price * 100.0;
+        if r_pct > b.max_stop_pct {
+            why = format!("the stop would be {r_pct:.1}% away (limit {}%)", b.max_stop_pct);
+            continue;
+        }
+        let plan = Plan { stop_price: stop, half_at_r: b.half_at_r, half_sell_pct: b.half_sell_pct, final_r: b.final_r, trail_candle_secs: b.candle_secs, trail_candles: b.trail_candles, trail_level: 0.0 };
+        return Ok(Setup { reason: format!("break of structure left a gap, price is back at its middle, net flow {net:+.2} SOL, buyers {after} against {before}, stop {r_pct:.1}% away"), plan: Some(plan) });
+    }
+    wait(why)
+}
+
+// ------------------------------------------------------------------ proof-momentum (generic)
+
+/// Curve progress `min..max` percent, at least `minBuyers` distinct buyers, buys over sells of the last `ratioWindowSecs` at least
+/// `minBuySellRatio`, and the creator holds at most `maxCreatorPct` of the supply.
+pub fn proof_momentum(p: &ProofMomentum, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    let prog = progress_pct(last.real_sol);
+    if prog >= 90.0 {
+        return reject("already at the graduation line");
+    }
+    if prog < p.min_progress_pct || prog > p.max_progress_pct {
+        return wait(format!("progress {prog:.0}% (needs {:.0} to {:.0}%)", p.min_progress_pct, p.max_progress_pct));
+    }
+    let buyers = buyers_between(trades, c.creator, i64::MIN, now_ms);
+    if buyers < p.min_buyers {
+        return wait(format!("{buyers} unique buyers (needs {})", p.min_buyers));
+    }
+    let (ratio, buys, sells) = count_ratio(trades, now_ms, p.ratio_window_secs);
+    if ratio < p.min_buy_sell_ratio {
+        return wait(format!("buys over sells {ratio:.2} ({buys} to {sells}, needs {})", p.min_buy_sell_ratio));
+    }
+    let held = creator_pct(trades, c);
+    if held > p.max_creator_pct {
+        return wait(format!("the creator holds {held:.1}% (limit {}%)", p.max_creator_pct));
+    }
+    Ok(Setup { reason: format!("progress {prog:.0}%, {buyers} buyers, buys over sells {ratio:.2}, creator holds {held:.1}%"), plan: None })
+}
+
+// ------------------------------------------------------------------ dip-reclaim (generic)
+
+/// Progress reached `minPeakProgressPct`, then the price pulled back `min..max` percent from its peak, then a candle closes above the
+/// previous candle's high with buys over sells at least `minBuySellRatio` and more distinct buyers than the candle before. The stop sits
+/// under the pullback low.
+pub fn dip_reclaim(d: &DipReclaim, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    if progress_pct(last.real_sol) >= 90.0 {
+        return reject("already at the graduation line");
+    }
+    let peak_prog = trades.iter().map(|t| progress_pct(t.real_sol)).fold(0.0, f64::max);
+    if peak_prog < d.min_peak_progress_pct {
+        return wait(format!("peak progress {peak_prog:.0}% (needs {:.0}%)", d.min_peak_progress_pct));
+    }
+    let Some(peak) = trades.iter().filter(|t| t.price() > 0.0).max_by(|a, b| a.price().partial_cmp(&b.price()).unwrap_or(std::cmp::Ordering::Equal)) else { return wait("no price") };
+    let low = trades.iter().filter(|t| t.recv_ms >= peak.recv_ms && t.price() > 0.0).map(|t| t.price()).fold(f64::MAX, f64::min);
+    let depth = (1.0 - low / peak.price()) * 100.0;
+    if depth > d.max_pullback_pct {
+        return reject(format!("pulled back {depth:.0}% (limit {:.0}%)", d.max_pullback_pct));
+    }
+    if depth < d.min_pullback_pct {
+        return wait(format!("pulled back {depth:.0}% (needs {:.0}%)", d.min_pullback_pct));
+    }
+    let w = d.candle_secs as i64 * 1000;
+    let cs = candles(trades, c.t0, w, now_ms);
+    let n = cs.len();
+    if n < 2 {
+        return wait("not enough candles");
+    }
+    let (prev, cur) = (&cs[n - 2], &cs[n - 1]);
+    if cur.close <= prev.high {
+        return wait("the last candle did not close above the one before");
+    }
+    let (ratio, buys, sells) = count_ratio(trades, now_ms, d.ratio_window_secs);
+    if ratio < d.min_buy_sell_ratio {
+        return wait(format!("buys over sells {ratio:.2} ({buys} to {sells}, needs {})", d.min_buy_sell_ratio));
+    }
+    let (b_now, b_before) = (buyers_between(trades, c.creator, cur.start_ms - 1, cur.end_ms), buyers_between(trades, c.creator, prev.start_ms - 1, prev.end_ms));
+    if b_now <= b_before {
+        return wait(format!("buyers not rising ({b_now} against {b_before})"));
+    }
+    let stop = low * (1.0 - d.stop_buffer_pct / 100.0);
+    if last.price() <= stop {
+        return wait("the price is under the pullback low");
+    }
+    Ok(Setup { reason: format!("peak progress {peak_prog:.0}%, pulled back {depth:.0}%, candle closed above the last high, buys over sells {ratio:.2}, buyers {b_now} against {b_before}"), plan: Some(Plan { stop_price: stop, ..Default::default() }) })
+}
+
+// ------------------------------------------------------------------ attention-early and its clean version
+
+/// Progress `min..max` percent, `minBuyers` distinct buyers and a buy to sell count ratio over the last `windowSecs`, and an X
+/// community score above the running median plus a spread. No X score, or no bar yet: it skips, never passes.
+pub fn attention_early(a: &AttentionEarly, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    let prog = progress_pct(last.real_sol);
+    if prog >= 90.0 {
+        return reject("already at the graduation line");
+    }
+    if prog < a.min_progress_pct || prog > a.max_progress_pct {
+        return wait(format!("progress {prog:.0}% (needs {:.0} to {:.0}%)", a.min_progress_pct, a.max_progress_pct));
+    }
+    let buyers = buyers_between(trades, c.creator, now_ms - a.window_secs as i64 * 1000, now_ms);
+    if buyers < a.min_buyers {
+        return wait(format!("{buyers} buyers in {} s (needs {})", a.window_secs, a.min_buyers));
+    }
+    let (ratio, buys, sells) = count_ratio(trades, now_ms, a.window_secs);
+    if ratio < a.min_buy_sell_ratio {
+        return wait(format!("buys over sells {ratio:.2} ({buys} to {sells}, needs {})", a.min_buy_sell_ratio));
+    }
+    let Some(score) = c.x_score else { return wait("no X community score for this coin (unknown never passes)") };
+    let Some(bar) = c.x_bar else { return wait("no X score bar yet (too few scores seen)") };
+    if score <= bar {
+        return wait(format!("X score {score:.1} is not above the bar {bar:.1}"));
+    }
+    Ok(Setup { reason: format!("progress {prog:.0}%, {buyers} buyers in {} s, buys over sells {ratio:.2}, X score {score:.1} over the bar {bar:.1}", a.window_secs), plan: None })
+}
+
+/// Attention early plus: creator at most `maxCreatorPct`, the biggest holder that is not the curve at most `maxTopHolderPct`, and at
+/// most `maxCreationSlotBuys` buys by other wallets in the creation slot. Unknown holder or slot data does not pass.
+pub fn attention_clean(a: &AttentionEarly, k: &AttentionClean, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let base = attention_early(a, trades, c, now_ms)?;
+    let held = creator_pct(trades, c);
+    if held > k.max_creator_pct {
+        return wait(format!("the creator holds {held:.1}% (limit {}%)", k.max_creator_pct));
+    }
+    let Some(top) = c.top_holder_pct else { return wait("top holder not measured (unknown never passes)") };
+    if top > k.max_top_holder_pct {
+        return wait(format!("the top holder has {top:.1}% (limit {}%)", k.max_top_holder_pct));
+    }
+    let Some(slot) = c.create_slot else { return wait("creation slot not measured (unknown never passes)") };
+    let mut seen: HashSet<&str> = HashSet::new();
+    let slot_buys = c.launch_trades.iter().chain(trades.iter().filter(|t| t.slot == slot)).filter(|t| t.is_buy && t.user != c.creator && seen.insert(t.signature.as_str())).count() as u32;
+    if slot_buys > k.max_creation_slot_buys {
+        return wait(format!("{slot_buys} buys in the creation slot (limit {})", k.max_creation_slot_buys));
+    }
+    Ok(Setup { reason: format!("{}; clean: creator {held:.1}%, top holder {top:.1}%, {slot_buys} creation-slot buys", base.reason), plan: None })
+}
+
+// ------------------------------------------------------------------ quick-scalp
+
+pub fn quick_scalp(q: &QuickScalp, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    let prog = progress_pct(last.real_sol);
+    if prog >= q.max_progress_pct {
+        return if prog >= 90.0 { reject("already at the graduation line") } else { wait(format!("progress {prog:.0}% (needs under {:.0}%)", q.max_progress_pct)) };
+    }
+    let buyers = buyers_between(trades, c.creator, now_ms - q.window_secs as i64 * 1000, now_ms);
+    if buyers < q.min_buyers {
+        return wait(format!("{buyers} buyers in {} s (needs {})", q.window_secs, q.min_buyers));
+    }
+    let (ratio, buys, sells) = count_ratio(trades, now_ms, q.window_secs);
+    if ratio < q.min_buy_sell_ratio {
+        return wait(format!("buys over sells {ratio:.2} ({buys} to {sells}, needs {})", q.min_buy_sell_ratio));
+    }
+    let held = creator_pct(trades, c);
+    if held >= q.max_creator_pct {
+        return wait(format!("the creator holds {held:.1}% (needs under {}%)", q.max_creator_pct));
+    }
+    Ok(Setup { reason: format!("progress {prog:.0}%, {buyers} buyers in {} s, buys over sells {ratio:.2}, creator holds {held:.1}%", q.window_secs), plan: None })
+}
+
+// ------------------------------------------------------------------ entry points
+
+/// The rule's answer for one of the added lanes, or None when `style` is not one of them.
+pub fn setup_for(style: &str, st: &Strategies, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Option<Out> {
+    Some(if style == st.sweep_reclaim.style {
+        sweep_reclaim(&st.sweep_reclaim, trades, c, now_ms)
+    } else if style == st.bos_fvg.style {
+        bos_fvg(&st.bos_fvg, trades, c, now_ms)
+    } else if style == st.proof_momentum.style {
+        proof_momentum(&st.proof_momentum, trades, c, now_ms)
+    } else if style == st.dip_reclaim.style {
+        dip_reclaim(&st.dip_reclaim, trades, c, now_ms)
+    } else if style == st.attention_early.style {
+        attention_early(&st.attention_early, trades, c, now_ms)
+    } else if style == st.attention_early_clean.style {
+        attention_clean(&st.attention_early, &st.attention_early_clean, trades, c, now_ms)
+    } else if style == st.quick_scalp.style {
+        quick_scalp(&st.quick_scalp, trades, c, now_ms)
+    } else {
+        return None;
+    })
+}
+
+pub fn verdict(style: &str, st: &Strategies, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Option<Verdict> {
+    setup_for(style, st, trades, c, now_ms).map(|o| match o {
+        Ok(s) => Verdict::Enter(s.reason),
+        Err(v) => v,
+    })
+}
+
+/// Candle edges are moments that matter even when no trade arrives.
+pub fn is_special_time(style: &str, st: &Strategies, t0: i64, now_ms: i64) -> bool {
+    let age = now_ms - t0;
+    let secs = if style == st.sweep_reclaim.style {
+        st.sweep_reclaim.candle_secs
+    } else if style == st.bos_fvg.style {
+        st.bos_fvg.candle_secs
+    } else if style == st.dip_reclaim.style {
+        st.dip_reclaim.candle_secs
+    } else {
+        return false;
+    };
+    secs > 0 && age > 0 && age % (secs as i64 * 1000) == 0
+}
+
+/// The running bar for the attention lanes: the median of the X scores seen plus `sdMult` standard deviations. None until
+/// `min_samples` scores have been seen, so the lanes skip rather than guess.
+pub fn x_bar(scores: &[f64], min_samples: usize, sd_mult: f64) -> Option<f64> {
+    if scores.len() < min_samples.max(2) {
+        return None;
+    }
+    let mut v = scores.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = if v.len() % 2 == 1 { v[v.len() / 2] } else { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0 };
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (v.len() - 1) as f64).sqrt();
+    Some(median + sd_mult * sd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: i64 = 1_800_000_000_000;
+
+    fn at(sec: f64) -> i64 {
+        T0 + (sec * 1000.0) as i64
+    }
+
+    /// A trade `sec` seconds after launch at `mult` times 3e-8 SOL per token.
+    fn tr(user: &str, buy: bool, sec: f64, mult: f64, sol: f64, real: f64) -> Trade {
+        let price = 3.0e-8 * mult;
+        let v_tokens = 1.0e9;
+        Trade { mint: "M".into(), user: user.into(), is_buy: buy, sol, tokens: sol / price, slot: 1000 + (sec * 2.5) as u64, signature: format!("{user}{sec}{buy}"), recv_ms: at(sec), v_sol: price * v_tokens, v_tokens, real_sol: real, ..Default::default() }
+    }
+
+    fn info<'a>() -> CoinInfo<'a> {
+        CoinInfo { t0: T0, creator: "creator", launch_price: 3.0e-8, launch_trades: &[], create_slot: Some(1000), ..Default::default() }
+    }
+
+    fn st() -> Strategies {
+        Strategies::default()
+    }
+
+    fn enters(o: &Out) -> bool {
+        matches!(o, Ok(_))
+    }
+
+    fn why(o: &Out) -> String {
+        match o {
+            Err(Verdict::Wait(w)) | Err(Verdict::Reject(w)) | Err(Verdict::Enter(w)) => w.clone(),
+            Ok(s) => s.reason.clone(),
+        }
+    }
+
+    // ---------------------------------------------------------------- candles
+
+    #[test]
+    fn candles_close_on_the_coins_clock_and_quiet_stretches_become_flat_candles() {
+        let t = vec![tr("a", true, 1.0, 1.0, 0.5, 5.0), tr("b", true, 3.0, 1.2, 0.5, 5.5), tr("c", false, 21.0, 1.1, 0.2, 5.4)];
+        let cs = candles(&t, T0, 5000, at(25.0));
+        assert_eq!(cs.len(), 5, "slots 0..=4 are finished");
+        assert!((cs[0].open - 3.0e-8).abs() < 1e-15 && (cs[0].high - 3.6e-8).abs() < 1e-15 && (cs[0].close - 3.6e-8).abs() < 1e-15);
+        assert_eq!(cs[0].buy_sol, 1.0);
+        assert!(cs[1].buy_sol == 0.0 && cs[1].low == cs[1].high && (cs[1].close - 3.6e-8).abs() < 1e-15, "flat candle at the last close");
+        assert_eq!(cs[4].sell_sol, 0.2);
+        // a candle counts only once it has ended
+        assert_eq!(candles(&t, T0, 5000, at(24.9)).len(), 4);
+    }
+
+    // ---------------------------------------------------------------- sweep-reclaim
+
+    /// Calm trading to 70 s, then a candle that dips `dip` times the base price (a sell) and reclaims it with `buys` buys.
+    fn sweep_market(dip: f64, sell_sol: f64, buyers: usize) -> Vec<Trade> {
+        let mut v = vec![];
+        for i in 0..28 {
+            let s = i as f64 * 2.5;
+            v.push(tr(&format!("b{}", i % 6), true, s, 1.0, 0.5, 5.0 + s * 0.05));
+        }
+        v.push(tr("seller", false, 71.0, dip, sell_sol, 8.5));
+        for k in 0..buyers {
+            v.push(tr(&format!("x{k}"), true, 72.0 + k as f64, 1.03, 0.5, 8.6 + k as f64 * 0.1));
+        }
+        v
+    }
+
+    #[test]
+    fn sweep_reclaim_enters_after_a_sweep_and_a_reclaim_with_flow_and_buyers_and_sets_the_stop_under_the_sweep_low() {
+        let o = sweep_reclaim(&SweepReclaim::default(), &sweep_market(0.98, 0.1, 3), &info(), at(75.0));
+        assert!(enters(&o), "{}", why(&o));
+        let plan = o.unwrap().plan.unwrap();
+        assert!((plan.stop_price - 0.98 * 3.0e-8 * 0.995).abs() < 1e-15, "sweep low minus 0.5%");
+        assert_eq!(plan.final_r, 2.0);
+    }
+
+    #[test]
+    fn sweep_reclaim_says_no_without_a_sweep_with_weak_flow_with_few_buyers_or_a_far_stop() {
+        let s = SweepReclaim::default();
+        // no dip at all
+        let calm = sweep_market(1.0, 0.1, 3);
+        assert!(why(&sweep_reclaim(&s, &calm, &info(), at(75.0))).contains("no sweep"));
+        // dipped but only 0.2% under the low: not a sweep
+        assert!(!enters(&sweep_reclaim(&s, &sweep_market(0.998, 0.1, 3), &info(), at(75.0))));
+        // sells too big: 1.5 SOL buys against 1.0 SOL sells is under 2x
+        assert!(why(&sweep_reclaim(&s, &sweep_market(0.98, 1.0, 3), &info(), at(75.0))).contains("flow"));
+        // two buyers only
+        assert!(why(&sweep_reclaim(&s, &sweep_market(0.98, 0.1, 2), &info(), at(75.0))).contains("buyers"));
+        // the dip is 20% deep: the stop would be about 25% away
+        assert!(why(&sweep_reclaim(&s, &sweep_market(0.8, 0.1, 3), &info(), at(75.0))).contains("away"));
+        // too young
+        assert!(why(&sweep_reclaim(&s, &sweep_market(0.98, 0.1, 3), &info(), at(50.0))).contains("young"));
+        // the moment passes once the next candle has finished
+        assert!(!enters(&sweep_reclaim(&s, &sweep_market(0.98, 0.1, 3), &info(), at(80.0))));
+    }
+
+    #[test]
+    fn sweep_reclaim_needs_the_curve_to_hold_more_sol_than_a_minute_earlier() {
+        let mut m = sweep_market(0.98, 0.1, 3);
+        for t in m.iter_mut() {
+            t.real_sol = 9.0; // flat curve SOL for the whole run
+        }
+        assert!(why(&sweep_reclaim(&SweepReclaim::default(), &m, &info(), at(75.0))).contains("not above"));
+    }
+
+    // ---------------------------------------------------------------- bos-fvg
+
+    /// 11 calm 15 s candles, a break of structure that leaves a gap (candles 11, 12, 13), then a pullback to `back` times the base price.
+    fn fvg_market(back: f64, pullback_buyers: usize, pullback_sell_sol: f64) -> Vec<Trade> {
+        let mut v = vec![];
+        for k in 0..11 {
+            let s = k as f64 * 15.0;
+            v.push(tr(&format!("a{k}"), true, s + 1.0, 1.0, 0.3, 10.0));
+            v.push(tr(&format!("b{k}"), true, s + 8.0, 1.001, 0.3, 10.0));
+        }
+        v.push(tr("c1a", true, 166.0, 1.0, 0.3, 10.0));
+        v.push(tr("c1b", true, 172.0, 1.001, 0.3, 10.0)); // candle 11: high 1.001
+        v.push(tr("c2a", true, 181.0, 1.002, 0.8, 11.0));
+        v.push(tr("c2b", true, 190.0, 1.05, 1.5, 12.0)); // candle 12: big body, closes above everything before it
+        v.push(tr("c3a", true, 196.0, 1.03, 0.5, 12.5));
+        v.push(tr("c3b", true, 205.0, 1.06, 0.5, 13.0)); // candle 13: low 1.03 is above candle 11's high
+        for k in 0..pullback_buyers {
+            v.push(tr(&format!("p{k}"), true, 211.0 + k as f64 * 2.0, back + 0.003 * (pullback_buyers - k) as f64, 0.2, 13.0));
+        }
+        if pullback_sell_sol > 0.0 {
+            v.push(tr("dumper", false, 214.5, back, pullback_sell_sol, 12.8));
+        }
+        v
+    }
+
+    #[test]
+    fn bos_fvg_enters_on_the_pullback_to_the_gap_middle_with_flow_and_rising_buyers() {
+        let o = bos_fvg(&BosFvg::default(), &fvg_market(1.012, 3, 0.0), &info(), at(216.0));
+        assert!(enters(&o), "{}", why(&o));
+        let plan = o.unwrap().plan.unwrap();
+        assert!((plan.stop_price - 1.001 * 3.0e-8 * 0.995).abs() < 1e-14, "under the gap low (candle 11 high) minus 0.5%");
+        assert_eq!((plan.half_at_r, plan.half_sell_pct, plan.final_r), (2.0, 50.0, 3.0));
+        assert!(plan.trail_candle_secs == 15 && plan.trail_candles > 0);
+    }
+
+    #[test]
+    fn bos_fvg_says_no_when_the_price_has_not_come_back_has_broken_down_or_flow_is_negative() {
+        let b = BosFvg::default();
+        assert!(why(&bos_fvg(&b, &fvg_market(1.045, 3, 0.0), &info(), at(216.0))).contains("waiting for the pullback"));
+        assert!(why(&bos_fvg(&b, &fvg_market(0.99, 3, 0.0), &info(), at(216.0))).contains("invalid"));
+        assert!(why(&bos_fvg(&b, &fvg_market(1.012, 3, 2.0), &info(), at(216.0))).contains("net flow"));
+        assert!(why(&bos_fvg(&b, &fvg_market(1.012, 1, 0.0), &info(), at(216.0))).contains("not rising"));
+        // past the 3 minute window
+        assert!(!enters(&bos_fvg(&b, &fvg_market(1.012, 3, 0.0), &info(), at(216.0 + 200.0))));
+    }
+
+    #[test]
+    fn bos_fvg_needs_a_gap_whose_middle_candle_is_big_enough() {
+        let mut m = fvg_market(1.012, 3, 0.0);
+        // shrink the middle candle: its close is only a hair above its open, still a gap but a small body
+        for t in m.iter_mut() {
+            if t.user == "c2b" {
+                let price = 3.0e-8 * 1.0021;
+                t.v_sol = price * t.v_tokens;
+            }
+        }
+        assert!(!enters(&bos_fvg(&BosFvg::default(), &m, &info(), at(216.0))));
+    }
+
+    // ---------------------------------------------------------------- proof-momentum
+
+    fn crowd(n: usize, real: f64, sells: usize) -> Vec<Trade> {
+        let mut v: Vec<Trade> = (0..n).map(|i| tr(&format!("u{i}"), true, 20.0 + i as f64 * 4.0, 1.0 + i as f64 * 0.01, 0.4, real)).collect();
+        v.extend((0..sells).map(|i| tr(&format!("s{i}"), false, 22.0 + i as f64 * 6.0, 1.0, 0.1, real)));
+        v
+    }
+
+    #[test]
+    fn proof_momentum_enters_at_35_to_60_percent_with_40_buyers_a_good_ratio_and_a_small_creator() {
+        let p = ProofMomentum::default();
+        let o = proof_momentum(&p, &crowd(45, 40.0, 20), &info(), at(210.0));
+        assert!(enters(&o), "{}", why(&o));
+        assert!(o.unwrap().plan.is_none(), "plain percent exits");
+        assert!(why(&proof_momentum(&p, &crowd(39, 40.0, 10), &info(), at(210.0))).contains("39 unique buyers"));
+        assert!(why(&proof_momentum(&p, &crowd(45, 40.0, 45), &info(), at(210.0))).contains("buys over sells"));
+        assert!(why(&proof_momentum(&p, &crowd(45, 20.0, 5), &info(), at(210.0))).contains("progress"));
+        assert!(why(&proof_momentum(&p, &crowd(45, 55.0, 5), &info(), at(210.0))).contains("progress"));
+        let big = CoinInfo { creator_initial_tokens: 0.08 * SUPPLY_TOKENS, ..info() };
+        assert!(why(&proof_momentum(&p, &crowd(45, 40.0, 5), &big, at(210.0))).contains("creator holds"));
+        assert!(matches!(proof_momentum(&p, &crowd(45, 80.0, 5), &info(), at(210.0)), Err(Verdict::Reject(_))), "near graduation is for the other lane");
+    }
+
+    // ---------------------------------------------------------------- dip-reclaim
+
+    /// Ran to 3x at 73% progress, fell back to `low`, and then a 60 s candle closes above the one before it.
+    fn dip_market(low: f64, last_close: f64, sells: usize) -> Vec<Trade> {
+        let mut v = vec![];
+        for i in 0..10 {
+            v.push(tr(&format!("r{i}"), true, 5.0 + i as f64 * 9.0, 1.0 + i as f64 * 0.22, 0.6, 10.0 + i as f64 * 6.0));
+        }
+        v.push(tr("top", true, 100.0, 3.0, 0.6, 62.0));
+        for i in 0..sells {
+            v.push(tr(&format!("d{i}"), false, 105.0 + i as f64 * 10.0, 3.0 - (3.0 - low) * (i + 1) as f64 / sells as f64, 0.5, 60.0 - i as f64));
+        }
+        v.push(tr("e1", true, 190.0, low, 0.3, 55.0)); // candle 3 [180, 240)
+        v.push(tr("e2", true, 200.0, low * 1.02, 0.3, 55.5));
+        for (k, u) in ["f1", "f2", "f3"].iter().enumerate() {
+            v.push(tr(u, true, 245.0 + k as f64 * 10.0, last_close * (0.97 + 0.01 * k as f64 + 0.01), 0.4, 56.0)); // candle 4 [240, 300)
+        }
+        v.push(tr("f4", true, 295.0, last_close, 0.4, 56.5));
+        v
+    }
+
+    #[test]
+    fn dip_reclaim_enters_after_a_20_to_35_percent_pullback_from_a_70_percent_peak_and_a_higher_close() {
+        let d = DipReclaim::default();
+        let o = dip_reclaim(&d, &dip_market(2.3, 2.5, 5), &info(), at(300.0));
+        assert!(enters(&o), "{}", why(&o));
+        let plan = o.unwrap().plan.unwrap();
+        assert!(plan.stop_price < 2.3 * 3.0e-8 && plan.stop_price > 2.2 * 3.0e-8, "just under the pullback low");
+        // pullback too shallow, too deep, never reached 70%, candle did not close higher
+        assert!(why(&dip_reclaim(&d, &dip_market(2.7, 2.8, 5), &info(), at(300.0))).contains("pulled back"));
+        assert!(matches!(dip_reclaim(&d, &dip_market(1.8, 2.0, 5), &info(), at(300.0)), Err(Verdict::Reject(_))));
+        let mut low_peak = dip_market(2.3, 2.5, 5);
+        for t in low_peak.iter_mut() {
+            t.real_sol = t.real_sol.min(50.0);
+        }
+        assert!(why(&dip_reclaim(&d, &low_peak, &info(), at(300.0))).contains("peak progress"));
+        assert!(!enters(&dip_reclaim(&d, &dip_market(2.3, 2.1, 5), &info(), at(300.0))));
+    }
+
+    // ---------------------------------------------------------------- attention lanes and quick-scalp
+
+    fn hot(n: usize, real: f64, sells: usize) -> Vec<Trade> {
+        let mut v: Vec<Trade> = (0..n).map(|i| tr(&format!("u{i}"), true, 100.0 + i as f64 * 1.5, 1.0 + i as f64 * 0.01, 0.4, real)).collect();
+        v.extend((0..sells).map(|i| tr(&format!("s{i}"), false, 101.0 + i as f64 * 5.0, 1.0, 0.1, real)));
+        v
+    }
+
+    #[test]
+    fn attention_early_needs_the_crowd_the_ratio_and_an_x_score_above_the_bar_and_unknown_never_passes() {
+        let a = AttentionEarly::default();
+        let t = hot(30, 15.0, 8);
+        let ok = CoinInfo { x_score: Some(70.0), x_bar: Some(55.0), ..info() };
+        let o = attention_early(&a, &t, &ok, at(150.0));
+        assert!(enters(&o), "{}", why(&o));
+        assert!(why(&attention_early(&a, &t, &CoinInfo { x_score: None, x_bar: Some(55.0), ..info() }, at(150.0))).contains("unknown never passes"));
+        assert!(why(&attention_early(&a, &t, &CoinInfo { x_score: Some(70.0), x_bar: None, ..info() }, at(150.0))).contains("no X score bar"));
+        assert!(why(&attention_early(&a, &t, &CoinInfo { x_score: Some(50.0), x_bar: Some(55.0), ..info() }, at(150.0))).contains("not above the bar"));
+        assert!(why(&attention_early(&a, &hot(24, 15.0, 4), &ok, at(150.0))).contains("buyers"));
+        assert!(why(&attention_early(&a, &hot(30, 15.0, 20), &ok, at(150.0))).contains("buys over sells"));
+        assert!(why(&attention_early(&a, &hot(30, 4.0, 8), &ok, at(150.0))).contains("progress"));
+        assert!(why(&attention_early(&a, &hot(30, 40.0, 8), &ok, at(150.0))).contains("progress"));
+    }
+
+    #[test]
+    fn attention_clean_adds_the_creator_top_holder_and_creation_slot_filters() {
+        let (a, k) = (AttentionEarly::default(), AttentionClean::default());
+        let t = hot(30, 15.0, 8);
+        let base = CoinInfo { x_score: Some(70.0), x_bar: Some(55.0), top_holder_pct: Some(6.0), ..info() };
+        assert!(enters(&attention_clean(&a, &k, &t, &base, at(150.0))));
+        assert!(why(&attention_clean(&a, &k, &t, &CoinInfo { top_holder_pct: Some(9.0), ..base.clone() }, at(150.0))).contains("top holder"));
+        assert!(why(&attention_clean(&a, &k, &t, &CoinInfo { top_holder_pct: None, ..base.clone() }, at(150.0))).contains("unknown never passes"));
+        assert!(why(&attention_clean(&a, &k, &t, &CoinInfo { creator_initial_tokens: 0.07 * SUPPLY_TOKENS, ..base.clone() }, at(150.0))).contains("creator holds"));
+        assert!(why(&attention_clean(&a, &k, &t, &CoinInfo { create_slot: None, ..base.clone() }, at(150.0))).contains("creation slot"));
+        let slot_buys: Vec<Trade> = (0..4).map(|i| Trade { slot: 1000, ..tr(&format!("snipe{i}"), true, 0.5, 1.0, 0.2, 1.0) }).collect();
+        assert!(why(&attention_clean(&a, &k, &t, &CoinInfo { launch_trades: &slot_buys, ..base.clone() }, at(150.0))).contains("creation slot"));
+        // without the X score even the clean lane skips
+        assert!(!enters(&attention_clean(&a, &k, &t, &CoinInfo { x_score: None, ..base.clone() }, at(150.0))));
+    }
+
+    #[test]
+    fn quick_scalp_enters_under_60_percent_with_25_buyers_a_ratio_and_a_creator_under_10() {
+        let q = QuickScalp::default();
+        assert!(enters(&quick_scalp(&q, &hot(30, 20.0, 10), &info(), at(150.0))));
+        assert!(why(&quick_scalp(&q, &hot(30, 55.0, 10), &info(), at(150.0))).contains("progress"));
+        assert!(why(&quick_scalp(&q, &hot(24, 20.0, 5), &info(), at(150.0))).contains("buyers"));
+        assert!(why(&quick_scalp(&q, &hot(30, 20.0, 25), &info(), at(150.0))).contains("buys over sells"));
+        assert!(why(&quick_scalp(&q, &hot(30, 20.0, 5), &CoinInfo { creator_initial_tokens: 0.1 * SUPPLY_TOKENS, ..info() }, at(150.0))).contains("creator holds"));
+    }
+
+    // ---------------------------------------------------------------- the running X bar, the cost rule, the entry points
+
+    #[test]
+    fn the_x_bar_is_the_median_plus_one_spread_and_does_not_exist_before_enough_scores() {
+        assert_eq!(x_bar(&[10.0, 20.0], 5, 1.0), None);
+        let v = [10.0, 20.0, 30.0, 40.0, 50.0];
+        let sd = (1000.0f64 / 4.0).sqrt();
+        assert!((x_bar(&v, 5, 1.0).unwrap() - (30.0 + sd)).abs() < 1e-9);
+        assert!((x_bar(&v, 5, 0.0).unwrap() - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_cost_rule_rejects_a_setup_whose_round_trip_cost_is_over_20_percent_of_r() {
+        assert!(cost_too_high(15.0, 8.0, 20.0).unwrap().contains("20%"));
+        assert!(cost_too_high(15.0, 3.0, 20.0).is_none(), "3% is exactly 20% of 15%");
+        assert!(cost_too_high(50.0, 8.0, 20.0).is_none());
+        assert!(cost_too_high(15.0, 8.0, 0.0).is_none(), "0 turns the rule off");
+        // R comes from the structural stop or the percent stop, whichever is closer
+        let plan = Plan { stop_price: 0.9, ..Default::default() };
+        assert!((risk_pct(Some(&plan), 1.0, -30.0).unwrap() - 10.0).abs() < 1e-9);
+        assert!((risk_pct(Some(&plan), 1.0, -5.0).unwrap() - 5.0).abs() < 1e-9);
+        assert!((risk_pct(None, 1.0, -30.0).unwrap() - 30.0).abs() < 1e-9);
+        assert_eq!(risk_pct(None, 1.0, -100.0), None);
+    }
+
+    #[test]
+    fn the_lanes_are_reachable_through_one_entry_point_and_candle_lanes_have_special_moments() {
+        let s = st();
+        for l in ["sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp"] {
+            assert!(setup_for(l, &s, &[], &info(), at(100.0)).is_some(), "{l}");
+            assert!(s.styles().iter().any(|x| x == l));
+        }
+        assert!(setup_for("breakout", &s, &[], &info(), at(100.0)).is_none());
+        assert!(is_special_time("sweep-reclaim", &s, T0, at(75.0)) && !is_special_time("sweep-reclaim", &s, T0, at(76.0)));
+        assert!(is_special_time("bos-fvg", &s, T0, at(210.0)) && is_special_time("dip-reclaim", &s, T0, at(300.0)));
+        assert!(!is_special_time("quick-scalp", &s, T0, at(300.0)));
+        // the strategies entry point gives the same verdict
+        let m = sweep_market(0.98, 0.1, 3);
+        assert!(crate::strategies::verdict_for("sweep-reclaim", &s, &m, &info(), at(75.0)).is_enter());
+    }
+
+    #[test]
+    fn config_exits_of_the_added_lanes_are_what_the_spec_says() {
+        let base = crate::config::Config::from_json(include_str!("../../config.json")).unwrap();
+        let st = &base.strategies;
+        let pm = st.lane_config("proof-momentum", &base).unwrap().exits;
+        assert_eq!((pm.tranches[0].at_pct, pm.tranches[0].sell_pct, pm.trailing_stop_pct, pm.hard_stop_pct), (100.0, 50.0, 30.0, -30.0));
+        assert_eq!((pm.stall_exit.from_seconds, pm.stall_exit.min_pct), (900, 15.0));
+        let ae = st.lane_config("attention-early-clean", &base).unwrap().exits;
+        assert_eq!((ae.tranches[0].at_pct, ae.trailing_stop_pct, ae.hard_stop_pct, ae.stall_exit.from_seconds, ae.stall_exit.min_pct), (100.0, 25.0, -30.0, 300, 20.0));
+        let qs = st.lane_config("quick-scalp", &base).unwrap().exits;
+        assert_eq!((qs.tranches[0].at_pct, qs.tranches[0].sell_pct, qs.hard_stop_pct, qs.stall_exit.from_seconds, qs.stall_exit.min_pct), (25.0, 100.0, -15.0, 180, 5.0));
+        assert_eq!(st.max_open_for("quick-scalp"), 2);
+        assert_eq!(st.fixed_size_for("sweep-reclaim"), Some(0.1));
+        assert_eq!(st.fixed_size_for("shadow-bos-fvg"), Some(0.1));
+        assert_eq!(st.fixed_size_for("momentum"), None);
+        assert!(st.uses_cost_rule("sweep-reclaim") && !st.uses_cost_rule("quick-scalp"));
+        assert!(!st.near_graduation_applies("grad-confirm", "deep-sprint") && !st.near_graduation_applies("deep-sprint", "deep-sprint") && st.near_graduation_applies("momentum", "deep-sprint"));
+    }
+}
