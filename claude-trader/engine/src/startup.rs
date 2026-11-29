@@ -27,13 +27,20 @@ impl Default for Pages {
 pub struct StartupSettings {
     pub open_chrome: bool,
     pub pages: Pages,
+    /// Close a coin's Dexscreener tab (one the extension opened) when its position closes.
     pub close_tab_on_close: bool,
     pub keep_awake: bool,
+    /// Close tabs the extension opened once nothing uses them (the X tab and optional pages). Never the user's own tabs.
+    pub close_idle_tabs: bool,
+    /// Minutes without an X job before the X reader's tab is closed (it reopens on the next job).
+    pub x_tab_idle_min: u32,
+    /// Minutes before an unused optional page the extension opened (like pump.fun home) is closed.
+    pub page_idle_min: u32,
 }
 
 impl Default for StartupSettings {
     fn default() -> Self {
-        StartupSettings { open_chrome: true, pages: Pages::default(), close_tab_on_close: false, keep_awake: true }
+        StartupSettings { open_chrome: true, pages: Pages::default(), close_tab_on_close: true, keep_awake: true, close_idle_tabs: true, x_tab_idle_min: 3, page_idle_min: 10 }
     }
 }
 
@@ -44,13 +51,11 @@ impl StartupSettings {
     pub fn save(&self, db: &Db) {
         db.kv_set(KEY, &serde_json::to_string(self).unwrap_or_default());
     }
-    /// Pages the app opens in Chrome at launch (the Dexscreener pages are opened by the extension when a coin is bought).
+    /// Pages the app opens in Chrome at launch: none. The bot does not read the pump.fun tab (new coins come from its own
+    /// feed), and a tab opened here would not be the extension's, so it could never close it. The extension opens the pages
+    /// it needs itself, when it needs them.
     pub fn launch_urls(&self) -> Vec<String> {
-        let mut v = vec![];
-        if self.pages.pump_fun_home {
-            v.push("https://pump.fun/".to_string());
-        }
-        v
+        vec![]
     }
 }
 
@@ -141,11 +146,15 @@ mod tests {
     }
 
     #[test]
-    fn defaults_open_chrome_and_pump_home_but_do_not_close_tabs() {
+    fn defaults_open_chrome_close_unused_bot_tabs_and_open_no_launch_pages() {
         let s = StartupSettings::default();
         assert!(s.open_chrome && s.pages.pump_fun_home && s.pages.dexscreener_held && s.keep_awake);
-        assert!(!s.close_tab_on_close);
-        assert_eq!(s.launch_urls(), vec!["https://pump.fun/".to_string()]);
+        assert!(s.close_tab_on_close && s.close_idle_tabs);
+        assert_eq!((s.x_tab_idle_min, s.page_idle_min), (3, 10));
+        assert!(s.launch_urls().is_empty(), "the app opens no tab it cannot close");
+        // an old saved value without the new fields gets the new defaults
+        let old: StartupSettings = serde_json::from_str(r#"{"openChrome":true,"closeTabOnClose":false}"#).unwrap();
+        assert!(!old.close_tab_on_close && old.close_idle_tabs && old.x_tab_idle_min == 3);
     }
 
     #[test]

@@ -56,21 +56,21 @@ test("only what is missing is opened, each page once, even with duplicate entrie
 test("at app start a page is tried once per browser session, the button opens all that are missing", () => {
   const r = req();
   const first = planOpen(r, [], {}, false);
-  assert.deepEqual(ids(first.open), ["pump-home", "x", `dex-${M1}`]);
+  assert.deepEqual(ids(first.open), [`dex-${M1}`], "optional pages (pump.fun home, x.com) are not opened by themselves");
   // the tab was closed on purpose: the next automatic check leaves it closed
   assert.deepEqual(planOpen(r, [], first.gates, false).open, []);
   // "Open missing pages" opens it again
   assert.deepEqual(ids(planOpen(r, [], first.gates, true).open), ["pump-home", "x", `dex-${M1}`]);
 });
 
-test("the checklist says Open, Missing or Logged out", () => {
+test("the checklist says Open, Missing, Logged out or standby", () => {
   const r = req();
   const tabs = [{ id: 3, url: "https://x.com/home" }];
-  assert.deepEqual(checklist(r, tabs, { xLoggedIn: false }).map((i) => i.state), ["missing", "loggedout", "missing"]);
-  assert.deepEqual(checklist(r, tabs, { xLoggedIn: true }).map((i) => i.state), ["missing", "open", "missing"]);
+  assert.deepEqual(checklist(r, tabs, { xLoggedIn: false }).map((i) => i.state), ["standby", "loggedout", "missing"]);
+  assert.deepEqual(checklist(r, tabs, { xLoggedIn: true }).map((i) => i.state), ["standby", "open", "missing"]);
   assert.equal(checklist(r, tabs, { xLoggedIn: null })[1].state, "open", "login not known yet is not called logged out");
-  assert.equal(checklist(r, [], { xLoggedIn: false })[1].state, "missing", "no x.com tab: missing, not logged out");
-  assert.deepEqual(summary(checklist(r, tabs, { xLoggedIn: false })), { ok: 0, need: 3, missing: 2, loggedOut: 1 });
+  assert.equal(checklist(r, [], { xLoggedIn: false })[1].state, "standby", "no x.com tab: the reader opens one on the next job");
+  assert.deepEqual(summary(checklist(r, tabs, { xLoggedIn: false })), { ok: 0, need: 2, missing: 1, loggedOut: 1 });
 });
 
 test("urlMatches only treats a trailing * as a wildcard", () => {

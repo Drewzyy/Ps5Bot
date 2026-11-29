@@ -10,6 +10,7 @@ let pairError = "";
 let pairing = false;
 let shownKey = "";
 let pagesBusy = false;
+let closingTabs = false;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const cls = (n) => (n < 0 ? "neg" : n > 0 ? "pos" : "");
@@ -58,7 +59,7 @@ function offlineView() {
 }
 
 const OWN_VERSION = chrome.runtime.getManifest().version;
-const STATE_TEXT = { open: "Open", missing: "Missing", loggedout: "Logged out", off: "Off" };
+const STATE_TEXT = { open: "Open", missing: "Missing", loggedout: "Logged out", off: "Off", standby: "Opens when needed" };
 
 /** "Connected to Claude Trader v0.1.51", this extension's version, and the update note. */
 function linkView() {
@@ -82,6 +83,24 @@ function pagesView() {
     <ul class="checks">${items.map((i) => `<li><span class="dot ${esc(i.state)}"></span><span class="lbl">${esc(i.label)}</span><span class="st ${esc(i.state)}">${esc(STATE_TEXT[i.state] || i.state)}</span></li>`).join("")}</ul>
     ${items.some((i) => i.state === "loggedout") ? `<div class="note">x.com shows a login page. Log in with your spare X account in that tab.</div>` : ""}
     <div style="margin-top:8px"><button class="btn ${missing ? "" : "ghost"} small" id="open-pages" ${pagesBusy ? "disabled" : ""}>${pagesBusy ? "Opening..." : "Open missing pages"}</button></div>
+  </section>`;
+}
+
+const TAB_KIND = { x: "X reader", dex: "Chart", page: "Page" };
+/** The tabs the bot opened itself (it closes them when it stops using them; one you click becomes yours). */
+function botTabsView() {
+  const tabs = state?.botTabs || [];
+  const host = (u) => {
+    try {
+      return new URL(u).hostname.replace(/^www\./, "") + new URL(u).pathname.slice(0, 24);
+    } catch {
+      return "";
+    }
+  };
+  return `<section class="card" data-testid="bot-tabs"><h2>Tabs the bot opened (${tabs.length})</h2>
+    ${tabs.length ? `<ul class="checks">${tabs.map((t) => `<li><span class="dot open"></span><span class="lbl">${esc(TAB_KIND[t.kind] || "Tab")}: ${esc(host(t.url))}</span><span class="st">${hhmm(t.openedAt)}</span></li>`).join("")}</ul>` : `<div class="empty">None open.</div>`}
+    <div class="note">The bot closes these when it is not using them. A tab you click on becomes yours and is never closed.</div>
+    ${tabs.length ? `<div style="margin-top:8px"><button class="btn ghost small" id="close-bot-tabs" ${closingTabs ? "disabled" : ""}>${closingTabs ? "Closing..." : "Close all bot tabs"}</button></div>` : ""}
   </section>`;
 }
 
@@ -114,6 +133,7 @@ function mainView() {
     ${state.learning ? `<div class="note" style="margin-top:6px">Next review in ${esc(state.learning.nextReviewIn)} trades.${state.learning.demo ? " (demo data)" : ""}</div>` : ""}
   </section>
   ${pagesView()}
+  ${botTabsView()}
   ${xView()}
   ${settingsView()}`;
 }
@@ -195,6 +215,13 @@ function wire() {
     render();
     await send({ t: "openPages" });
     pagesBusy = false;
+    render();
+  });
+  $("close-bot-tabs")?.addEventListener("click", async () => {
+    closingTabs = true;
+    render();
+    await send({ t: "closeBotTabs" });
+    closingTabs = false;
     render();
   });
   $("retry")?.addEventListener("click", () => send({ t: "reconnect" }));

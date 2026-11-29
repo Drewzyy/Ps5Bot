@@ -210,7 +210,7 @@ export interface Funnel {
 export interface PageStatus {
   id: string;
   label: string;
-  state: "open" | "missing" | "loggedout" | "off";
+  state: "open" | "missing" | "loggedout" | "off" | "standby";
   url: string;
 }
 
@@ -250,6 +250,10 @@ export interface StartupView {
   pages: { pumpFunHome: boolean; dexscreenerHeld: boolean };
   closeTabOnClose: boolean;
   keepAwake: boolean;
+  /** Close tabs the extension opened once nothing uses them. */
+  closeIdleTabs: boolean;
+  xTabIdleMin: number;
+  pageIdleMin: number;
   autostart: boolean;
   chromeFound: boolean;
   extensionId: string;

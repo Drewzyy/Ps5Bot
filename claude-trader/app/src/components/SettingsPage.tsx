@@ -345,6 +345,27 @@ function Toggle({ id, label, checked, onChange, disabled, children }: { id: stri
   );
 }
 
+/** A whole number of minutes, saved when the box loses focus. Out of range values are put back in range. */
+function MinutesField({ id, label, value, min, max, disabled, onSave, children }: { id: string; label: string; value: number; min: number; max: number; disabled?: boolean; onSave: (v: number) => void; children: ReactNode }) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  const commit = () => {
+    const n = Math.round(Number(text));
+    const v = Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : value;
+    setText(String(v));
+    if (v !== value) onSave(v);
+  };
+  return (
+    <div className="field">
+      <div className="lblrow">
+        <label htmlFor={id}>{label}</label>
+        <Info label={label}>{children}</Info>
+      </div>
+      <input id={id} inputMode="numeric" value={text} disabled={disabled} onChange={(e) => setText(e.target.value)} onBlur={commit} />
+    </div>
+  );
+}
+
 function StartupBrowser({ engine }: { engine: EngineState }) {
   const [st, setSt] = useState<StartupView | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -386,7 +407,7 @@ function StartupBrowser({ engine }: { engine: EngineState }) {
     const next = { ...st, ...patch, pages: { ...st.pages, ...(patch.pages ?? {}) } };
     setSt(next);
     try {
-      await api.setStartup({ openChrome: next.openChrome, pages: next.pages, closeTabOnClose: next.closeTabOnClose, keepAwake: next.keepAwake });
+      await api.setStartup({ openChrome: next.openChrome, pages: next.pages, closeTabOnClose: next.closeTabOnClose, keepAwake: next.keepAwake, closeIdleTabs: next.closeIdleTabs, xTabIdleMin: next.xTabIdleMin, pageIdleMin: next.pageIdleMin });
       setMsg(null);
     } catch (e) {
       setSt(st);
@@ -512,11 +533,11 @@ function StartupBrowser({ engine }: { engine: EngineState }) {
             <p><b>How to set it.</b> Tick or untick the box. It takes effect the next time the app starts.</p>
           </Toggle>
           <div className="field">
-            <div className="lblrow"><label>Pages to open at launch</label></div>
+            <div className="lblrow"><label>Pages the extension may open</label></div>
             <div className="subtoggles">
-              <Toggle id="su-pump" label="pump.fun home page" checked={st.pages.pumpFunHome} disabled={pagesOff} onChange={(v) => change({ pages: { ...st.pages, pumpFunHome: v } })}>
-                <p><b>What it does.</b> Opens pump.fun, where new coins appear. If you already have a pump.fun tab, the extension reuses it.</p>
-                <p><b>A good value.</b> On.</p>
+              <Toggle id="su-pump" label="pump.fun home page (optional)" checked={st.pages.pumpFunHome} disabled={pagesOff} onChange={(v) => change({ pages: { ...st.pages, pumpFunHome: v } })}>
+                <p><b>What it does.</b> Lets "Open missing pages" open pump.fun, where new coins appear, so you can watch. The bot does not read this tab: it gets new coins from its own feed. So it is not opened at launch, the checklist shows it as "Opens when needed", and a pump.fun tab the bot opened is closed after it sits unused (see below).</p>
+                <p><b>A good value.</b> Your choice. The bot works the same either way.</p>
               </Toggle>
               <Toggle id="su-dex" label="Dexscreener chart of each coin the bot buys" checked={st.pages.dexscreenerHeld} disabled={pagesOff} onChange={(v) => change({ pages: { ...st.pages, dexscreenerHeld: v } })}>
                 <p><b>What it does.</b> When the bot buys a coin, the extension opens that coin's Dexscreener chart in a background tab so you can watch it. One tab per coin, never duplicated.</p>
@@ -525,9 +546,26 @@ function StartupBrowser({ engine }: { engine: EngineState }) {
             </div>
           </div>
           <Toggle id="su-close" label="Close a coin's tab when its trade closes" checked={st.closeTabOnClose} onChange={(v) => change({ closeTabOnClose: v })}>
-            <p><b>What it does.</b> When the bot sells a coin for good, the extension closes the chart tab it opened for that coin. It never closes tabs you opened yourself.</p>
-            <p><b>A good value.</b> Off if you like to look at the chart after a trade, on to keep Chrome tidy.</p>
+            <p><b>What it does.</b> When the bot sells a coin for good, the extension closes the chart tab it opened for that coin. It never closes tabs you opened yourself, or a chart tab you clicked on.</p>
+            <p><b>A good value.</b> On, to keep Chrome tidy. Off if you like to look at the chart after a trade.</p>
           </Toggle>
+          <Toggle id="su-idle" label="Close tabs the bot is not using" checked={st.closeIdleTabs} onChange={(v) => change({ closeIdleTabs: v })}>
+            <p><b>What it does.</b> The extension keeps a list of the tabs it opened itself. When the X reader has had no job for a while, its x.com tab is closed and opened again for the next job. An optional page it opened (like pump.fun home) is closed after it sits unused, unless the checklist still needs it.</p>
+            <p><b>Your tabs are safe.</b> It never closes a tab you opened. If you click on a bot tab, focus its window or go to another site in it, that tab becomes yours and the bot never closes or reuses it. The side panel lists the bot tabs and has "Close all bot tabs".</p>
+            <p><b>A good value.</b> On.</p>
+          </Toggle>
+          <div className="subtoggles">
+            <MinutesField id="su-xidle" label="Close the X tab after (minutes without an X job)" value={st.xTabIdleMin} min={1} max={240} disabled={!st.closeIdleTabs} onSave={(v) => change({ xTabIdleMin: v })}>
+              <p><b>What it does.</b> How long the X reader's tab stays open with no X job. It opens again by itself on the next job.</p>
+              <p><b>A good value.</b> 3.</p>
+              <p><b>How to set it.</b> Type a whole number from 1 to 240.</p>
+            </MinutesField>
+            <MinutesField id="su-pidle" label="Close other unused bot pages after (minutes)" value={st.pageIdleMin} min={1} max={240} disabled={!st.closeIdleTabs} onSave={(v) => change({ pageIdleMin: v })}>
+              <p><b>What it does.</b> How long an optional page the bot opened (like pump.fun home) may sit unused before it is closed. Pages the checklist still needs stay open.</p>
+              <p><b>A good value.</b> 10.</p>
+              <p><b>How to set it.</b> Type a whole number from 1 to 240.</p>
+            </MinutesField>
+          </div>
           <Toggle id="su-auto" label="Start Claude Trader when Windows starts" checked={st.autostart} onChange={autostart}>
             <p><b>What it does.</b> Opens the app by itself when you sign in to Windows, so the bot is running without you remembering.</p>
             <p><b>A good value.</b> Your choice. Leave it off until you trust the bot.</p>

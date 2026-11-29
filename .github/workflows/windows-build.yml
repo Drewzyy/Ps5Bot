@@ -44,7 +44,7 @@ jobs:
       - name: Test the Chrome extension logic
         shell: bash
         working-directory: claude-trader/extension
-        run: node --test tests/core.test.js tests/xmon.test.js tests/pages.test.js
+        run: node --test tests/core.test.js tests/xmon.test.js tests/pages.test.js tests/tabs.test.js
       - name: Test the app helper logic (extension chip, update messages)
         shell: bash
         run: node --test src/extStatus.test.ts src/updaterText.test.ts src/layout.test.ts

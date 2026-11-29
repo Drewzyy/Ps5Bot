@@ -8,7 +8,7 @@ What it does:
 - Coin card on pump.fun coin pages and dexscreener.com/solana pages: Scam Shield result, score and what the bot is doing with the coin (held, watching, skipped, blocked). "Check this coin" runs a scam check only. It never buys. The bot trades only by its own rules.
 - Alerts (buy, sell, daily loss limit, kill switch, engine offline), each with an on/off toggle.
 - X Monitor (optional, off until the app turns it on): reads the X (Twitter) page a coin links to, in one background tab, with a spare logged-in X account. Read-only. See below.
-- Tabs: opens pump.fun and the Dexscreener chart of each coin the bot buys, reuses tabs that are already open, and can close a coin's tab when its trade closes (a setting in the app). It only closes tabs it opened itself.
+- Tabs: opens the Dexscreener chart of each coin the bot buys and reuses tabs that are already open. It closes the tabs it is not using (see "Bot tabs" below). It only closes tabs it opened itself.
 
 ## Install (once)
 
@@ -34,7 +34,16 @@ After that it connects by itself whenever the app is open. If the app is closed 
 
 - The app's top bar shows "Extension connected" (green), "Extension not paired" (gray) or "Extension offline" (red). Click it for Settings > Startup and browser: versions, last heartbeat, **Test connection** (a ping through the extension with the latency).
 - The side panel says "Connected to Claude Trader vX".
-- Pages the bot needs: pump.fun home, x.com (logged in, only while X Monitor is on) and a Dexscreener chart per open position. At app start (once per browser session) and on **Open missing pages** the extension reuses open tabs, opens the rest (x.com pinned, in the background), and the checklist shows Open, Missing or Logged out. Pages switched off in the app are never opened. Logic: `lib/pages.js`, tests `tests/pages.test.js`.
+- Pages the bot needs: a Dexscreener chart per open position. pump.fun home and x.com are optional: the bot does not read the pump.fun tab (new coins come from the engine's own feed), and the X reader opens its own x.com tab for each job. Both show "Opens when needed" (state `standby`) without a tab, are not counted as missing and are never reopened by themselves. **Open missing pages** still opens them (x.com pinned, in the background). The app no longer opens pump.fun when it starts Chrome, because a tab it opens is not the extension's and could never be closed. The checklist shows Open, Missing, Logged out, Off or Opens when needed. Logic: `lib/pages.js`, tests `tests/pages.test.js`.
+
+## Bot tabs
+
+- The extension keeps a list of every tab it opened (`lib/tabkeeper.js`, in `chrome.storage.session`, so it survives a worker restart and ends with the browser session). Only tabs on that list are ever closed.
+- A bot tab you interact with is handed over to you for good: it became the active tab, its window got focus while it was the active tab, or its address left the site it was opened for. Right before closing, the tab is looked up again and is not closed if it is active or on another site. A chart you open with the side panel's coin button is yours from the start.
+- Dexscreener chart: closed when its position closes (Settings > Startup and browser > "Close a coin's tab when its trade closes", on by default). The 30 s sweep also catches a close the worker slept through.
+- X reader tab: closed after N minutes with no X job (default 3), never while a job runs. The next job opens a new background tab.
+- Other optional pages the bot opened (pump.fun home): closed after N minutes unused (default 10), unless the checklist needs them right now.
+- "Close tabs the bot is not using" (on by default) and both timers are in Settings > Startup and browser. The side panel lists the bot tabs with "Close all bot tabs". Tests: `tests/tabs.test.js` (fake Chrome and clock).
 
 ## How it is kept safe
 
@@ -71,6 +80,7 @@ Not verified here: the real x.com (this sandbox cannot reach it). The parsers ar
 - `content.js`, `lib/mint.js` the coin card.
 - `sidepanel.html/.css/.js` the side panel.
 - `lib/pages.js` the needed pages and the checklist (tested in `tests/pages.test.js`).
+- `lib/tabkeeper.js` the bot tabs list and the idle closer (tested in `tests/tabs.test.js`).
 - `lib/core.js` pure logic (tested in `tests/core.test.js`).
 - `xhook.js`, `xcontent.js`, `xrunner.js`, `lib/xparse.js`, `lib/xjob.js`, `lib/xpace.js` the X Monitor (tested in `tests/xmon.test.js`). Run everything with `npm test` in this folder.
 

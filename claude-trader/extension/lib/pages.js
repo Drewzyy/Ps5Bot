@@ -7,8 +7,13 @@
 //
 // Rules: a page that is already open is reused (never opened twice), a page whose toggle is off is never opened,
 // and the extension only ever opens addresses it builds itself from this list.
+//
+// "Optional" pages (pump.fun home and x.com) are not kept open. The bot does not read the pump.fun tab at all (new coins come
+// from the engine's own feed), so it is only opened when you press "Open missing pages". The X reader opens its own x.com tab
+// for each job and closes it when idle. Without a tab both show "standby", not "missing", and they are never reopened by
+// themselves.
 
-export const PUMP_HOME = { id: "pump-home", label: "pump.fun home", url: "https://pump.fun/", patterns: ["https://pump.fun/*", "https://www.pump.fun/*"] };
+export const PUMP_HOME = { id: "pump-home", label: "pump.fun home (optional)", url: "https://pump.fun/", patterns: ["https://pump.fun/*", "https://www.pump.fun/*"] };
 export const X_PAGE = { id: "x", label: "x.com (logged in, for the X Monitor)", url: "https://x.com/home", patterns: ["https://x.com/*"] };
 
 const dexUrl = (mint) => `https://dexscreener.com/solana/${mint}`;
@@ -28,8 +33,8 @@ export function urlMatches(url, pattern) {
 export function requiredPages({ settings, xmon, held }) {
   const pages = settings?.pages || {};
   const out = [];
-  out.push({ ...PUMP_HOME, off: pages.pumpFunHome === false });
-  out.push({ ...X_PAGE, off: !xmon?.enabled, background: true, pinned: true });
+  out.push({ ...PUMP_HOME, off: pages.pumpFunHome === false, optional: true });
+  out.push({ ...X_PAGE, off: !xmon?.enabled, background: true, pinned: true, optional: true });
   if (pages.dexscreenerHeld === false) {
     out.push({ id: "dex", label: "Dexscreener chart of each open position", url: "", patterns: [], off: true });
   } else {
@@ -60,6 +65,7 @@ export function planOpen(required, tabs, gates, force) {
   const seen = new Set();
   for (const p of required) {
     if (p.off || seen.has(p.id) || !p.url) continue;
+    if (p.optional && !force) continue; // optional pages open only on the button (the X reader opens its own tab)
     seen.add(p.id);
     if (findTab(p, tabs)) continue;
     if (!force && next[p.id]) continue;
@@ -70,23 +76,29 @@ export function planOpen(required, tabs, gates, force) {
 }
 
 /**
- * The checklist lines: [{ id, label, state, url }], state "open" | "missing" | "loggedout" | "off".
+ * The checklist lines: [{ id, label, state, url }], state "open" | "missing" | "loggedout" | "off" | "standby"
+ * (an optional page with no tab: fine, it opens when needed).
  * `xLoggedIn` is true, false or null (not known yet). x.com is "loggedout" only when X showed a login page.
  */
 export function checklist(required, tabs, { xLoggedIn = null } = {}) {
   return required.map((p) => {
     let state;
     if (p.off) state = "off";
-    else if (!findTab(p, tabs)) state = "missing";
+    else if (!findTab(p, tabs)) state = p.optional ? "standby" : "missing";
     else if (p.id === "x" && xLoggedIn === false) state = "loggedout";
     else state = "open";
     return { id: p.id, label: p.label, state, url: p.url || "" };
   });
 }
 
-/** Short summary for a badge or a line: "2 of 3 pages open". Pages that are off do not count. */
+/** Ids of the pages that must stay open right now (not off, not optional). A bot tab for any other page may be closed when idle. */
+export function requiredNow(required) {
+  return new Set(required.filter((p) => !p.off && !p.optional).map((p) => p.id));
+}
+
+/** Short summary for a badge or a line: "2 of 3 pages open". Pages that are off or on standby do not count. */
 export function summary(items) {
-  const need = items.filter((i) => i.state !== "off");
+  const need = items.filter((i) => i.state !== "off" && i.state !== "standby");
   const ok = need.filter((i) => i.state === "open").length;
   return { ok, need: need.length, missing: need.filter((i) => i.state === "missing").length, loggedOut: need.filter((i) => i.state === "loggedout").length };
 }

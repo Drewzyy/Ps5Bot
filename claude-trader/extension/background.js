@@ -3,7 +3,8 @@
 // It never holds a key or secret: just a pairing token. It cannot buy or sell. It can run a scam check and press the kill switch.
 import { DEFAULT_PREFS, emptyState, applyEvent, resetPrimed, badgeFor, diffNotifications, closedMints, heldMints, dexUrl } from "./lib/core.js";
 import { createXRunner } from "./xrunner.js";
-import { requiredPages, findTab, planOpen, checklist, reloadAllowed } from "./lib/pages.js";
+import { requiredPages, findTab, planOpen, checklist, reloadAllowed, requiredNow } from "./lib/pages.js";
+import { createTabKeeper, tabRules } from "./lib/tabkeeper.js";
 import { DEFAULT_PACE } from "./lib/xpace.js";
 
 const URL_WS = "ws://127.0.0.1:8766";
@@ -22,6 +23,7 @@ const pending = new Map();
 const ports = new Set();
 let pairWaiter = null;
 let booted = null;
+let botTabsView = []; // the bot tabs, for the side panel
 
 const store = chrome.storage;
 
@@ -61,7 +63,7 @@ function changed() {
 }
 
 function publicState() {
-  return { ...state, prefs, xreader: xRunner.info() };
+  return { ...state, prefs, xreader: xRunner.info(), botTabs: botTabsView };
 }
 
 function paintBadge() {
@@ -303,6 +305,10 @@ const xRunner = createXRunner({
     set: (k, v) => store.session.set({ [k]: v }),
   },
   log: (t) => console.log(t),
+  onTab: (what, id, url) => {
+    if (what === "opened") keeper.track(id, { kind: "x", pageId: "x", url });
+    else keeper.used(id);
+  },
 });
 xRunner.tick("worker start");
 setInterval(() => xRunner.tick("interval"), 20_000); // while the worker is awake; the alarm below wakes it when it is not
@@ -310,6 +316,7 @@ chrome.tabs.onRemoved.addListener((id) => {
   store.session.get("xTab").then((r) => {
     if (r.xTab === id) store.session.remove("xTab");
   });
+  keeper.forget(id);
 });
 
 // ------------------------------------------------------------------ notifications
@@ -325,13 +332,48 @@ function notify(n) {
 // ------------------------------------------------------------------ tabs
 // Rules: reuse a tab that is already open, never open the same page twice, and only ever close tabs this extension opened.
 
+// Every tab the extension opened (lib/tabkeeper.js, kept in storage.session). Only these are ever closed, and one the user
+// touches (activates, focuses, or sends to another site) is handed over to them for good.
+const keeper = createTabKeeper({
+  chrome,
+  now: () => Date.now(),
+  store: {
+    get: async (k) => (await store.session.get(k))[k],
+    set: async (k, v) => {
+      await store.session.set({ [k]: v });
+      botTabsView = Object.values(v)
+        .sort((a, b) => a.openedAt - b.openedAt)
+        .map((r) => ({ id: r.id, kind: r.kind, mint: r.mint, url: r.url, openedAt: r.openedAt, usedAt: r.usedAt }));
+      changed();
+    },
+  },
+  // a handed-over X tab is the user's now: the X reader must never load pages in it again
+  onRelease: (rec) => {
+    if (rec.kind === "x") store.session.get("xTab").then((r) => r.xTab === rec.id && store.session.remove("xTab"));
+  },
+  log: (t) => console.log(t),
+});
+keeper.list().then((l) => {
+  botTabsView = l.map((r) => ({ id: r.id, kind: r.kind, mint: r.mint, url: r.url, openedAt: r.openedAt, usedAt: r.usedAt }));
+});
+chrome.tabs.onActivated.addListener((info) => keeper.onActivated(info));
+chrome.tabs.onUpdated.addListener((id, info) => keeper.onUpdated(id, info));
+chrome.windows?.onFocusChanged?.addListener((w) => keeper.onFocus(w));
+
+/** Close the bot tabs nothing is using (runs on the 30 s alarm and after position changes). */
+function sweepTabs() {
+  if (state.conn !== "connected" || !state.settings) return;
+  const held = state.primed?.positions ? new Set(heldMints(state)) : null;
+  return keeper.sweep({ rules: tabRules(state.settings), required: requiredNow(neededPages()), held, xBusy: xRunner.busy() });
+}
+
 // one tab job at a time, so two quick events can never open the same page twice
 let tabQueue = Promise.resolve();
 const serial = (fn) => (tabQueue = tabQueue.then(fn).catch(() => {}));
 
 async function tabsGet() {
   const { tabs } = await store.session.get("tabs");
-  return { opened: {}, gates: {}, ...(tabs || {}) };
+  return { gates: {}, ...(tabs || {}) };
 }
 async function tabsSet(t) {
   await store.session.set({ tabs: t });
@@ -385,7 +427,7 @@ function ensurePages({ force = false, openMissing = true } = {}) {
       for (const p of plan.open) {
         try {
           const tab = await chrome.tabs.create({ url: p.url, active: false, ...(p.pinned ? { pinned: true } : {}) });
-          if (p.mint) t.opened[p.mint] = tab.id; // ours: allowed to close later
+          await keeper.track(tab.id, { kind: p.mint ? "dex" : p.id === "x" ? "x" : "page", pageId: p.id, mint: p.mint || "", url: p.url }); // ours: may be closed later
           if (p.id === "x") await store.session.set({ xTab: tab.id }); // the X runner reuses it instead of opening a second tab
         } catch {
           /* Chrome refused (no window yet): the next check tries again if forced */
@@ -431,15 +473,8 @@ function tabsOnClosed(mint) {
 async function closeCoinTab(mint) {
   const t = await tabsGet();
   delete t.gates[`dex-${mint}`]; // a later buy of the same coin may open its chart again
-  const id = state.settings?.closeTabOnClose ? t.opened[mint] : null;
-  if (id != null) delete t.opened[mint];
   await tabsSet(t);
-  if (id == null) return;
-  try {
-    await chrome.tabs.remove(id); // only a tab this extension opened
-  } catch {
-    /* already closed */
-  }
+  if (tabRules(state.settings).closeDex) await keeper.closeMint(mint); // only a chart tab this extension opened and you did not touch
 }
 
 async function openCoin(mint) {
@@ -449,10 +484,8 @@ async function openCoin(mint) {
     await chrome.tabs.update(existing.id, { active: true });
     await chrome.windows.update(existing.windowId, { focused: true });
   } else {
-    const tab = await chrome.tabs.create({ url: dexUrl(mint), active: true });
-    const t = await tabsGet();
-    t.opened[mint] = tab.id;
-    await tabsSet(t);
+    // you asked for this one and it opens in front: it is your tab, so it is not added to the bot tabs
+    await chrome.tabs.create({ url: dexUrl(mint), active: true });
   }
 }
 
@@ -502,6 +535,8 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
         await store.local.set({ prefs });
         changed();
         return send({ ok: true });
+      case "closeBotTabs":
+        return send({ ok: true, closed: await keeper.closeAll() });
       case "openPages":
         await ensurePages({ force: true });
         return send({ ok: true });
@@ -546,6 +581,7 @@ chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === "keepalive") {
     connect();
     if (state.conn === "connected") ensurePages({ openMissing: false });
+    sweepTabs();
   }
 });
 connect();

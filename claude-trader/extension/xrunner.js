@@ -33,7 +33,15 @@ function withTimeout(p, ms, onTimeout) {
 }
 
 export function createXRunner(deps) {
-  const { chrome, ask, connected, now, sleep, rand, getSettings, store, log = () => {}, refreshSettings = null, onChange = () => {} } = deps;
+  const { chrome, ask, connected, now, sleep, rand, getSettings, store, log = () => {}, refreshSettings = null, onChange = () => {}, onTab = () => {} } = deps;
+  // onTab("opened" | "used", tabId, url): tells the bot-tab list about the job tab, so it can close it when idle
+  const tabNote = (what, id, url) => {
+    try {
+      onTab(what, id, url);
+    } catch {
+      /* the list is optional */
+    }
+  };
   let pacer;
   try {
     pacer = new Pacer(getSettings().pace);
@@ -137,6 +145,7 @@ export function createXRunner(deps) {
       try {
         await chrome.tabs.get(id);
         await chrome.tabs.update(id, { url, active: false });
+        tabNote("used", id, url);
         return id;
       } catch {
         /* the tab was closed: open a new one */
@@ -144,6 +153,7 @@ export function createXRunner(deps) {
     }
     const t = await chrome.tabs.create({ url, active: false });
     await store.set("xTab", t.id);
+    tabNote("opened", t.id, url);
     return t.id;
   }
 
@@ -229,6 +239,7 @@ export function createXRunner(deps) {
       // keep `current` until the result is built, then drop it so stray pages are ignored
     }
     const result = buildResult(c, now());
+    tabNote("used", tabId, job.url);
     if (c.rateExhausted && result.ok && !c.state) result.rateLow = true;
     current = null;
     if (result.ok) {
@@ -371,5 +382,7 @@ export function createXRunner(deps) {
     get current() {
       return current;
     },
+    /** True while a job is loading in the X tab (the idle closer leaves it alone then). */
+    busy: () => !!current,
   };
 }

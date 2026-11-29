@@ -168,7 +168,7 @@ pub enum EngineEvent {
 pub struct PageStatus {
     pub id: String,
     pub label: String,
-    /// "open", "missing", "loggedout" or "off" (the person switched that page off).
+    /// "open", "missing", "loggedout", "off" (the person switched that page off) or "standby" (optional, opens when needed).
     pub state: String,
     pub url: String,
 }
@@ -177,7 +177,7 @@ impl PageStatus {
     /// Keep only plain, short, known values (the extension is trusted to paint a list, not to inject anything).
     pub fn clean(&self) -> Option<PageStatus> {
         let ok_id = !self.id.is_empty() && self.id.len() <= 40 && self.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        let ok_state = matches!(self.state.as_str(), "open" | "missing" | "loggedout" | "off");
+        let ok_state = matches!(self.state.as_str(), "open" | "missing" | "loggedout" | "off" | "standby");
         if !ok_id || !ok_state {
             return None;
         }
@@ -211,6 +211,20 @@ pub struct FeedHealthView {
     /// RugCheck requests made and failed so far (it is free and often busy).
     pub rug_requests: u64,
     pub rug_failures: u64,
+    /// "Watch all pump.fun trades" is on (one program-wide subscription).
+    #[serde(default)]
+    pub all_trades: bool,
+    /// Coins with live rolling state in the trade store (every coin seen in program-wide mode).
+    #[serde(default)]
+    pub coins_tracked: u32,
+    /// Coins in the strategy lanes' lifecycle book.
+    #[serde(default)]
+    pub lifecycle_coins: u32,
+    /// Data received per day at the current rate (MB) and its Helius cost in credits per day.
+    #[serde(default)]
+    pub mb_per_day: f64,
+    #[serde(default)]
+    pub credits_per_day: f64,
 }
 
 /// Counts for the "Why no trades" card (today, UTC day).
@@ -236,6 +250,14 @@ pub struct FunnelView {
     /// Coins judged on our own on-chain checks because RugCheck gave no answer: passed, blocked.
     pub rug_fallback_passed: u32,
     pub rug_fallback_blocked: u32,
+    /// Coins whose buys and sells reach the app right now (every pump.fun coin when "Watch all pump.fun trades" is on).
+    #[serde(default)]
+    pub feed_coins: u32,
+    /// Coins the strategy lanes are following over their life right now.
+    #[serde(default)]
+    pub lanes_following: u32,
+    #[serde(default)]
+    pub all_trades: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

@@ -40,11 +40,11 @@ export function versionLine(ext: ExtensionStatus): string {
 
 /** The checklist counts, for a short heading. Pages that are off do not count. */
 export function pagesSummary(pages: PageStatus[]): { need: number; ok: number; missing: number; loggedOut: number } {
-  const need = pages.filter((p) => p.state !== "off");
+  const need = pages.filter((p) => p.state !== "off" && p.state !== "standby");
   return { need: need.length, ok: need.filter((p) => p.state === "open").length, missing: need.filter((p) => p.state === "missing").length, loggedOut: need.filter((p) => p.state === "loggedout").length };
 }
 
-export const PAGE_STATE_TEXT: Record<PageStatus["state"], string> = { open: "Open", missing: "Missing", loggedout: "Logged out", off: "Off" };
+export const PAGE_STATE_TEXT: Record<PageStatus["state"], string> = { open: "Open", missing: "Missing", loggedout: "Logged out", off: "Off", standby: "Opens when needed" };
 
 /** Is "Extension updated to vX" still worth showing? */
 export function updatedNotice(ext: ExtensionStatus): string {

@@ -249,7 +249,7 @@ export interface RecorderStatus {
 }
 
 const EXT_ID = "jihnmdnpkeglfhoombfjhdfbmiopnljj";
-const DEFAULT_STARTUP: StartupView = { openChrome: true, pages: { pumpFunHome: true, dexscreenerHeld: true }, closeTabOnClose: false, keepAwake: true, autostart: false, chromeFound: true, extensionId: EXT_ID, extensionFolder: "C:\\Users\\You\\AppData\\Local\\Claude Trader\\chrome-extension", extensionVersion: "0.1.42", extensionBundledFolder: "C:\\Program Files\\Claude Trader\\extension" };
+const DEFAULT_STARTUP: StartupView = { openChrome: true, pages: { pumpFunHome: true, dexscreenerHeld: true }, closeTabOnClose: true, keepAwake: true, closeIdleTabs: true, xTabIdleMin: 3, pageIdleMin: 10, autostart: false, chromeFound: true, extensionId: EXT_ID, extensionFolder: "C:\\Users\\You\\AppData\\Local\\Claude Trader\\chrome-extension", extensionVersion: "0.1.42", extensionBundledFolder: "C:\\Program Files\\Claude Trader\\extension" };
 
 const BROWSER_MSG = "Saving a key only works in the desktop app. This page is the browser preview.";
 

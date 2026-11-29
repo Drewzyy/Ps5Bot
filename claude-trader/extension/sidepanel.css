@@ -78,3 +78,6 @@ a { color: var(--green-dark); }
 .checks .st { font-weight: 700; color: var(--muted); }
 .checks .st.open { color: var(--green); }
 .checks .st.missing, .checks .st.loggedout { color: var(--red); }
+
+.checks .dot.standby { background: var(--muted, #888); }
+.checks .st.standby { color: var(--muted, #888); }

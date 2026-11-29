@@ -28,6 +28,6 @@ test("versions, update notice and checklist counts", () => {
   assert.match(versionLine({ ...base, version: "", diskVersion: "" }), /not reported yet.*none yet/);
   assert.equal(updatedNotice({ ...base, updatedTo: "0.1.42" }), "Extension updated to v0.1.42");
   assert.equal(updatedNotice(base), "");
-  const s = pagesSummary([{ id: "a", label: "a", state: "open", url: "" }, { id: "b", label: "b", state: "missing", url: "" }, { id: "c", label: "c", state: "loggedout", url: "" }, { id: "d", label: "d", state: "off", url: "" }]);
-  assert.deepEqual(s, { need: 3, ok: 1, missing: 1, loggedOut: 1 });
+  const s = pagesSummary([{ id: "a", label: "a", state: "open", url: "" }, { id: "b", label: "b", state: "missing", url: "" }, { id: "c", label: "c", state: "loggedout", url: "" }, { id: "d", label: "d", state: "off", url: "" }, { id: "e", label: "e", state: "standby", url: "" }]);
+  assert.deepEqual(s, { need: 3, ok: 1, missing: 1, loggedOut: 1 }, "standby (optional, opens when needed) does not count");
 });
