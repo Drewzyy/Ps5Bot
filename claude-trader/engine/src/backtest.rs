@@ -1330,7 +1330,9 @@ mod tests {
             }
         });
         // break-even is about 8% of the entry price, which is more than 20% of a 30% risk (6%)
-        let strict = lane_run_with("proof-momentum", cfg(), &rec);
+        let mut strict_cfg = cfg();
+        strict_cfg.strategies.max_cost_pct_of_r = 20.0;
+        let strict = lane_run_with("proof-momentum", strict_cfg, &rec);
         assert_eq!((strict.trades.len(), strict.cost_rejected), (0, 1), "{}", format_report(&strict));
         assert_eq!(lane_run_with("proof-momentum", relaxed(), &rec).cost_rejected, 0);
         // a lane outside the rule is not judged by it

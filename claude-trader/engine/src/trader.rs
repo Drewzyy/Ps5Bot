@@ -1288,7 +1288,7 @@ mod tests {
     async fn the_cost_rule_turns_away_a_narrow_setup_and_a_wide_one_enters_with_its_plan_saved_at_the_fixed_size() {
         let dir = std::env::temp_dir().join(format!("ct-costr-{}", now_ms()));
         let db = Arc::new(Db::open(":memory:").unwrap());
-        let (t, _h) = mk(test_cfg(), db.clone(), &dir);
+        let (t, _h) = mk({ let mut c = test_cfg(); c.strategies.max_cost_pct_of_r = 20.0; c }, db.clone(), &dir);
         let mut sim = Sim::new("TESTMINT");
         seed(&t, &mut sim);
         let price = t.current_curve("TESTMINT").unwrap().price();
