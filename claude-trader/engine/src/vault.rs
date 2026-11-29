@@ -86,6 +86,8 @@ pub fn connect(db: &Db, path: &str) -> Result<VaultStatus, String> {
     s.path = p.to_string_lossy().to_string();
     s.save(db);
     db.kv_del(ERROR_KEY);
+    // the memory lives in SQLite: (re)connecting a vault rewrites Memory.md from it
+    write_memory(db, crate::rpc::now_ms());
     Ok(status(db))
 }
 
@@ -411,13 +413,43 @@ pub fn render_day(d: &DayData) -> String {
 }
 
 pub fn render_review(id: i64, ts: i64, trades: u32, r: &learning::ReviewResult) -> String {
-    let mut s = format!("---\n{MARKER}\ntype: review\nid: {id}\nts: {}\ntrades_reviewed: {trades}\ntags: [lesson, review]\n---\n\n# Learning review {id} ({trades} trades)\n\n", yq(&iso_local(ts)));
+    render_review_linked(id, ts, trades, r, &[])
+}
+
+/// The file name of a review note (momentum keeps the old name).
+pub fn review_note_name(id: i64, ts: i64, n: u32, lane: &str) -> String {
+    if lane.is_empty() || lane == learning::MAIN_LANE {
+        format!("Lessons/{} review {id} ({n} trades).md", day_of(ts))
+    } else {
+        format!("Lessons/{} review {id} {lane} ({n} trades).md", day_of(ts))
+    }
+}
+
+pub fn change_note_name(c: &learning::ChangeRow) -> String {
+    format!("Lessons/{} change {} {}.md", day_of(c.ts), c.id, c.key)
+}
+
+/// A wiki link to a note path like `Lessons/x.md` (each part sanitised the same way the writer does).
+pub fn link_to(rel: &str) -> String {
+    let parts: Vec<String> = rel.trim_end_matches(".md").split('/').map(sanitize_name).collect();
+    format!("[[{}]]", parts.join("/").trim_end_matches(".md"))
+}
+
+/// A review note whose findings link to the trade notes behind them. `trade_notes` maps position id to its trade note name.
+pub fn render_review_linked(id: i64, ts: i64, trades: u32, r: &learning::ReviewResult, trade_notes: &[(i64, String)]) -> String {
+    let lane = if r.lane.is_empty() { learning::MAIN_LANE } else { r.lane.as_str() };
+    let mut s = format!("---\n{MARKER}\ntype: review\nid: {id}\nlane: {}\nts: {}\ntrades_reviewed: {trades}\ntags: [lesson, review, {}]\n---\n\n# Learning review {id}, {lane} ({trades} trades)\n\n", yq(lane), yq(&iso_local(ts)), tag(lane));
     s.push_str("## Findings\n\n");
     if r.findings.is_empty() {
         s.push_str("No pattern was strong enough to report.\n");
     }
     for f in &r.findings {
         s.push_str(&format!("- **{} / {} ({})**: {}\n  - Evidence: {} trades here, win rate {:.0}%, average {} SOL. The rest: {} trades, win rate {:.0}%, average {} SOL.\n", cell(&f.feature), cell(&f.bucket), f.direction, f.text, f.n, f.win_rate_pct, sol(f.avg_pnl_sol), f.rest_n, f.rest_win_rate_pct, sol(f.rest_avg_pnl_sol)));
+        let links: Vec<String> = f.trades.iter().filter_map(|id| trade_notes.iter().find(|(i, _)| i == id)).map(|(_, n)| format!("[[Trades/{}]]", n.trim_end_matches(".md"))).collect();
+        if !links.is_empty() {
+            let more = f.trades.len().saturating_sub(links.len().min(20));
+            s.push_str(&format!("  - Trades behind it: {}{}\n", links.iter().take(20).cloned().collect::<Vec<_>>().join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }));
+        }
     }
     if !r.exit_lines.is_empty() {
         s.push_str("\n## Exits\n\n");
@@ -511,7 +543,7 @@ fn list_names(dir: &Path, newest: usize) -> Vec<String> {
 
 pub fn render_index(vault: &Path, trade_count: usize, now_ms: i64) -> String {
     let root = vault.join(FOLDER);
-    let mut s = format!("---\n{MARKER}\ntype: index\ntags: [index]\n---\n\n# Claude Trader memory\n\nWritten by the bot from its own database. Paper trading only. Updated {}.\n\n{} closed trades are in the database.\n\n", iso_local(now_ms), trade_count);
+    let mut s = format!("---\n{MARKER}\ntype: index\ntags: [index]\n---\n\n# Claude Trader memory\n\nWritten by the bot from its own database. Paper trading only. Updated {}.\n\n{} closed trades are in the database. What it has learned so far: [[Memory]].\n\n", iso_local(now_ms), trade_count);
     for (title, folder, n) in [("Recent trades", "Trades", 15), ("Days", "Days", 14), ("Lessons", "Lessons", 15), ("Situations", "Situations", 15)] {
         s.push_str(&format!("## {title}\n\n"));
         let names = list_names(&root.join(folder), n);
@@ -597,10 +629,18 @@ fn write_day(db: &Db, root: &Path, date: &str) {
 
 fn write_lessons(db: &Db, root: &Path) {
     for (id, ts, n, r) in learning::reviews_all(db) {
-        put(db, root, &format!("Lessons/{} review {id} ({n} trades).md", day_of(ts)), &render_review(id, ts, n, &r));
+        let mut names: Vec<(i64, String)> = vec![];
+        for pid in r.findings.iter().flat_map(|f| f.trades.iter()) {
+            if !names.iter().any(|(i, _)| i == pid) {
+                if let Some(p) = db.position_by_id(*pid) {
+                    names.push((*pid, trade_note_name(&p)));
+                }
+            }
+        }
+        put(db, root, &review_note_name(id, ts, n, &r.lane), &render_review_linked(id, ts, n, &r, &names));
     }
     for c in learning::changes_all(db) {
-        put(db, root, &format!("Lessons/{} change {} {}.md", day_of(c.ts), c.id, c.key), &render_change(&c));
+        put(db, root, &change_note_name(&c), &render_change(&c));
     }
     put(db, root, "Lessons/Efficiency notes.md", &render_efficiency(&learning::notes_all(db)));
 }
@@ -617,6 +657,178 @@ pub fn on_trade_closed(db: &Db, p: &Position) {
         write_lessons(db, &root);
     }
     write_index(db, &root, p.exit_ms.unwrap_or(p.entry_ms));
+}
+
+// ------------------------------------------------------------------ Memory.md and Rules.md
+
+pub const MY_NOTES_START: &str = "<!-- my-notes:start. Write anything between this line and the end line. The bot keeps it as it is and never reads it. -->";
+pub const MY_NOTES_END: &str = "<!-- my-notes:end -->";
+
+/// The user's own text between the two My notes marker lines of an existing Memory.md (empty when there is none).
+pub fn my_notes_of(existing: &str) -> String {
+    let Some(a) = existing.find(MY_NOTES_START) else { return String::new() };
+    let rest = &existing[a + MY_NOTES_START.len()..];
+    let Some(b) = rest.find(MY_NOTES_END) else { return String::new() };
+    rest[..b].trim_matches('\n').to_string()
+}
+
+fn fmt_val(x: f64) -> String {
+    learning::trim(x)
+}
+
+/// Memory.md: what each lane has learned, the tuned values against the shipped ones with the reason and evidence, rejected ideas,
+/// open questions, the best and worst setups, and the user's own notes (kept as they are). Built only from `MemoryData`.
+pub fn render_memory(m: &learning::MemoryData, my_notes: &str) -> String {
+    let mut s = format!("---\n{MARKER}\ntype: memory\nupdated: {}\ntags: [memory]\n---\n\n# Claude Trader memory\n\n", yq(&iso_local(m.ts)));
+    s.push_str("What the bot has learned so far, from its own database (the database is the source of truth; this note is a readable copy). Paper trading only. Rewritten after every closed trade and review, except My notes.\n\n");
+    s.push_str("## My notes\n\n");
+    s.push_str(MY_NOTES_START);
+    s.push('\n');
+    if my_notes.trim().is_empty() {
+        s.push_str("\n");
+    } else {
+        s.push_str(my_notes);
+        s.push('\n');
+    }
+    s.push_str(MY_NOTES_END);
+    s.push_str("\n\nRules the bot can follow go in a separate note, Rules.md, in this folder. See the Rules.md help in the app (Settings). It only reads lane on/off and a few never-trade filters, and asks you before using them.\n\n");
+    s.push_str("## What each lane has learned\n\n");
+    if m.lanes.is_empty() {
+        s.push_str("Nothing yet.\n\n");
+    }
+    for l in &m.lanes {
+        s.push_str(&format!("### {}\n\n", l.lane));
+        let wr = if l.closed > 0 { format!(", {:.0}% won", l.wins as f64 / l.closed as f64 * 100.0) } else { String::new() };
+        s.push_str(&format!("- {} closed trade(s){wr}, net {} SOL. {} review(s) so far; the next one after {} more trade(s) (every {}).\n", l.closed, sol(l.net_sol), l.reviews, l.next_review_in, l.review_every));
+        match &l.last_review {
+            Some(r) => {
+                if r.result.findings.is_empty() {
+                    s.push_str(&format!("- Last review ({} trades): {}\n", r.trades_reviewed, r.result.notes.first().cloned().unwrap_or_else(|| "no pattern".into())));
+                } else {
+                    s.push_str(&format!("- Last review ({} trades) found:\n", r.trades_reviewed));
+                    for f in r.result.findings.iter().take(4) {
+                        s.push_str(&format!("  - {}\n", f.text));
+                    }
+                }
+            }
+            None => s.push_str("- No review yet.\n"),
+        }
+        if let (Some(t), Some(p)) = (&l.test, &l.test_progress) {
+            s.push_str(&format!("- Testing now: {} {} to {} ({} of {} test trades). Test lane net {} SOL, lane net {} SOL over the same time.\n", t.label, fmt_val(t.before), fmt_val(t.after), p.main_done, p.target, sol(p.shadow.net_sol), sol(p.main.net_sol)));
+        }
+        let changed: Vec<&learning::TunedValue> = l.tuned.iter().filter(|t| (t.value - t.default).abs() > 1e-9).collect();
+        if changed.is_empty() {
+            s.push_str("- Runs on the shipped values.\n");
+        } else {
+            for t in changed {
+                s.push_str(&format!("- Tuned: {} is {} (shipped {}).\n", t.label, fmt_val(t.value), fmt_val(t.default)));
+            }
+        }
+        let gates: Vec<&learning::GateStat> = l.gates.iter().filter(|g| g.n > 0).collect();
+        if !gates.is_empty() {
+            s.push_str("\n| Gate | Coins followed | Missed winners | Dodged losers | No data | Average simulated |\n|---|---|---|---|---|---|\n");
+            for g in gates {
+                s.push_str(&format!("| {} | {} | {} | {} | {} | {:+.1}% |\n", cell(&g.label), g.n, g.missed_winners, g.dodged_losers, g.unknown, g.mean_sim_pct));
+            }
+        }
+        s.push('\n');
+    }
+    s.push_str("## Tuned values against the shipped values\n\n");
+    let mut any = false;
+    for l in &m.lanes {
+        for t in l.tuned.iter().filter(|t| (t.value - t.default).abs() > 1e-9) {
+            any = true;
+            s.push_str(&format!("- **{}, {}**: {} now, shipped {} (allowed {} to {}).", l.lane, t.label, fmt_val(t.value), fmt_val(t.default), fmt_val(t.lo), fmt_val(t.hi)));
+            if !t.reason.is_empty() {
+                s.push_str(&format!(" Why: {}", t.reason));
+            }
+            s.push('\n');
+            for e in &t.evidence {
+                s.push_str(&format!("  - Evidence: {e}\n"));
+            }
+        }
+    }
+    if !any {
+        s.push_str("Every lane runs on its shipped values. A value changes only after a review finds a pattern AND a separate test lane shows a real average profit (the low end of the 95% range above zero).\n");
+    }
+    s.push_str("\n## Rejected ideas and why\n\n");
+    if m.rejected.is_empty() {
+        s.push_str("None yet.\n");
+    }
+    for c in m.rejected.iter().rev().take(15) {
+        s.push_str(&format!("- {}, {} {} to {} ({}): {} {}\n", c.lane, c.label, fmt_val(c.before), fmt_val(c.after), c.status, if c.result.is_empty() { "No result recorded." } else { c.result.as_str() }, link_to(&change_note_name(c))));
+    }
+    for (title, list, none) in [
+        ("Open questions", &m.open_questions, "None right now."),
+        ("Best setups so far", &m.best, "Not enough trades yet (a setup needs at least 5 trades)."),
+        ("Worst setups so far", &m.worst, "Not enough trades yet (a setup needs at least 5 trades)."),
+        ("Seen in every lane", &m.cross_lane, "Nothing holds in every lane yet."),
+    ] {
+        s.push_str(&format!("\n## {title}\n\n"));
+        if list.is_empty() {
+            s.push_str(none);
+            s.push('\n');
+        }
+        for x in list.iter().take(20) {
+            s.push_str(&format!("- {x}\n"));
+        }
+    }
+    s.push_str("\n## Your rules in use\n\n");
+    match &m.rules {
+        Some(r) if !r.directives.is_empty() => {
+            for d in &r.directives {
+                s.push_str(&format!("- {}\n", d.text()));
+            }
+        }
+        _ => s.push_str("None. Rules from Rules.md are used only after you confirm them in the app.\n"),
+    }
+    s.push_str("\n[[Index]]\n");
+    s
+}
+
+/// Rewrite Memory.md from the saved memory (does nothing when no vault is connected). My notes is kept.
+pub fn write_memory(db: &Db, now_ms: i64) {
+    let Some((root, _)) = root_if_on(db) else { return };
+    let mut m = learning::memory_saved(db).unwrap_or_default();
+    if m.ts == 0 {
+        m.ts = now_ms;
+    }
+    let existing = std::fs::read_to_string(root.join(FOLDER).join("Memory.md")).unwrap_or_default();
+    put(db, &root, "Memory.md", &render_memory(&m, &my_notes_of(&existing)));
+}
+
+/// obsidian:// link that opens Memory.md (empty when no vault is connected).
+pub fn memory_url(db: &Db) -> String {
+    let s = VaultSettings::load(db);
+    if !s.connected() {
+        return String::new();
+    }
+    let path = Path::new(&s.path).join(FOLDER).join("Memory.md");
+    let raw = path.to_string_lossy();
+    let mut enc = String::new();
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => enc.push(*b as char),
+            _ => enc.push_str(&format!("%{b:02X}")),
+        }
+    }
+    format!("obsidian://open?path={enc}")
+}
+
+/// The user's `Claude Trader/Rules.md`, as untrusted text (it is only parsed by the fixed grammar in `learning::rules`).
+/// Err when no vault is connected, Ok(None) when the note is not there.
+pub fn read_rules(db: &Db) -> Result<Option<String>, String> {
+    let Some((root, _)) = root_if_on(db) else { return Err("No vault is connected, so there is no Rules.md to read.".into()) };
+    let p = root.join(FOLDER).join("Rules.md");
+    let Ok(meta) = std::fs::symlink_metadata(&p) else { return Ok(None) };
+    if !meta.is_file() {
+        return Err("Rules.md is not a plain file, so it was not read.".into());
+    }
+    if meta.len() > 1024 * 1024 {
+        return Err("Rules.md is larger than 1 MB, so it was not read.".into());
+    }
+    let bytes = std::fs::read(&p).map_err(|e| format!("Could not read Rules.md: {e}"))?;
+    Ok(Some(String::from_utf8_lossy(&bytes).to_string()))
 }
 
 /// A backtest was run with a database given: write one Lessons note per lane (does nothing when the vault is not connected).
@@ -1035,7 +1247,7 @@ mod tests {
         on_backtest(&db, T0, &[crate::backtest::run(&rec, &crate::backtest::BtOpts::new("momentum", crate::Config::from_json(include_str!("../../config.json")).unwrap()))]);
         assert!(!root.join("Lessons").exists());
         // a promotion decision (the learning change note) carries the bootstrap numbers
-        let ch = learning::ChangeRow { id: 3, ts: T0, key: "entry.curveSolMin".into(), label: "Smallest curve".into(), before: 4.0, after: 4.8, status: "applied".into(), why: "w".into(), evidence: vec![], result: crate::learning::promotion_verdict(&[-0.01; 25], &(0..30).map(|i| if i % 5 == 0 { -0.02 } else { 0.04 }).collect::<Vec<f64>>(), 20, 2000).1, start_ms: 0, main_start: 0, target: 30, done_ms: T0 };
+        let ch = learning::ChangeRow { id: 3, ts: T0, lane: "momentum".into(), key: "entry.curveSolMin".into(), label: "Smallest curve".into(), before: 4.0, after: 4.8, status: "applied".into(), why: "w".into(), evidence: vec![], result: crate::learning::promotion_verdict(&[-0.01; 25], &(0..30).map(|i| if i % 5 == 0 { -0.02 } else { 0.04 }).collect::<Vec<f64>>(), 20, 2000).1, start_ms: 0, main_start: 0, target: 30, done_ms: T0 };
         let note = render_change(&ch);
         assert!(note.contains("95% range") && note.contains("the lower end is above 0") && note.contains("30 trades"), "{note}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1081,5 +1293,31 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert!(std::fs::read_to_string(f[0].path()).unwrap().contains("ended +12%"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_md_is_written_from_the_saved_memory_and_keeps_my_notes() {
+        let mut m = learning::MemoryData { ts: T0, ..Default::default() };
+        m.lanes.push(learning::LaneLearning { lane: "breakout".into(), closed: 20, wins: 10, net_sol: 0.01, review_every: 20, next_review_in: 20, reviews: 1, tuned: vec![learning::TunedValue { key: "breakout.minRealSol".into(), label: "SOL in the curve needed".into(), kind: "entry".into(), default: 20.0, value: 24.0, lo: 16.0, hi: 24.0, reason: "Weak under 5 SOL".into(), evidence: vec!["curve SOL at entry, under 5 SOL: 10 trades".into()], change_id: 3 }], gates: vec![learning::GateStat { label: "SOL in the curve needed".into(), n: 17, missed_winners: 12, dodged_losers: 4, unknown: 1, mean_sim_pct: 20.0, ..Default::default() }], ..Default::default() });
+        m.open_questions.push("breakout: is it better?".into());
+        let s = render_memory(&m, "my own idea\nsecond line");
+        for want in ["### breakout", "Tuned: SOL in the curve needed is 24 (shipped 20)", "Why: Weak under 5 SOL", "Evidence: curve SOL at entry", "| SOL in the curve needed | 17 | 12 | 4 | 1 | +20.0% |", "breakout: is it better?", "## Rejected ideas and why", "my own idea\nsecond line", MARKER] {
+            assert!(s.contains(want), "{want}\n{s}");
+        }
+        assert_eq!(my_notes_of(&s), "my own idea\nsecond line");
+        assert!(!s.contains('\u{2014}'));
+        // on disk: my notes survive a rewrite; reconnecting rewrites a deleted Memory.md
+        let dir = tmp("mem");
+        let db = Db::open(":memory:").unwrap();
+        connect(&db, dir.to_str().unwrap()).unwrap();
+        let f = dir.join(FOLDER).join("Memory.md");
+        let body = std::fs::read_to_string(&f).unwrap().replace(MY_NOTES_START, &format!("{MY_NOTES_START}\nkeep me"));
+        std::fs::write(&f, body).unwrap();
+        write_memory(&db, T0);
+        assert!(std::fs::read_to_string(&f).unwrap().contains("keep me"));
+        std::fs::remove_file(&f).unwrap();
+        connect(&db, dir.to_str().unwrap()).unwrap();
+        assert!(f.exists());
+        assert!(memory_url(&db).starts_with("obsidian://open?path="));
     }
 }

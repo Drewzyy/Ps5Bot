@@ -521,6 +521,13 @@ pub struct Learning {
     pub promotion_min_trades: u32,
     #[serde(default = "default_bootstrap_resamples")]
     pub bootstrap_resamples: u32,
+    /// Review trigger for every lane except momentum: a review after every N closed trades of THAT lane (low-volume lanes, 20).
+    #[serde(default = "default_lane_review_every")]
+    pub lane_review_every_trades: u32,
+}
+
+fn default_lane_review_every() -> u32 {
+    20
 }
 
 fn default_promotion_min_trades() -> u32 {

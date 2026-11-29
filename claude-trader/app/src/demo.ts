@@ -81,6 +81,15 @@ export const demoLearning: LearningSnapshot = {
       notes: [],
     },
   },
+  memoryUrl: "obsidian://open?path=DEMO",
+  crossLane: [{ id: 9, ts: NOW - 30 * min, kind: "cross-lane", text: "Coins entered with curve SOL at entry under 5 SOL lost money in every lane that bought them: breakout 6 trades, 17% won, average -0.004 SOL; early-crowd 7 trades, 29% won, average -0.002 SOL. An observation only, nothing was changed.", sourceUrl: "" }],
+  rules: { vaultConnected: true, pending: null, applied: null, message: "" },
+  lanes: [
+    { lane: "early-crowd", closed: 34, wins: 15, netSol: 0.021, reviewEvery: 20, nextReviewIn: 6, reviews: 1, lastReview: { ts: NOW - 80 * min, tradesReviewed: 20, result: { findings: [{ text: "unique buyers at entry, under 8: 10 trades, 20% won, average -0.006 SOL. All other trades: 10, 70% won, average +0.009 SOL." }], notes: [] } }, tuned: [{ key: "earlyCrowd.minTraders", label: "Traders needed in the first minutes", kind: "entry", default: 21, value: 25, lo: 17, hi: 25, reason: "", evidence: [], changeId: 4 }], test: null, testProgress: null, gates: [{ lane: "early-crowd", gate: "earlyCrowd.maxDropFromPeakPct", label: "Largest drop from the peak to still buy (%)", n: 14, missedWinners: 3, dodgedLosers: 10, unknown: 1, meanSimPct: -5.2 }], watching: 2 },
+    { lane: "breakout", closed: 23, wins: 11, netSol: -0.004, reviewEvery: 20, nextReviewIn: 17, reviews: 1, lastReview: { ts: NOW - 40 * min, tradesReviewed: 20, result: { findings: [], notes: ["Gate \"SOL in the curve needed\": 11 coin(s) turned down near it were followed for 15 minutes. 8 would have made money with this lane's exits after costs (missed winners), 3 would have lost (dodged losers)."] } }, tuned: [], test: { id: 6, ts: NOW - 40 * min, lane: "breakout", key: "breakout.minRealSol", label: "SOL in the curve needed", before: 20, after: 16, status: "shadow", why: "", evidence: [], result: "", startMs: NOW - 40 * min, mainStart: 20, target: 20, doneMs: 0 }, testProgress: { mainDone: 4, target: 20, shadow: { trades: 4, netSol: 0.006, wins: 3, profitFactor: 2.1 }, main: { trades: 3, netSol: -0.001, wins: 1, profitFactor: 0.7 } }, gates: [{ lane: "breakout", gate: "breakout.minRealSol", label: "SOL in the curve needed", n: 12, missedWinners: 8, dodgedLosers: 3, unknown: 1, meanSimPct: 6.4 }], watching: 1 },
+    { lane: "grad-confirm", closed: 6, wins: 3, netSol: 0.011, reviewEvery: 20, nextReviewIn: 14, reviews: 0, lastReview: null, tuned: [], test: null, testProgress: null, gates: [], watching: 0 },
+    { lane: "momentum", closed: 0, wins: 0, netSol: 0, reviewEvery: 30, nextReviewIn: 30, reviews: 0, lastReview: null, tuned: [], test: null, testProgress: null, gates: [], watching: 0 },
+  ],
   efficiency: {
     fills: 12, avgPickToFillS: 1.1, failedBuys: 2, failedTxCostSol: 0.0021, feesSol: 0.067, grossProfitSol: 0.121, feeSharePct: 33,
     missed: 3,

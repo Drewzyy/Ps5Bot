@@ -1124,6 +1124,7 @@ async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
         }
         n += 1;
         if n % 10 == 0 {
+            near_miss_tick(&ctx, now);
             ctx.trader.feed.store.evict(now);
         }
     }
@@ -1208,7 +1209,9 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         if c.done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() {
             continue;
         }
-        if let Some(why) = crate::strategies::watch_over(style, st, &trades, t0, now) {
+        let lst = ctx.trader.lane_strategies(style); // the lane's own settings, learned changes included
+        if let Some(why) = crate::strategies::watch_over(style, &lst, &trades, t0, now) {
+            note_near_miss(ctx, style, &t, &trades, &info, now);
             c.done.insert(style.clone());
             lane_decision(ctx, &t, style, "block", "LANE_WINDOW", &format!("Not entered: {}. Closest: {}", why, c.closest.get(style).cloned().unwrap_or_else(|| "nothing recorded".into())));
             continue;
@@ -1216,11 +1219,12 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         if ctx.trader.lane_open(style) >= st.max_open_for(style) {
             continue;
         }
-        match crate::strategies::verdict_for(style, st, &trades, &info, now) {
+        match crate::strategies::verdict_for(style, &lst, &trades, &info, now) {
             crate::strategies::Verdict::Wait(w) => {
                 c.closest.insert(style.clone(), w);
             }
             crate::strategies::Verdict::Reject(r) => {
+                note_near_miss(ctx, style, &t, &trades, &info, now);
                 c.done.insert(style.clone());
                 lane_decision(ctx, &t, style, "block", "LANE_RULE", &format!("Not entered: {r}"));
             }
@@ -1265,7 +1269,64 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
             }
         }
     }
-    !styles.iter().filter(|s| ctx.trader.lane_enabled(s) && ctx.trader.lane_pause_note(s).is_none()).all(|s| c.done.contains(s))
+    // learning tests of an entry gate: the lane's test lane judges the coin with the tested settings (paper only, same checks)
+    for style in &styles {
+        let sh = learning::shadow_of(style);
+        if c.done.contains(&sh) || ctx.trader.lane_test(style) != Some(false) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() || ctx.trader.lane_open(&sh) >= st.max_open_for(style) {
+            continue;
+        }
+        let sst = ctx.trader.lane_strategies(&sh);
+        if crate::strategies::watch_over(style, &sst, &trades, t0, now).is_some() {
+            c.done.insert(sh);
+            continue;
+        }
+        match crate::strategies::verdict_for(style, &sst, &trades, &info, now) {
+            crate::strategies::Verdict::Wait(_) => {}
+            crate::strategies::Verdict::Reject(_) => {
+                c.done.insert(sh);
+            }
+            crate::strategies::Verdict::Enter(_) => {
+                // only a coin Scam Shield already passed; the shared checks are the lane's own
+                let ShieldVerdict::Passed(f) = &mut c.shield else { continue };
+                let v = match &veto {
+                    Some(v) => v.clone(),
+                    None => shared_veto(ctx, &t, &trades, f).await,
+                };
+                veto = Some(v.clone());
+                c.done.insert(sh.clone());
+                if let Ok(size_factor) = v {
+                    let age_secs = (now - t0) as f64 / 1000.0;
+                    let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
+                    let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: None };
+                    let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
+                    let _ = ctx.trader.try_enter(&sh, &pick).await;
+                }
+            }
+        }
+    }
+    let testing = styles.iter().any(|s| ctx.trader.lane_test(s) == Some(false) && !c.done.contains(&learning::shadow_of(s)));
+    testing || !styles.iter().filter(|s| ctx.trader.lane_enabled(s) && ctx.trader.lane_pause_note(s).is_none()).all(|s| c.done.contains(s))
+}
+
+/// A lane said no. If loosening ONE of its own entry gates (as far as the 20% limit allows) would have let the coin in, the learning
+/// loop follows the coin for 15 minutes to see whether the gate cost money (a missed winner) or saved it (a dodged loser).
+fn note_near_miss(ctx: &Ctx, style: &str, t: &FeedMsg, trades: &[Trade], info: &crate::strategies::CoinInfo, now: i64) {
+    let gates = ctx.trader.learner.near_miss_gates(style, &|tu: &learning::Tuned| matches!(crate::strategies::verdict_for(style, &tu.cfg.strategies, trades, info, now), crate::strategies::Verdict::Enter(_)));
+    let price = trades.iter().max_by_key(|x| (x.slot, x.recv_ms)).map(|x| x.price()).unwrap_or(0.0);
+    ctx.trader.learner.record_near_miss(style, gates, &t.mint, &t.symbol, now, price);
+}
+
+/// Feed the followed near-miss coins the prices the trade store still holds (the recorded trades of each coin).
+fn near_miss_tick(ctx: &Ctx, now: i64) {
+    let store = &ctx.trader.feed.store;
+    let prices = |m: &str| -> Vec<(i64, f64)> {
+        let mut v: Vec<(i64, f64)> = store.snapshot(m).iter().filter(|x| x.price() > 0.0).map(|x| (x.recv_ms, x.price())).collect();
+        v.sort_by_key(|x| x.0);
+        v
+    };
+    if ctx.trader.learner.resolve_near_misses(now, &prices) > 0 {
+        ctx.trader.learner.emit(now);
+    }
 }
 
 /// One coin through the lifecycle book on its own clock (tests and the replay): registered with an already known Scam Shield verdict,

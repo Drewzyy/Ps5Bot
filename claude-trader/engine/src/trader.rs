@@ -75,6 +75,9 @@ pub struct Trader {
     /// Lane on/off switches the user set (kv `lanes.switch`) and lanes the auto-pause stopped (kv `lane.paused:<style>`).
     switches: Mutex<HashMap<String, bool>>,
     paused: Mutex<HashMap<String, String>>,
+    /// Lanes (not momentum) with a learning test on: lane -> true when the test changes an exit only. Kept in memory so the
+    /// once-a-second lane loop never asks the database.
+    testing: Mutex<HashMap<String, bool>>,
 }
 
 fn pf(x: f64) -> String {
@@ -110,6 +113,10 @@ impl Trader {
         styles.extend(cfg.strategies.styles());
         // the shadow lane only trades while a learning change is being tested (it is idle otherwise)
         styles.push(SHADOW_LANE.to_string());
+        // every other lane gets its own test lane too (idle unless that lane's learning test is on)
+        for l in crate::learning::real_lanes(&cfg).into_iter().filter(|l| l != crate::learning::MAIN_LANE) {
+            styles.push(crate::learning::shadow_of(&l));
+        }
         let tuned0 = Tuned::from_config(&cfg);
         let lanes = styles
             .iter()
@@ -138,7 +145,10 @@ impl Trader {
                     }
                 }
                 r.halt = db.kv_get(&format!("halt:{s}")).filter(|h| !h.is_empty());
-                let tuned = if cfg.sprint.enabled && *s == cfg.sprint.style {
+                let base_lane = crate::learning::lane_of_shadow(s).filter(|_| s != SHADOW_LANE).unwrap_or_else(|| s.clone());
+                let tuned = if base_lane != *s {
+                    crate::learning::lane_baseline(&cfg, &base_lane)
+                } else if cfg.sprint.enabled && *s == cfg.sprint.style {
                     Tuned { cfg: cfg.sprint.lane_config(&cfg), weights: tuned0.weights }
                 } else if let Some(lc) = cfg.strategies.lane_config(s, &cfg) {
                     Tuned { cfg: lc, weights: tuned0.weights }
@@ -174,6 +184,7 @@ impl Trader {
             updating: std::sync::atomic::AtomicBool::new(false),
             switches: Mutex::new(switches),
             paused: Mutex::new(paused),
+            testing: Mutex::new(HashMap::new()),
         })
     }
 
@@ -202,7 +213,7 @@ impl Trader {
 
     /// Turn a lane on or off (new entries only: open trades are always managed to the end). Saved, so it survives a restart.
     pub fn set_lane_enabled(&self, style: &str, on: bool) -> Result<(), String> {
-        if self.lane(style).is_none() || style == SHADOW_LANE {
+        if self.lane(style).is_none() || crate::learning::is_shadow(style) {
             return Err(format!("unknown lane {style}"));
         }
         let json = {
@@ -261,7 +272,7 @@ impl Trader {
         let mut out = vec![];
         for l in &self.lanes {
             let s = l.style.as_str();
-            if s == SHADOW_LANE || (s == crate::learning::MAIN_LANE && !ap.include_momentum) || self.lane_pause_note(s).is_some() {
+            if crate::learning::is_shadow(s) || (s == crate::learning::MAIN_LANE && !ap.include_momentum) || self.lane_pause_note(s).is_some() {
                 continue;
             }
             let pts = self.lane_points_since_reset(s);
@@ -300,6 +311,30 @@ impl Trader {
                         };
                     }
                 }
+                Effect::SetLane(lane, t) => {
+                    if let Some(l) = self.lane(&lane) {
+                        *l.tuned.write().unwrap() = *t;
+                    }
+                }
+                Effect::SetLaneShadow(lane, t) => {
+                    if t.is_some() {
+                        let exit_only = self.learner.test_is_exit_only(&lane);
+                        self.testing.lock().unwrap().insert(lane.clone(), exit_only);
+                    } else {
+                        self.testing.lock().unwrap().remove(&lane);
+                    }
+                    if let Some(l) = self.lane(&crate::learning::shadow_of(&lane)) {
+                        *l.tuned.write().unwrap() = match t {
+                            Some(t) => *t,
+                            None => self.lane_tuned(&lane),
+                        };
+                    }
+                }
+                Effect::SetSwitch(lane, on) => {
+                    if let Err(e) = self.set_lane_enabled(&lane, on) {
+                        self.hub.log(format!("LEARNING Rules.md lane switch not applied: {e}"));
+                    }
+                }
                 Effect::Log(m) => self.hub.log(m),
             }
         }
@@ -318,6 +353,32 @@ impl Trader {
         crate::vault::on_lessons_changed(&self.db, now_ms());
         crate::notify::scan_learning(&self.db);
         msg
+    }
+
+    /// A lane (not momentum) whose running learning test changes an exit only: its test lane buys the same coin, so the two lanes
+    /// differ only in that exit. Entry-gate tests pick their own coins (`engine::life_eval`).
+    fn pair_test_entry(self: &Arc<Self>, style: &str, p: &Pick) {
+        if crate::learning::is_shadow(style) || self.lane_test(style) != Some(true) {
+            return;
+        }
+        let me = self.clone();
+        let sh = crate::learning::shadow_of(style);
+        let pk = Pick { mint: p.mint.clone(), symbol: p.symbol.clone(), creator: p.creator.clone(), curve_key: p.curve_key.clone(), score: p.score, features: p.features.clone(), size_factor: p.size_factor };
+        let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
+            let _ = me.try_enter(&sh, &pk).await;
+        });
+        tokio::spawn(fut);
+    }
+
+    /// None: no learning test on this lane. Some(true): the test changes an exit only (its test lane copies the lane's entries).
+    /// Some(false): it changes an entry gate (its test lane picks its own coins). Momentum's test is handled by its own path.
+    pub fn lane_test(&self, style: &str) -> Option<bool> {
+        self.testing.lock().unwrap().get(style).copied()
+    }
+
+    /// The strategy settings a lane runs on (its applied learning changes included).
+    pub fn lane_strategies(&self, style: &str) -> crate::config::Strategies {
+        self.lane(style).map(|l| l.tuned.read().unwrap().cfg.strategies.clone()).unwrap_or_else(|| self.cfg.strategies.clone())
     }
 
     /// True while a change is being tested in the shadow lane.
@@ -552,6 +613,11 @@ impl Trader {
             self.block(style, p, "LANE_PAUSED", &note);
             return Err("LANE_PAUSED".into());
         }
+        // a "never trade coins with ..." rule the user confirmed from Rules.md (it can only keep coins out)
+        if let Some(why) = self.learner.user_rule_block(&p.features) {
+            self.block(style, p, "USER_RULE", &why);
+            return Err("USER_RULE".into());
+        }
         // last line of defence for every lane: our curve math does not hold for mayhem or non-SOL-quote coins
         {
             let seen = self.feed.store.snapshot(&p.mint);
@@ -629,12 +695,13 @@ impl Trader {
                 ));
                 self.hub.emit(EngineEvent::Pulse { from: AgentId::Executor, to: AgentId::HoldTimer, text: format!("{} bought, Hold Timer takes over", p.symbol) });
                 self.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::Executor, text: format!("[{style}] Paper bought {} for {size} SOL at {}", p.symbol, pf(f.entry_price)), mint: Some(p.mint.clone()), source_url: None });
-                if style != crate::learning::SHADOW_LANE {
+                if !crate::learning::is_shadow(style) {
                     crate::notify::emit(crate::notify::Event::Buy { ts: now, symbol: p.symbol.clone(), mint: p.mint.clone(), lane: style.to_string(), size_sol: size, entry_price: f.entry_price, score: Some(p.score) });
                 }
                 let me = self.clone();
                 let id = pos.id;
                 tokio::spawn(async move { me.manage(lane, id).await });
+                self.pair_test_entry(style, p);
                 Ok(pos.id)
             }
             Err(e) => {
@@ -868,7 +935,7 @@ impl Trader {
         // Obsidian vault (does nothing unless connected in Settings > Connectors)
         crate::vault::on_trade_closed(&self.db, &pos);
         // outgoing connectors (Discord, generic webhook): the trade as it really closed
-        if pos.lane != crate::learning::SHADOW_LANE {
+        if !crate::learning::is_shadow(&pos.lane) {
             crate::notify::emit(crate::notify::Event::Sell { ts: exit_ms, symbol: pos.symbol.clone(), mint: pos.mint.clone(), lane: pos.lane.clone(), pnl_sol: pos.pnl_sol, pnl_pct: line.pnl_pct, exit_reason: pos.exit_reason.clone(), hold_seconds: line.hold_seconds, fees_sol: line.fees_sol });
         }
         crate::notify::scan_learning(&self.db);
@@ -950,7 +1017,7 @@ impl Trader {
         for l in self.lanes.iter() {
             let closed = self.db.load_closed(&l.style, true);
             let live: Vec<Position> = l.live.lock().unwrap().values().filter(|p| p.state != PosState::Buying).cloned().collect();
-            if l.style == SHADOW_LANE && closed.is_empty() && live.is_empty() {
+            if crate::learning::is_shadow(&l.style) && closed.is_empty() && live.is_empty() {
                 continue; // idle: no test is running
             }
             let mut st = LaneStats { lane: l.style.clone(), open: live.len() as u32, ..Default::default() };
@@ -991,7 +1058,7 @@ impl Trader {
                 }
                 st.sells_today += p.stages.iter().filter(|s| day_of(s.ts) == today).count() as u32;
                 // the top bar adds up every paper lane except the shadow test (a duplicate of the main lane)
-                if l.style != SHADOW_LANE {
+                if !crate::learning::is_shadow(&l.style) {
                     unrealized += self.open_pnl(p).0;
                     rent_locked += p.rent_locked();
                 }
@@ -1018,7 +1085,7 @@ impl Trader {
             st.paused = r.regime_paused(now);
             lanes.push(st);
         }
-        let real: Vec<&LaneStats> = lanes.iter().filter(|l| l.lane != SHADOW_LANE).collect();
+        let real: Vec<&LaneStats> = lanes.iter().filter(|l| !crate::learning::is_shadow(&l.lane)).collect();
         let total_pnl_sol: f64 = real.iter().map(|l| l.total_pnl_sol).sum();
         let total_pnl_today_sol: f64 = real.iter().map(|l| l.pnl_today).sum();
         let trades_today_all: u32 = real.iter().map(|l| l.trades_today).sum();

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../source";
-import type { ChangeRow, JournalRow, LearningSnapshot } from "../types";
+import type { ChangeRow, JournalRow, LaneLearning, LearningSnapshot, RuleDirective } from "../types";
 import type { EngineState } from "../useEngine";
 import { SourceLink } from "./links";
 
@@ -82,6 +82,88 @@ function Change({ c, demo, live }: { c: ChangeRow; demo: boolean; live: boolean 
   );
 }
 
+const laneName = (l: string) => (l === "dip-40pct" ? "Dip variant" : l === "deep-sprint" ? "Deep sprint" : l.replace(/-/g, " "));
+
+function LaneRow({ l }: { l: LaneLearning }) {
+  const tuned = l.tuned.filter((t) => Math.abs(t.value - t.default) > 1e-9);
+  const gates = l.gates.filter((g) => g.missedWinners + g.dodgedLosers > 0);
+  const finding = l.lastReview?.result.findings[0]?.text ?? l.lastReview?.result.notes[0];
+  return (
+    <div className="jentry">
+      <div className="jhead">
+        <b>{laneName(l.lane)}</b>
+        <span className="jmeta">{l.closed} trades{l.closed ? `, ${Math.round((l.wins / l.closed) * 100)}% won, net ${sgn(l.netSol)} SOL` : ""}</span>
+        <span className="jmeta">next review in {l.nextReviewIn} of {l.reviewEvery}</span>
+      </div>
+      {finding && <div className="jfeat">Last review: {finding}</div>}
+      {l.test && l.testProgress && (
+        <div className="jfeat">Testing {l.test.label.toLowerCase()} {num(l.test.before)} to {num(l.test.after)}: {l.testProgress.mainDone} of {l.testProgress.target} test trades, test net {sgn(l.testProgress.shadow.netSol)} SOL.</div>
+      )}
+      {tuned.map((t) => <div className="jfeat" key={t.key}>Tuned: {t.label} {num(t.value)} (shipped {num(t.default)})</div>)}
+      {gates.map((g) => (
+        <div className="jfeat" key={g.gate}>
+          Gate {g.label.toLowerCase()}: {g.missedWinners} missed winners, {g.dodgedLosers} dodged losers (avg {g.meanSimPct >= 0 ? "+" : ""}{g.meanSimPct.toFixed(1)}% simulated)
+        </div>
+      ))}
+      {l.watching > 0 && <div className="jfeat">Following {l.watching} coin(s) it turned down near a gate.</div>}
+    </div>
+  );
+}
+
+function ruleText(d: RuleDirective): string {
+  if (d.type === "lane") return `Lane ${laneName(d.lane)} ${d.on ? "on" : "off"}`;
+  const v = String(Math.round(d.value * 1000) / 1000);
+  if (d.field === "curve") return `Never trade coins with curve ${d.over ? "over" : "under"} ${v} SOL`;
+  if (d.field === "buyers") return `Never trade coins with fewer than ${v} buyers`;
+  if (d.field === "age") return `Never trade coins with age under ${v} seconds`;
+  return `Never trade coins with buy/sell ratio under ${v}`;
+}
+
+/** Settings: what the app understood from the vault's Claude Trader/Rules.md, with a one-click confirm. */
+export function RulesSettings({ engine }: { engine: EngineState }) {
+  const R = engine.learning?.rules;
+  const [msg, setMsg] = useState("");
+  const run = async (cmd: string) => {
+    try {
+      setMsg(await api.learning(cmd));
+    } catch (e) {
+      setMsg(String(e instanceof Error ? e.message : e));
+    }
+  };
+  return (
+    <div>
+      <p className="acc-blurb">
+        Write a note called Rules.md in the Claude Trader folder of your vault. The app reads only these lines: "lane breakout off" (or on), "never trade coins with curve under 5 SOL", "... curve over 70 SOL", "... fewer than 10 buyers", "... age under 30 seconds", "... buy/sell ratio under 1.5". Anything else is ignored, and lines that try to change Scam Shield, trade size, stops or loss limits are refused. Nothing is used until you press Use these rules.
+      </p>
+      {!R?.vaultConnected && <div className="note">Connect your Obsidian vault in Connectors first.</div>}
+      <button className="btn ghost small" onClick={() => run("rules-read")}>Read Rules.md now</button>
+      {R?.pending && (
+        <div className="jshadow">
+          <b>It understood:</b>
+          {R.pending.directives.length === 0 ? <div>No rule it can use.</div> : <ul className="jobs">{R.pending.directives.map((d, i) => <li key={i}>{ruleText(d)}</li>)}</ul>}
+          {R.pending.refused.length > 0 && (
+            <>
+              <b>Refused:</b>
+              <ul className="jobs">{R.pending.refused.map((r, i) => <li key={i}>"{r.line}": {r.why}</li>)}</ul>
+            </>
+          )}
+          {R.pending.ignoredCount > 0 && <div className="jmeta">{R.pending.ignoredCount} other line(s) ignored.</div>}
+          {R.pending.directives.length > 0 && <button className="btn small" onClick={() => run(`rules-apply:${R.pending!.hash}`)}>Use these rules</button>}{" "}
+          <button className="btn ghost small" onClick={() => run("rules-dismiss")}>Dismiss</button>
+        </div>
+      )}
+      {R?.applied && R.applied.directives.length > 0 && (
+        <div className="rows">
+          <b>In use now:</b>
+          <ul className="jobs">{R.applied.directives.map((d, i) => <li key={i}>{ruleText(d)}</li>)}</ul>
+          <button className="btn ghost small" onClick={() => run("rules-clear")}>Stop using these filters</button>
+        </div>
+      )}
+      {msg && <div className="jmeta">{msg}</div>}
+    </div>
+  );
+}
+
 export function LearningCard({ engine }: { engine: EngineState }) {
   const L: LearningSnapshot | null = engine.learning;
   const empty = !L || (L.journal.length === 0 && L.changes.length === 0);
@@ -99,10 +181,25 @@ export function LearningCard({ engine }: { engine: EngineState }) {
       ) : (
         <>
           <div className="lstats">
-            <div><b>{L.closedTrades}</b><span>trades closed</span></div>
-            <div><b>{L.nextReviewIn}</b><span>trades until the next review</span></div>
+            <div><b>{L.lanes?.length ? L.lanes.reduce((a, l) => a + l.closed, 0) : L.closedTrades}</b><span>trades closed</span></div>
+            <div><b>{L.lanes?.length ? Math.min(...L.lanes.map((l) => l.nextReviewIn)) : L.nextReviewIn}</b><span>trades until the next review</span></div>
             <div><b>{applied}</b><span>changes applied</span></div>
           </div>
+          {L.memoryUrl && (
+            <div className="jfoot"><button className="linkbtn" onClick={() => api.openLink(L.memoryUrl!)}>Open Memory.md in Obsidian</button></div>
+          )}
+          {L.lanes && L.lanes.length > 0 && (
+            <>
+              <h4 className="lh">Every lane</h4>
+              <div className="jlist">{L.lanes.map((l) => <LaneRow key={l.lane} l={l} />)}</div>
+            </>
+          )}
+          {L.crossLane && L.crossLane.length > 0 && (
+            <>
+              <h4 className="lh">Seen in every lane</h4>
+              <ul className="jobs">{L.crossLane.slice(0, 3).map((n) => <li key={n.id}>{n.text}</li>)}</ul>
+            </>
+          )}
           {empty && <div className="empty">No trade has closed yet, so there is nothing to learn from. After the first trade closes, a note about it shows up here with the real numbers.</div>}
           {L.journal.length > 0 && (
             <>

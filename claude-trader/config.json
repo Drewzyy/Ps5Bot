@@ -86,7 +86,8 @@
     "minSample": 10,
     "minWinRateGapPts": 25,
     "promotionMinTrades": 20,
-    "bootstrapResamples": 4000
+    "bootstrapResamples": 4000,
+    "laneReviewEveryTrades": 20
   },
   "recorder": { "enabled": true, "retentionDays": 14, "maxMegabytes": 2000 },
   "sprint": {

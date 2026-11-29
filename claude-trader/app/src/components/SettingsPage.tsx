@@ -19,6 +19,7 @@ import Connectors from "./Connectors";
 import { XMonitorSettings } from "./XMonitor";
 import { StorageSection } from "./Storage";
 import { LabSettings } from "./Lab";
+import { RulesSettings } from "./Learning";
 
 function show(v: unknown): string {
   if (typeof v === "boolean") return v ? "On" : "Off";
@@ -783,6 +784,9 @@ export default function SettingsPage({ config, engine, onConfig, replay }: { con
           </Section>
         );
       })}
+      <Section id="rules" title="My rules (Rules.md)" summary="Lane on/off and never-trade filters from your vault" open={isOpen("rules")} toggle={() => toggle("rules")}>
+        <RulesSettings engine={engine} />
+      </Section>
       <Section id="lab" title="Strategy Lab" summary="Replay every lane on your recorded data" open={isOpen("lab")} toggle={() => toggle("lab")}>
         <LabSettings engine={engine} />
       </Section>

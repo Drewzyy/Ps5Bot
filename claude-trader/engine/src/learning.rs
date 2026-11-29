@@ -49,10 +49,20 @@ impl Tuned {
     }
 }
 
+/// What a whitelisted setting is: an entry gate (and which way loosens it), an exit threshold, or a score weight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// An entry gate. `true`: a LOWER value lets more coins in (a minimum); `false`: a higher value does (a maximum).
+    Entry(bool),
+    Exit,
+    Weight,
+}
+
 pub struct Param {
     pub key: &'static str,
     pub label: &'static str,
     pub integer: bool,
+    pub kind: Kind,
     pub get: fn(&Tuned) -> f64,
     pub set: fn(&mut Tuned, f64),
 }
@@ -60,68 +70,243 @@ pub struct Param {
 /// The whole whitelist. Nothing under `filters.` (Scam Shield), `risk.` (size, loss limits), `fees.` or `paper.`
 /// is here, so nothing there can ever be changed by the learning loop.
 pub const PARAMS: &[Param] = &[
-    Param { key: "observation.minScore", label: "Minimum score to buy", integer: false, get: |t| t.cfg.observation.min_score, set: |t, v| t.cfg.observation.min_score = v },
-    Param { key: "observation.minUniqueBuyers", label: "Unique buyers needed while watching", integer: true, get: |t| t.cfg.observation.min_unique_buyers as f64, set: |t, v| t.cfg.observation.min_unique_buyers = v as u32 },
-    Param { key: "observation.minBuySellRatio", label: "Buy/sell ratio for a full score", integer: false, get: |t| t.cfg.observation.min_buy_sell_ratio, set: |t, v| t.cfg.observation.min_buy_sell_ratio = v },
-    Param { key: "observation.minPriceChangePct", label: "Price rise for a full score (%)", integer: false, get: |t| t.cfg.observation.min_price_change_pct, set: |t, v| t.cfg.observation.min_price_change_pct = v },
-    Param { key: "entry.minBuySellRatio", label: "Buy/sell ratio needed to buy", integer: false, get: |t| t.cfg.entry.min_buy_sell_ratio, set: |t, v| t.cfg.entry.min_buy_sell_ratio = v },
-    Param { key: "entry.minUniqueBuyers30s", label: "Unique buyers needed in 30 s", integer: true, get: |t| t.cfg.entry.min_unique_buyers30s as f64, set: |t, v| t.cfg.entry.min_unique_buyers30s = v as u32 },
-    Param { key: "entry.curveSolMin", label: "Lowest SOL in the curve to buy", integer: false, get: |t| t.cfg.entry.curve_sol_min, set: |t, v| t.cfg.entry.curve_sol_min = v },
-    Param { key: "entry.curveSolMax", label: "Highest SOL in the curve to buy", integer: false, get: |t| t.cfg.entry.curve_sol_max, set: |t, v| t.cfg.entry.curve_sol_max = v },
-    Param { key: "entry.minHolders", label: "Wallets needed for a full score", integer: true, get: |t| t.cfg.entry.min_holders as f64, set: |t, v| t.cfg.entry.min_holders = v as u32 },
-    Param { key: "exits.trailingStopPct", label: "Trailing stop (%)", integer: false, get: |t| t.cfg.exits.trailing_stop_pct, set: |t, v| t.cfg.exits.trailing_stop_pct = v },
-    Param { key: "exits.softStopPct", label: "Soft stop (%)", integer: false, get: |t| t.cfg.exits.soft_stop_pct, set: |t, v| t.cfg.exits.soft_stop_pct = v },
-    Param { key: "exits.hardStopPct", label: "Hard stop (%)", integer: false, get: |t| t.cfg.exits.hard_stop_pct, set: |t, v| t.cfg.exits.hard_stop_pct = v },
-    Param { key: "weights.ratio", label: "Score weight: buy/sell ratio", integer: false, get: |t| t.weights[0], set: |t, v| t.weights[0] = v },
-    Param { key: "weights.buyers", label: "Score weight: unique buyers", integer: false, get: |t| t.weights[1], set: |t, v| t.weights[1] = v },
-    Param { key: "weights.priceChange", label: "Score weight: price change", integer: false, get: |t| t.weights[2], set: |t, v| t.weights[2] = v },
-    Param { key: "weights.slope", label: "Score weight: volume slope", integer: false, get: |t| t.weights[3], set: |t, v| t.weights[3] = v },
-    Param { key: "weights.wallets", label: "Score weight: wallets", integer: false, get: |t| t.weights[4], set: |t, v| t.weights[4] = v },
+    Param { key: "observation.minScore", label: "Minimum score to buy", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.observation.min_score, set: |t, v| t.cfg.observation.min_score = v },
+    Param { key: "observation.minUniqueBuyers", label: "Unique buyers needed while watching", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.observation.min_unique_buyers as f64, set: |t, v| t.cfg.observation.min_unique_buyers = v as u32 },
+    Param { key: "observation.minBuySellRatio", label: "Buy/sell ratio for a full score", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.observation.min_buy_sell_ratio, set: |t, v| t.cfg.observation.min_buy_sell_ratio = v },
+    Param { key: "observation.minPriceChangePct", label: "Price rise for a full score (%)", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.observation.min_price_change_pct, set: |t, v| t.cfg.observation.min_price_change_pct = v },
+    Param { key: "entry.minBuySellRatio", label: "Buy/sell ratio needed to buy", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.entry.min_buy_sell_ratio, set: |t, v| t.cfg.entry.min_buy_sell_ratio = v },
+    Param { key: "entry.minUniqueBuyers30s", label: "Unique buyers needed in 30 s", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.entry.min_unique_buyers30s as f64, set: |t, v| t.cfg.entry.min_unique_buyers30s = v as u32 },
+    Param { key: "entry.curveSolMin", label: "Lowest SOL in the curve to buy", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.entry.curve_sol_min, set: |t, v| t.cfg.entry.curve_sol_min = v },
+    Param { key: "entry.curveSolMax", label: "Highest SOL in the curve to buy", integer: false, kind: Kind::Entry(false), get: |t| t.cfg.entry.curve_sol_max, set: |t, v| t.cfg.entry.curve_sol_max = v },
+    Param { key: "entry.minHolders", label: "Wallets needed for a full score", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.entry.min_holders as f64, set: |t, v| t.cfg.entry.min_holders = v as u32 },
+    Param { key: "exits.trailingStopPct", label: "Trailing stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.exits.trailing_stop_pct, set: |t, v| t.cfg.exits.trailing_stop_pct = v },
+    Param { key: "exits.softStopPct", label: "Soft stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.exits.soft_stop_pct, set: |t, v| t.cfg.exits.soft_stop_pct = v },
+    Param { key: "exits.hardStopPct", label: "Hard stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.exits.hard_stop_pct, set: |t, v| t.cfg.exits.hard_stop_pct = v },
+    Param { key: "weights.ratio", label: "Score weight: buy/sell ratio", integer: false, kind: Kind::Weight, get: |t| t.weights[0], set: |t, v| t.weights[0] = v },
+    Param { key: "weights.buyers", label: "Score weight: unique buyers", integer: false, kind: Kind::Weight, get: |t| t.weights[1], set: |t, v| t.weights[1] = v },
+    Param { key: "weights.priceChange", label: "Score weight: price change", integer: false, kind: Kind::Weight, get: |t| t.weights[2], set: |t, v| t.weights[2] = v },
+    Param { key: "weights.slope", label: "Score weight: volume slope", integer: false, kind: Kind::Weight, get: |t| t.weights[3], set: |t, v| t.weights[3] = v },
+    Param { key: "weights.wallets", label: "Score weight: wallets", integer: false, kind: Kind::Weight, get: |t| t.weights[4], set: |t, v| t.weights[4] = v },
 ];
 
 pub fn param(key: &str) -> Option<&'static Param> {
     PARAMS.iter().find(|p| p.key == key)
 }
 
-/// Allowed range of a parameter: within 20% of the shipped (baseline) value, in either direction.
-pub fn bounds(baseline: &Tuned, key: &str) -> Option<(f64, f64)> {
-    let p = param(key)?;
+// ---- per-lane whitelists. Each lane may only tune ITS OWN entry and exit thresholds, within 20% of its shipped value.
+// Nothing under Scam Shield (`filters.`, the creation-block and launch-slot checks), `risk.` (size, loss limits), `fees.` or `paper.`
+// is in any list, so no lane can ever change them.
+
+fn redo_strategy_exits(t: &mut Tuned, style: &str) {
+    // the strategy lanes' exits are derived from their settings, so rebuild them after a change
+    if let Some(c) = t.cfg.strategies.lane_config(style, &t.cfg) {
+        t.cfg = c;
+    }
+}
+fn redo_ec(t: &mut Tuned) {
+    let s = t.cfg.strategies.early_crowd.style.clone();
+    redo_strategy_exits(t, &s)
+}
+fn redo_bo(t: &mut Tuned) {
+    let s = t.cfg.strategies.breakout.style.clone();
+    redo_strategy_exits(t, &s)
+}
+fn redo_gc(t: &mut Tuned) {
+    let s = t.cfg.strategies.grad_confirm.style.clone();
+    redo_strategy_exits(t, &s)
+}
+fn redo_sw(t: &mut Tuned) {
+    let s = t.cfg.strategies.second_wave.style.clone();
+    redo_strategy_exits(t, &s)
+}
+fn redo_sprint(t: &mut Tuned) {
+    t.cfg = t.cfg.sprint.lane_config(&t.cfg);
+}
+
+pub const EARLY_CROWD_PARAMS: &[Param] = &[
+    Param { key: "earlyCrowd.minTraders", label: "Traders needed in the first minutes", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.strategies.early_crowd.min_traders as f64, set: |t, v| { t.cfg.strategies.early_crowd.min_traders = v as u32; redo_ec(t) } },
+    Param { key: "earlyCrowd.maxDropFromPeakPct", label: "Largest drop from the peak to still buy (%)", integer: false, kind: Kind::Entry(false), get: |t| t.cfg.strategies.early_crowd.max_drop_from_peak_pct, set: |t, v| { t.cfg.strategies.early_crowd.max_drop_from_peak_pct = v; redo_ec(t) } },
+    Param { key: "earlyCrowd.stopPct", label: "Stop loss (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.strategies.early_crowd.stop_pct, set: |t, v| { t.cfg.strategies.early_crowd.stop_pct = v; redo_ec(t) } },
+];
+pub const BREAKOUT_PARAMS: &[Param] = &[
+    Param { key: "breakout.minRealSol", label: "SOL in the curve needed", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.strategies.breakout.min_real_sol, set: |t, v| { t.cfg.strategies.breakout.min_real_sol = v; redo_bo(t) } },
+    Param { key: "breakout.breakoutPct", label: "Rise above the recent high (%)", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.strategies.breakout.breakout_pct, set: |t, v| { t.cfg.strategies.breakout.breakout_pct = v; redo_bo(t) } },
+    Param { key: "breakout.minAgeSecs", label: "Coin age needed (s)", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.strategies.breakout.min_age_secs as f64, set: |t, v| { t.cfg.strategies.breakout.min_age_secs = v as u32; redo_bo(t) } },
+    Param { key: "breakout.trailPct", label: "Trailing stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.strategies.breakout.trail_pct, set: |t, v| { t.cfg.strategies.breakout.trail_pct = v; redo_bo(t) } },
+    Param { key: "breakout.stopPct", label: "Stop loss (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.strategies.breakout.stop_pct, set: |t, v| { t.cfg.strategies.breakout.stop_pct = v; redo_bo(t) } },
+];
+pub const GRAD_CONFIRM_PARAMS: &[Param] = &[
+    Param { key: "gradConfirm.entryPct", label: "Curve progress that starts the check (%)", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.strategies.grad_confirm.entry_pct, set: |t, v| { t.cfg.strategies.grad_confirm.entry_pct = v; redo_gc(t) } },
+    Param { key: "gradConfirm.holdSecs", label: "Time it must hold above the line (s)", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.strategies.grad_confirm.hold_secs as f64, set: |t, v| { t.cfg.strategies.grad_confirm.hold_secs = v as u32; redo_gc(t) } },
+    Param { key: "gradConfirm.maxAbovePts", label: "Most points above the line to still buy", integer: false, kind: Kind::Entry(false), get: |t| t.cfg.strategies.grad_confirm.max_above_pts, set: |t, v| { t.cfg.strategies.grad_confirm.max_above_pts = v; redo_gc(t) } },
+    Param { key: "gradConfirm.stopDropPts", label: "Progress drop that sells (points)", integer: false, kind: Kind::Exit, get: |t| t.cfg.strategies.grad_confirm.stop_drop_pts, set: |t, v| { t.cfg.strategies.grad_confirm.stop_drop_pts = v; redo_gc(t) } },
+];
+pub const SECOND_WAVE_PARAMS: &[Param] = &[
+    Param { key: "secondWave.minRunMultiple", label: "First run needed (times the launch price)", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.strategies.second_wave.min_run_multiple, set: |t, v| { t.cfg.strategies.second_wave.min_run_multiple = v; redo_sw(t) } },
+    Param { key: "secondWave.givebackPct", label: "Give-back from the peak needed (%)", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.strategies.second_wave.giveback_pct, set: |t, v| { t.cfg.strategies.second_wave.giveback_pct = v; redo_sw(t) } },
+    Param { key: "secondWave.minNetFlowSol", label: "Net buying needed (SOL)", integer: false, kind: Kind::Entry(true), get: |t| t.cfg.strategies.second_wave.min_net_flow_sol, set: |t, v| { t.cfg.strategies.second_wave.min_net_flow_sol = v; redo_sw(t) } },
+    Param { key: "secondWave.minBuyers", label: "Buyers needed in the window", integer: true, kind: Kind::Entry(true), get: |t| t.cfg.strategies.second_wave.min_buyers as f64, set: |t, v| { t.cfg.strategies.second_wave.min_buyers = v as u32; redo_sw(t) } },
+    Param { key: "secondWave.tp1Pct", label: "First take-profit (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.strategies.second_wave.tp1_pct, set: |t, v| { t.cfg.strategies.second_wave.tp1_pct = v; redo_sw(t) } },
+    Param { key: "secondWave.trailPct", label: "Trailing stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.strategies.second_wave.trail_pct, set: |t, v| { t.cfg.strategies.second_wave.trail_pct = v; redo_sw(t) } },
+    Param { key: "secondWave.stopPct", label: "Stop loss (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.strategies.second_wave.stop_pct, set: |t, v| { t.cfg.strategies.second_wave.stop_pct = v; redo_sw(t) } },
+];
+/// The sprint lane's entry gates sit next to Scam Shield's launch-slot checks, so only its exits are tunable.
+pub const SPRINT_PARAMS: &[Param] = &[
+    Param { key: "sprint.stopBelowEntrySol", label: "Sell when the curve falls this many SOL below entry", integer: false, kind: Kind::Exit, get: |t| t.cfg.sprint.stop_below_entry_sol, set: |t, v| { t.cfg.sprint.stop_below_entry_sol = v; redo_sprint(t) } },
+    Param { key: "sprint.stopBelowPeakSol", label: "Sell when the curve falls this many SOL below its peak", integer: false, kind: Kind::Exit, get: |t| t.cfg.sprint.stop_below_peak_sol, set: |t, v| { t.cfg.sprint.stop_below_peak_sol = v; redo_sprint(t) } },
+];
+/// The dip lane shares the momentum gates, so only its own exits are tunable.
+pub const DIP_PARAMS: &[Param] = &[
+    Param { key: "exits.trailingStopPct", label: "Trailing stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.exits.trailing_stop_pct, set: |t, v| t.cfg.exits.trailing_stop_pct = v },
+    Param { key: "exits.softStopPct", label: "Soft stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.exits.soft_stop_pct, set: |t, v| t.cfg.exits.soft_stop_pct = v },
+    Param { key: "exits.hardStopPct", label: "Hard stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.exits.hard_stop_pct, set: |t, v| t.cfg.exits.hard_stop_pct = v },
+];
+
+/// Which family a lane belongs to, from the config's lane names.
+fn family(cfg: &Config, lane: &str) -> &'static str {
+    let st = &cfg.strategies;
+    if lane == MAIN_LANE {
+        "momentum"
+    } else if lane == cfg.entry.paper_variant.style {
+        "dip"
+    } else if lane == cfg.sprint.style {
+        "sprint"
+    } else if lane == st.early_crowd.style {
+        "early-crowd"
+    } else if lane == st.breakout.style {
+        "breakout"
+    } else if lane == st.grad_confirm.style {
+        "grad-confirm"
+    } else if lane == st.second_wave.style {
+        "second-wave"
+    } else {
+        ""
+    }
+}
+
+/// The whitelist of one lane (empty for an unknown lane or a shadow lane).
+pub fn lane_params(cfg: &Config, lane: &str) -> &'static [Param] {
+    match family(cfg, lane) {
+        "momentum" => PARAMS,
+        "dip" => DIP_PARAMS,
+        "sprint" => SPRINT_PARAMS,
+        "early-crowd" => EARLY_CROWD_PARAMS,
+        "breakout" => BREAKOUT_PARAMS,
+        "grad-confirm" => GRAD_CONFIRM_PARAMS,
+        "second-wave" => SECOND_WAVE_PARAMS,
+        _ => &[],
+    }
+}
+
+pub fn lane_param(cfg: &Config, lane: &str, key: &str) -> Option<&'static Param> {
+    lane_params(cfg, lane).iter().find(|p| p.key == key)
+}
+
+/// What a lane runs on before any learning: the same derivation the trader uses when it builds the lane.
+pub fn lane_baseline(cfg: &Config, lane: &str) -> Tuned {
+    let t0 = Tuned::from_config(cfg);
+    match family(cfg, lane) {
+        "sprint" => Tuned { cfg: cfg.sprint.lane_config(cfg), weights: t0.weights },
+        "early-crowd" | "breakout" | "grad-confirm" | "second-wave" => Tuned { cfg: cfg.strategies.lane_config(lane, cfg).unwrap_or_else(|| cfg.clone()), weights: t0.weights },
+        _ => t0,
+    }
+}
+
+/// Every lane that trades for real (shadow lanes excluded), in display order.
+pub fn real_lanes(cfg: &Config) -> Vec<String> {
+    let mut v = vec![MAIN_LANE.to_string(), cfg.entry.paper_variant.style.clone()];
+    if cfg.sprint.enabled {
+        v.push(cfg.sprint.style.clone());
+    }
+    v.extend(cfg.strategies.styles());
+    v
+}
+
+/// The test (shadow) lane of a lane. Momentum keeps the old name "shadow".
+pub fn shadow_of(lane: &str) -> String {
+    if lane == MAIN_LANE { SHADOW_LANE.to_string() } else { format!("{SHADOW_LANE}-{lane}") }
+}
+
+pub fn is_shadow(lane: &str) -> bool {
+    lane == SHADOW_LANE || lane.starts_with("shadow-")
+}
+
+/// The lane a shadow lane tests.
+pub fn lane_of_shadow(shadow: &str) -> Option<String> {
+    if shadow == SHADOW_LANE {
+        Some(MAIN_LANE.into())
+    } else {
+        shadow.strip_prefix("shadow-").map(|s| s.to_string())
+    }
+}
+
+fn bounds_of(p: &Param, baseline: &Tuned) -> (f64, f64) {
     let b = (p.get)(baseline);
     let (x, y) = (b * (1.0 - MAX_CHANGE_PCT / 100.0), b * (1.0 + MAX_CHANGE_PCT / 100.0));
     let (lo, hi) = (x.min(y), x.max(y));
     // integers: only whole numbers inside the range count
-    Some(if p.integer { (lo.ceil(), hi.floor()) } else { (lo, hi) })
+    if p.integer { (lo.ceil(), hi.floor()) } else { (lo, hi) }
+}
+
+fn clamp_of(p: &Param, baseline: &Tuned, wanted: f64) -> f64 {
+    let (lo, hi) = bounds_of(p, baseline);
+    let v = wanted.clamp(lo, hi);
+    if p.integer { v.round() } else { (v * 1000.0).round() / 1000.0 }
+}
+
+/// Allowed range of a parameter: within 20% of the shipped (baseline) value, in either direction.
+pub fn bounds(baseline: &Tuned, key: &str) -> Option<(f64, f64)> {
+    Some(bounds_of(param(key)?, baseline))
 }
 
 /// Pull a wanted value inside the allowed range (and round whole-number settings).
 pub fn clamp_to_bounds(baseline: &Tuned, key: &str, wanted: f64) -> Option<f64> {
-    let p = param(key)?;
-    let (lo, hi) = bounds(baseline, key)?;
-    let v = wanted.clamp(lo, hi);
-    Some(if p.integer { v.round() } else { (v * 1000.0).round() / 1000.0 })
+    Some(clamp_of(param(key)?, baseline, wanted))
 }
 
-/// The gatekeeper. Refuses anything that is not whitelisted, outside +-20% of the baseline, or that would make
-/// the config invalid. Returns the value to store.
-pub fn check_proposal(baseline: &Tuned, current: &Tuned, key: &str, new: f64) -> Result<f64, String> {
-    let Some(p) = param(key) else {
-        return Err(format!("{key} is not something the learning loop may change (Scam Shield, trade size, fees and loss limits are off limits)."));
+/// The same for any lane's whitelist.
+pub fn lane_bounds(cfg: &Config, lane: &str, baseline: &Tuned, key: &str) -> Option<(f64, f64)> {
+    Some(bounds_of(lane_param(cfg, lane, key)?, baseline))
+}
+
+fn check_with(p: Option<&'static Param>, family: &str, baseline: &Tuned, current: &Tuned, key: &str, new: f64) -> Result<f64, String> {
+    let Some(p) = p else {
+        return Err(format!("{key} is not something the learning loop may change in this lane (Scam Shield, trade size, fees and loss limits are off limits)."));
     };
     if !new.is_finite() {
         return Err("The new value is not a number.".into());
     }
-    let (lo, hi) = bounds(baseline, key).ok_or("unknown setting")?;
+    let (lo, hi) = bounds_of(p, baseline);
     let v = if p.integer { new.round() } else { (new * 1000.0).round() / 1000.0 };
     if v < lo - 1e-9 || v > hi + 1e-9 {
         return Err(format!("{v} is outside the allowed range {lo:.3} to {hi:.3} (20% from the shipped value)."));
     }
     let mut t = current.clone();
     (p.set)(&mut t, v);
-    t.cfg.validate()?;
+    match family {
+        "momentum" | "dip" => t.cfg.validate()?,
+        "sprint" => {
+            if t.cfg.sprint.stop_below_entry_sol <= 0.0 || t.cfg.sprint.stop_below_peak_sol <= 0.0 {
+                return Err("A sprint stop must stay above 0.".into());
+            }
+        }
+        _ => t.cfg.strategies.validate()?,
+    }
     if t.weights.iter().any(|w| *w <= 0.0) {
         return Err("A score weight cannot reach zero.".into());
     }
     Ok(v)
+}
+
+/// The gatekeeper. Refuses anything that is not whitelisted, outside +-20% of the baseline, or that would make
+/// the config invalid. Returns the value to store.
+pub fn check_proposal(baseline: &Tuned, current: &Tuned, key: &str, new: f64) -> Result<f64, String> {
+    check_with(param(key), "momentum", baseline, current, key, new)
+}
+
+/// The gatekeeper for any lane: only that lane's own whitelist, within 20% of that lane's shipped value.
+pub fn check_lane_proposal(cfg: &Config, lane: &str, baseline: &Tuned, current: &Tuned, key: &str, new: f64) -> Result<f64, String> {
+    check_with(lane_param(cfg, lane, key), family(cfg, lane), baseline, current, key, new)
 }
 
 /// Baseline plus every applied change, in the order they were applied. Changes that no longer pass the checks are skipped.
@@ -135,6 +320,32 @@ pub fn tuned_from(baseline: &Tuned, applied: &[(String, f64)]) -> Tuned {
         }
     }
     t
+}
+
+pub fn lane_tuned_from(cfg: &Config, lane: &str, baseline: &Tuned, applied: &[(String, f64)]) -> Tuned {
+    let mut t = baseline.clone();
+    for (k, v) in applied {
+        if let Ok(v) = check_lane_proposal(cfg, lane, baseline, &t, k, *v) {
+            if let Some(p) = lane_param(cfg, lane, k) {
+                (p.set)(&mut t, v);
+            }
+        }
+    }
+    t
+}
+
+/// A gate loosened as far as the 20% limit allows (None when it is already at the limit or is not an entry gate).
+pub fn loosened(cfg: &Config, lane: &str, baseline: &Tuned, current: &Tuned, key: &str) -> Option<f64> {
+    let p = lane_param(cfg, lane, key)?;
+    let Kind::Entry(lower_loosens) = p.kind else { return None };
+    let cur = (p.get)(current);
+    let want = if lower_loosens { cur - cur.abs() * 0.2 } else { cur + cur.abs() * 0.2 };
+    let v = clamp_of(p, baseline, want);
+    if (v - cur).abs() < 1e-9 {
+        None
+    } else {
+        Some(v)
+    }
 }
 
 // ============================================================================ records
@@ -316,6 +527,10 @@ pub fn journal_row(pos: &Position, f: &EntryFeatures, history: &[JournalRow], tr
 
 // ============================================================================ review
 
+fn momentum_lane() -> String {
+    MAIN_LANE.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Finding {
@@ -330,6 +545,9 @@ pub struct Finding {
     pub rest_win_rate_pct: f64,
     pub rest_avg_pnl_sol: f64,
     pub text: String,
+    /// Position ids of the trades in the group (the vault links each one to its trade note).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trades: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -346,6 +564,9 @@ pub struct Proposal {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewResult {
+    /// The lane this review looked at (older reviews were all momentum).
+    #[serde(default = "momentum_lane")]
+    pub lane: String,
     pub trades_reviewed: u32,
     pub findings: Vec<Finding>,
     pub exit_lines: Vec<String>,
@@ -413,7 +634,7 @@ fn weight_key(feature: &str) -> Option<&'static str> {
 /// Find patterns in the closed trades of one lane and (maybe) propose ONE change. Pure: same data, same answer.
 /// `baseline` is the shipped config; `current` is what the lane runs now.
 pub fn review(rows: &[JournalRow], baseline: &Tuned, current: &Tuned, rules: ReviewRules) -> ReviewResult {
-    let mut res = ReviewResult { trades_reviewed: rows.len() as u32, ..Default::default() };
+    let mut res = ReviewResult { lane: MAIN_LANE.into(), trades_reviewed: rows.len() as u32, ..Default::default() };
     if rows.len() < (rules.min_sample as usize) * 2 {
         res.notes.push(format!("Only {} closed trades so far. A review needs at least {} to compare groups fairly, so nothing is claimed.", rows.len(), rules.min_sample * 2));
         return res;
@@ -437,7 +658,8 @@ pub fn review(rows: &[JournalRow], baseline: &Tuned, current: &Tuned, rules: Rev
                 "{fname}, {label}: {} trades, {:.0}% won, average {} SOL. All other trades: {}, {:.0}% won, average {} SOL.",
                 a.n, wr(&a), fmt_sol(av(&a)), rest.n, wr(&rest), fmt_sol(av(&rest))
             );
-            let finding = Finding { feature: fname.into(), bucket: (*label).into(), direction: if weak { "weak" } else { "strong" }.into(), n: a.n, win_rate_pct: wr(&a), avg_pnl_sol: av(&a), rest_n: rest.n, rest_win_rate_pct: wr(&rest), rest_avg_pnl_sol: av(&rest), text };
+            let trades = rows.iter().filter(inb).map(|r| r.position_id).collect();
+            let finding = Finding { feature: fname.into(), bucket: (*label).into(), direction: if weak { "weak" } else { "strong" }.into(), n: a.n, win_rate_pct: wr(&a), avg_pnl_sol: av(&a), rest_n: rest.n, rest_win_rate_pct: wr(&rest), rest_avg_pnl_sol: av(&rest), text, trades };
             // map the pattern onto a whitelisted change
             let mut change = None;
             let is_low = bi == 0 && *lo == 0.0;
@@ -494,7 +716,7 @@ pub fn review(rows: &[JournalRow], baseline: &Tuned, current: &Tuned, rules: Rev
         }
     }
     if let Some((g, line, c)) = trail_change {
-        res.findings.push(Finding { feature: "trailing stop give-back".into(), bucket: "trailing-stop exits".into(), direction: "weak".into(), n: 0, win_rate_pct: 0.0, avg_pnl_sol: 0.0, rest_n: 0, rest_win_rate_pct: 0.0, rest_avg_pnl_sol: 0.0, text: line.clone() });
+        res.findings.push(Finding { feature: "trailing stop give-back".into(), bucket: "trailing-stop exits".into(), direction: "weak".into(), n: 0, win_rate_pct: 0.0, avg_pnl_sol: 0.0, rest_n: 0, rest_win_rate_pct: 0.0, rest_avg_pnl_sol: 0.0, text: line.clone(), trades: vec![] });
         if best.as_ref().map(|b| g * 5.0 > b.0).unwrap_or(true) {
             best = Some((g, line, c, None));
         }
@@ -579,6 +801,9 @@ pub fn promotion_verdict(main_returns: &[f64], shadow_returns: &[f64], min_trade
 pub struct ChangeRow {
     pub id: i64,
     pub ts: i64,
+    /// The lane whose setting this is (older changes were all momentum).
+    #[serde(default = "momentum_lane")]
+    pub lane: String,
     pub key: String,
     pub label: String,
     pub before: f64,
@@ -622,6 +847,8 @@ pub struct Efficiency {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewView {
+    #[serde(default = "momentum_lane")]
+    pub lane: String,
     pub ts: i64,
     pub trades_reviewed: u32,
     pub result: ReviewResult,
@@ -644,6 +871,92 @@ pub struct LearningSnapshot {
     pub shadow_progress: Option<ShadowProgress>,
     pub last_review: Option<ReviewView>,
     pub efficiency: Efficiency,
+    /// Every lane's own learning: trades, next review, tuned values, its test, and what its gates cost (missed coins).
+    #[serde(default)]
+    pub lanes: Vec<LaneLearning>,
+    /// Patterns seen in every lane at once. Observations only: nothing is changed from them.
+    #[serde(default)]
+    pub cross_lane: Vec<NoteRow>,
+    #[serde(default)]
+    pub rules: RulesView,
+    /// obsidian:// link to Claude Trader/Memory.md (empty when no vault is connected).
+    #[serde(default)]
+    pub memory_url: String,
+}
+
+/// One tunable setting of one lane: the shipped value, what it runs on now, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TunedValue {
+    pub key: String,
+    pub label: String,
+    /// entry, exit or weight
+    pub kind: String,
+    pub default: f64,
+    pub value: f64,
+    pub lo: f64,
+    pub hi: f64,
+    pub reason: String,
+    pub evidence: Vec<String>,
+    pub change_id: i64,
+}
+
+/// What coins a lane turned down NEAR one of its gates did over the next 15 minutes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GateStat {
+    pub lane: String,
+    pub gate: String,
+    pub label: String,
+    pub n: u32,
+    /// Would have made money after costs with the lane's own exits (simulated on the recorded prices).
+    pub missed_winners: u32,
+    /// Would have lost money: the gate saved it.
+    pub dodged_losers: u32,
+    /// No price data afterwards.
+    pub unknown: u32,
+    pub mean_sim_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LaneLearning {
+    pub lane: String,
+    pub closed: u32,
+    pub wins: u32,
+    pub net_sol: f64,
+    pub review_every: u32,
+    pub next_review_in: u32,
+    pub reviews: u32,
+    pub last_review: Option<ReviewView>,
+    pub tuned: Vec<TunedValue>,
+    pub test: Option<ChangeRow>,
+    pub test_progress: Option<ShadowProgress>,
+    pub gates: Vec<GateStat>,
+    /// Near-miss coins still being followed (their 15 minutes are not over).
+    pub watching: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesRead {
+    pub hash: String,
+    pub read_ms: i64,
+    pub directives: Vec<rules::Directive>,
+    pub refused: Vec<rules::Refused>,
+    pub ignored: Vec<String>,
+    pub ignored_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesView {
+    pub vault_connected: bool,
+    /// Read from Rules.md and waiting for your one-click confirm. Nothing in it is used before that.
+    pub pending: Option<RulesRead>,
+    /// In use now.
+    pub applied: Option<RulesRead>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -661,6 +974,11 @@ pub enum Effect {
     SetMain(Box<Tuned>),
     /// Some = start or update the shadow lane with this tuning, None = stop it.
     SetShadow(Option<Box<Tuned>>),
+    /// The same for any other lane: its applied tuning, and its own test lane (`shadow_of(lane)`).
+    SetLane(String, Box<Tuned>),
+    SetLaneShadow(String, Option<Box<Tuned>>),
+    /// A lane on/off switch the user confirmed from Rules.md.
+    SetSwitch(String, bool),
     Log(String),
 }
 
@@ -671,8 +989,14 @@ pub fn init(db: &Db) {
              CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY AUTOINCREMENT, position_id INTEGER UNIQUE, lane TEXT, ts INTEGER, json TEXT);
              CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, trades INTEGER, json TEXT);
              CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, json TEXT);
-             CREATE TABLE IF NOT EXISTS learning_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, text TEXT, source_url TEXT, mint TEXT);",
+             CREATE TABLE IF NOT EXISTS learning_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, text TEXT, source_url TEXT, mint TEXT);
+             CREATE TABLE IF NOT EXISTS near_misses(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, lane TEXT, gate TEXT, mint TEXT, symbol TEXT, sim_pct REAL, peak_pct REAL, end_pct REAL, pct_at_5 REAL, points INTEGER, outcome TEXT);
+             CREATE INDEX IF NOT EXISTS near_misses_lane ON near_misses(lane, gate);",
         );
+        // older databases: reviews had no lane (they were all momentum)
+        if c.prepare("SELECT lane FROM reviews LIMIT 0").is_err() {
+            let _ = c.execute_batch("ALTER TABLE reviews ADD COLUMN lane TEXT DEFAULT 'momentum';");
+        }
     });
 }
 
@@ -714,18 +1038,35 @@ pub fn notes_all(db: &Db) -> Vec<(i64, String, String, String, String)> {
 pub struct Learner {
     db: Arc<Db>,
     hub: Option<Arc<Hub>>,
+    cfg: Config,
     baseline: Tuned,
     rules: ReviewRules,
     review_every: u32,
+    lane_every: u32,
     shadow_trades: u32,
     promotion_min_trades: u32,
     resamples: u32,
     enabled: bool,
     live: bool,
+    pending: std::sync::Mutex<Vec<PendingMiss>>,
 }
 
 pub const MAIN_LANE: &str = "momentum";
 pub const SHADOW_LANE: &str = "shadow";
+
+/// A coin a lane turned down near a gate, followed for `NEAR_WINDOW_MS`.
+#[derive(Debug, Clone)]
+pub struct PendingMiss {
+    pub lane: String,
+    pub gates: Vec<String>,
+    pub mint: String,
+    pub symbol: String,
+    pub ts: i64,
+    pub sim: SimState,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    pub checked_early: bool,
+}
 
 impl Learner {
     pub fn new(db: Arc<Db>, hub: Option<Arc<Hub>>, baseline_cfg: &Config) -> Learner {
@@ -733,19 +1074,47 @@ impl Learner {
         Learner {
             db,
             hub,
+            cfg: baseline_cfg.clone(),
             baseline: Tuned::from_config(baseline_cfg),
             rules: ReviewRules::from_config(baseline_cfg),
             review_every: baseline_cfg.learning.review_every_trades.max(1),
+            lane_every: baseline_cfg.learning.lane_review_every_trades.max(1),
             shadow_trades: baseline_cfg.learning.shadow_trades.max(1),
             promotion_min_trades: baseline_cfg.learning.promotion_min_trades,
             resamples: baseline_cfg.learning.bootstrap_resamples.max(200),
             enabled: baseline_cfg.learning.enabled,
             live: baseline_cfg.mode == Mode::Live,
+            pending: std::sync::Mutex::new(vec![]),
         }
     }
 
     pub fn baseline(&self) -> &Tuned {
         &self.baseline
+    }
+
+    pub fn lane_baseline(&self, lane: &str) -> Tuned {
+        if lane == MAIN_LANE {
+            self.baseline.clone()
+        } else {
+            lane_baseline(&self.cfg, lane)
+        }
+    }
+
+    /// Every lane that trades for real.
+    pub fn lanes(&self) -> Vec<String> {
+        real_lanes(&self.cfg)
+    }
+
+    fn every_for(&self, lane: &str) -> u32 {
+        if lane == MAIN_LANE { self.review_every } else { self.lane_every }
+    }
+
+    fn target_for(&self, lane: &str) -> u32 {
+        if lane == MAIN_LANE { self.shadow_trades } else { self.lane_every.max(self.promotion_min_trades).max(MIN_SAMPLE_FLOOR) }
+    }
+
+    fn review_key(lane: &str) -> String {
+        if lane == MAIN_LANE { "learn.last_review_count".into() } else { format!("learn.last_review_count:{lane}") }
     }
 
     // ---------------------------------------------------------------- storage helpers
@@ -775,11 +1144,7 @@ impl Learner {
     }
 
     fn changes(&self) -> Vec<ChangeRow> {
-        self.db.with_conn(|c| {
-            let Ok(mut st) = c.prepare("SELECT id,json FROM changes ORDER BY id") else { return vec![] };
-            let rows: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default();
-            rows.into_iter().filter_map(|(id, j)| serde_json::from_str::<ChangeRow>(&j).ok().map(|mut r| { r.id = id; r })).collect()
-        })
+        changes_all(&self.db)
     }
 
     fn save_change(&self, ch: &ChangeRow) -> i64 {
@@ -801,40 +1166,101 @@ impl Learner {
         });
     }
 
-    fn notes(&self, limit: u32) -> Vec<NoteRow> {
+    fn notes_of(&self, kind: Option<&str>, limit: u32) -> Vec<NoteRow> {
         self.db.with_conn(|c| {
-            let Ok(mut st) = c.prepare("SELECT id,ts,kind,text,source_url FROM learning_notes ORDER BY id DESC LIMIT ?") else { return vec![] };
-            st.query_map(params![limit], |r| Ok(NoteRow { id: r.get(0)?, ts: r.get(1)?, kind: r.get(2)?, text: r.get(3)?, source_url: r.get::<_, Option<String>>(4)?.unwrap_or_default() })).map(|it| it.flatten().collect()).unwrap_or_default()
+            let map = |r: &rusqlite::Row| Ok(NoteRow { id: r.get(0)?, ts: r.get(1)?, kind: r.get(2)?, text: r.get(3)?, source_url: r.get::<_, Option<String>>(4)?.unwrap_or_default() });
+            match kind {
+                Some(k) => {
+                    let Ok(mut st) = c.prepare("SELECT id,ts,kind,text,source_url FROM learning_notes WHERE kind=? ORDER BY id DESC LIMIT ?") else { return vec![] };
+                    st.query_map(params![k, limit], map).map(|it| it.flatten().collect()).unwrap_or_default()
+                }
+                None => {
+                    let Ok(mut st) = c.prepare("SELECT id,ts,kind,text,source_url FROM learning_notes WHERE kind!='cross-lane' ORDER BY id DESC LIMIT ?") else { return vec![] };
+                    st.query_map(params![limit], map).map(|it| it.flatten().collect()).unwrap_or_default()
+                }
+            }
         })
+    }
+
+    fn notes(&self, limit: u32) -> Vec<NoteRow> {
+        self.notes_of(None, limit)
     }
 
     fn kv_u32(&self, k: &str) -> u32 {
         self.db.kv_get(k).and_then(|v| v.parse().ok()).unwrap_or(0)
     }
 
-    /// The tuning that applied changes add up to.
+    /// The tuning that applied changes add up to, for one lane.
+    pub fn current_lane(&self, lane: &str) -> Tuned {
+        let applied: Vec<(String, f64)> = self.changes().into_iter().filter(|c| c.status == "applied" && c.lane == lane).map(|c| (c.key, c.after)).collect();
+        if lane == MAIN_LANE {
+            tuned_from(&self.baseline, &applied)
+        } else {
+            lane_tuned_from(&self.cfg, lane, &self.lane_baseline(lane), &applied)
+        }
+    }
+
+    /// The momentum lane's tuning (kept for the callers that only know the main lane).
     pub fn current_main(&self) -> Tuned {
-        let applied: Vec<(String, f64)> = self.changes().into_iter().filter(|c| c.status == "applied").map(|c| (c.key, c.after)).collect();
-        tuned_from(&self.baseline, &applied)
+        self.current_lane(MAIN_LANE)
     }
 
-    fn active_shadow(&self) -> Option<ChangeRow> {
-        self.changes().into_iter().rev().find(|c| c.status == "shadow")
+    fn active_test(&self, lane: &str) -> Option<ChangeRow> {
+        self.changes().into_iter().rev().find(|c| c.status == "shadow" && c.lane == lane)
     }
 
-    pub fn shadow_tuned(&self) -> Option<Tuned> {
-        let ch = self.active_shadow()?;
-        let cur = self.current_main();
-        let v = check_proposal(&self.baseline, &cur, &ch.key, ch.after).ok()?;
+    fn check(&self, lane: &str, cur: &Tuned, key: &str, v: f64) -> Result<f64, String> {
+        if lane == MAIN_LANE {
+            check_proposal(&self.baseline, cur, key, v)
+        } else {
+            check_lane_proposal(&self.cfg, lane, &self.lane_baseline(lane), cur, key, v)
+        }
+    }
+
+    fn param_for(&self, lane: &str, key: &str) -> Option<&'static Param> {
+        if lane == MAIN_LANE { param(key) } else { lane_param(&self.cfg, lane, key) }
+    }
+
+    /// What the lane's test lane runs on while a test is on.
+    pub fn shadow_tuned_for(&self, lane: &str) -> Option<Tuned> {
+        let ch = self.active_test(lane)?;
+        let cur = self.current_lane(lane);
+        let v = self.check(lane, &cur, &ch.key, ch.after).ok()?;
         let mut t = cur;
-        (param(&ch.key)?.set)(&mut t, v);
+        (self.param_for(lane, &ch.key)?.set)(&mut t, v);
         Some(t)
     }
 
-    /// On start: put the applied tuning and any running shadow test back on the lanes.
+    pub fn shadow_tuned(&self) -> Option<Tuned> {
+        self.shadow_tuned_for(MAIN_LANE)
+    }
+
+    /// True when the lane's running test changes an exit only: then the test lane copies every entry of the lane (same coins,
+    /// different exits). An entry-gate test lets the test lane pick its own coins instead.
+    pub fn test_is_exit_only(&self, lane: &str) -> bool {
+        self.active_test(lane).and_then(|ch| self.param_for(lane, &ch.key)).map(|p| p.kind == Kind::Exit).unwrap_or(false)
+    }
+
+    fn set_lane_fx(&self, lane: &str) -> Effect {
+        if lane == MAIN_LANE { Effect::SetMain(Box::new(self.current_main())) } else { Effect::SetLane(lane.to_string(), Box::new(self.current_lane(lane))) }
+    }
+
+    fn set_shadow_fx(&self, lane: &str) -> Effect {
+        let t = self.shadow_tuned_for(lane).map(Box::new);
+        if lane == MAIN_LANE { Effect::SetShadow(t) } else { Effect::SetLaneShadow(lane.to_string(), t) }
+    }
+
+    fn stop_shadow_fx(lane: &str) -> Effect {
+        if lane == MAIN_LANE { Effect::SetShadow(None) } else { Effect::SetLaneShadow(lane.to_string(), None) }
+    }
+
+    /// On start: put every lane's applied tuning and any running test back on the lanes.
     pub fn restore(&self) -> Vec<Effect> {
-        let mut fx = vec![Effect::SetMain(Box::new(self.current_main()))];
-        fx.push(Effect::SetShadow(self.shadow_tuned().map(Box::new)));
+        let mut fx = vec![];
+        for lane in self.lanes() {
+            fx.push(self.set_lane_fx(&lane));
+            fx.push(self.set_shadow_fx(&lane));
+        }
         fx
     }
 
@@ -847,7 +1273,8 @@ impl Learner {
             return fx;
         }
         let now = pos.exit_ms.unwrap_or(pos.entry_ms);
-        if pos.lane != SHADOW_LANE {
+        let lane = if is_shadow(&pos.lane) { lane_of_shadow(&pos.lane).unwrap_or_default() } else { pos.lane.clone() };
+        if !is_shadow(&pos.lane) {
             let f = self.features_of(pos.id).unwrap_or_default();
             let hist = self.journal_rows(Some(&pos.lane));
             let no = hist.len() as u32 + 1;
@@ -857,131 +1284,336 @@ impl Learner {
                 let _ = c.execute("INSERT OR IGNORE INTO journal(position_id,lane,ts,json) VALUES(?,?,?,?)", params![pos.id, pos.lane, row.ts, json]);
             });
         }
-        if pos.lane == MAIN_LANE || pos.lane == SHADOW_LANE {
-            fx.extend(self.conclude_shadow_if_ready(now));
+        if !lane.is_empty() {
+            fx.extend(self.conclude_test_if_ready(&lane, now));
+            if !is_shadow(&pos.lane) {
+                fx.extend(self.review_if_due(&lane, now));
+            }
         }
-        if pos.lane == MAIN_LANE {
-            fx.extend(self.review_if_due(now));
-        }
+        self.save_memory(now);
         self.emit(now);
         fx
     }
 
-    fn main_closed_count(&self) -> u32 {
-        self.journal_rows(Some(MAIN_LANE)).len() as u32
+    fn closed_count(&self, lane: &str) -> u32 {
+        self.db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM journal WHERE lane=?", params![lane], |r| r.get(0)).unwrap_or(0))
     }
 
-    fn review_if_due(&self, now: i64) -> Vec<Effect> {
-        let n = self.main_closed_count();
-        let last = self.kv_u32("learn.last_review_count");
-        if n < last + self.review_every {
+    fn save_review(&self, lane: &str, now: i64, n: u32, res: &ReviewResult) {
+        let json = serde_json::to_string(res).unwrap_or_default();
+        self.db.with_conn(|c| {
+            let _ = c.execute("INSERT INTO reviews(ts,trades,json,lane) VALUES(?,?,?,?)", params![now, n, json, lane]);
+        });
+    }
+
+    /// A lane's review, every N closed trades of THAT lane (momentum: `reviewEveryTrades`, the others: `laneReviewEveryTrades`).
+    fn review_if_due(&self, lane: &str, now: i64) -> Vec<Effect> {
+        let n = self.closed_count(lane);
+        let key = Self::review_key(lane);
+        let last = self.kv_u32(&key);
+        if n < last + self.every_for(lane) {
             return vec![];
         }
-        self.db.kv_set("learn.last_review_count", &n.to_string());
-        let rows = self.journal_rows(Some(MAIN_LANE));
-        let cur = self.current_main();
-        let mut res = review(&rows, &self.baseline, &cur, self.rules);
-        let busy = self.changes().iter().any(|c| c.status == "shadow" || c.status == "awaiting-approval");
+        self.db.kv_set(&key, &n.to_string());
+        let rows = self.journal_rows(Some(lane));
+        let cur = self.current_lane(lane);
+        let mut res = if lane == MAIN_LANE {
+            review(&rows, &self.baseline, &cur, self.rules)
+        } else {
+            review_lane(&self.cfg, lane, &rows, &self.lane_baseline(lane), &cur, self.rules, &self.gate_stats(lane))
+        };
+        let busy = self.changes().iter().any(|c| c.lane == lane && (c.status == "shadow" || c.status == "awaiting-approval"));
         let mut fx = vec![];
         if let Some(p) = res.proposal.clone() {
             if busy {
-                res.notes.push("A change is already being tested or waiting for approval, so this proposal was not started.".into());
+                res.notes.push("A change for this lane is already being tested or waiting for approval, so this proposal was not started.".into());
                 res.proposal = None;
-            } else if let Ok(after) = check_proposal(&self.baseline, &cur, &p.key, p.after) {
-                let ch = ChangeRow { id: 0, ts: now, key: p.key.clone(), label: p.label.clone(), before: p.before, after, status: "shadow".into(), why: p.why.clone(), evidence: p.evidence.clone(), result: String::new(), start_ms: now, main_start: n, target: self.shadow_trades, done_ms: 0 };
-                let mut ch2 = ch.clone();
-                ch2.id = self.save_change(&ch);
-                fx.push(Effect::Log(format!("LEARNING review done on {n} trades. Testing {} {} -> {} in the shadow lane for the next {} trades.", p.key, trim(p.before), trim(after), self.shadow_trades)));
-                fx.push(Effect::SetShadow(self.shadow_tuned().map(Box::new)));
+            } else if let Ok(after) = self.check(lane, &cur, &p.key, p.after) {
+                let target = self.target_for(lane);
+                let ch = ChangeRow { id: 0, ts: now, lane: lane.to_string(), key: p.key.clone(), label: p.label.clone(), before: p.before, after, status: "shadow".into(), why: p.why.clone(), evidence: p.evidence.clone(), result: String::new(), start_ms: now, main_start: n, target, done_ms: 0 };
+                self.save_change(&ch);
+                fx.push(Effect::Log(format!("LEARNING [{lane}] review done on {n} trades. Testing {} {} -> {} in its test lane for the next {target} trades.", p.key, trim(p.before), trim(after))));
+                fx.push(self.set_shadow_fx(lane));
             } else {
                 res.proposal = None;
                 res.notes.push("The proposed change was refused by the safety limits.".into());
             }
         }
-        let json = serde_json::to_string(&res).unwrap_or_default();
-        self.db.with_conn(|c| {
-            let _ = c.execute("INSERT INTO reviews(ts,trades,json) VALUES(?,?,?)", params![now, n, json]);
-        });
-        fx.push(Effect::Log(format!("LEARNING review: {} pattern(s) found in {n} trades, proposal: {}", res.findings.len(), res.proposal.as_ref().map(|p| format!("{} {} -> {}", p.key, trim(p.before), trim(p.after))).unwrap_or_else(|| "none".into()))));
+        self.save_review(lane, now, n, &res);
+        fx.push(Effect::Log(format!("LEARNING [{lane}] review: {} pattern(s) found in {n} trades, proposal: {}", res.findings.len(), res.proposal.as_ref().map(|p| format!("{} {} -> {}", p.key, trim(p.before), trim(p.after))).unwrap_or_else(|| "none".into()))));
+        self.cross_lane_notes(now);
+        // the user's Rules.md is read on every review (it is only shown; nothing is used before the one-click confirm)
+        self.read_rules(now);
         fx
     }
 
-    fn arms_since(&self, ch: &ChangeRow) -> (ArmStat, ArmStat) {
-        let pn = |lane: &str| -> Vec<f64> { self.db.load_closed(lane, false).into_iter().filter(|p| p.exit_ms.unwrap_or(0) >= ch.start_ms && p.entry_ms >= ch.start_ms).map(|p| p.pnl_sol).collect() };
-        (arm_stat(&pn(MAIN_LANE)), arm_stat(&pn(SHADOW_LANE)))
+    fn arms_since(&self, lane: &str, ch: &ChangeRow) -> (ArmStat, ArmStat) {
+        let pn = |l: &str| -> Vec<f64> { self.db.load_closed(l, false).into_iter().filter(|p| p.exit_ms.unwrap_or(0) >= ch.start_ms && p.entry_ms >= ch.start_ms).map(|p| p.pnl_sol).collect() };
+        (arm_stat(&pn(lane)), arm_stat(&pn(&shadow_of(lane))))
     }
 
-    /// Per-trade returns (net P/L divided by the trade size) of the main and the shadow lane since the test started.
-    fn returns_since(&self, ch: &ChangeRow) -> (Vec<f64>, Vec<f64>) {
-        let rt = |lane: &str| -> Vec<f64> { self.db.load_closed(lane, false).into_iter().filter(|p| p.exit_ms.unwrap_or(0) >= ch.start_ms && p.entry_ms >= ch.start_ms && p.size_sol > 0.0).map(|p| p.pnl_sol / p.size_sol).collect() };
-        (rt(MAIN_LANE), rt(SHADOW_LANE))
+    /// Per-trade returns (net P/L divided by the trade size) of the lane and its test lane since the test started.
+    fn returns_since(&self, lane: &str, ch: &ChangeRow) -> (Vec<f64>, Vec<f64>) {
+        let rt = |l: &str| -> Vec<f64> { self.db.load_closed(l, false).into_iter().filter(|p| p.exit_ms.unwrap_or(0) >= ch.start_ms && p.entry_ms >= ch.start_ms && p.size_sol > 0.0).map(|p| p.pnl_sol / p.size_sol).collect() };
+        (rt(lane), rt(&shadow_of(lane)))
     }
 
-    fn conclude_shadow_if_ready(&self, now: i64) -> Vec<Effect> {
-        let Some(mut ch) = self.active_shadow() else { return vec![] };
-        let (main, shadow) = self.arms_since(&ch);
-        if main.trades < ch.target {
+    /// The shared test scheduler: one test at a time per lane, concluded with the same bootstrap promotion rule for every lane.
+    /// Momentum ends its test after `shadowTrades` main-lane trades. The other lanes end it once the test lane has `target` trades,
+    /// or after three times that many lane trades (a gate test can trade less than the lane).
+    fn conclude_test_if_ready(&self, lane: &str, now: i64) -> Vec<Effect> {
+        let Some(mut ch) = self.active_test(lane) else { return vec![] };
+        let (main, shadow) = self.arms_since(lane, &ch);
+        let ready = if lane == MAIN_LANE { main.trades >= ch.target } else { shadow.trades >= ch.target || main.trades >= ch.target * 3 };
+        if !ready {
             return vec![];
         }
-        let _ = shadow;
-        let (main_r, shadow_r) = self.returns_since(&ch);
+        let (main_r, shadow_r) = self.returns_since(lane, &ch);
         let (beats, text) = promotion_verdict(&main_r, &shadow_r, self.promotion_min_trades, self.resamples);
         ch.result = text;
         ch.done_ms = now;
-        let mut fx = vec![Effect::SetShadow(None)];
+        let mut fx = vec![Self::stop_shadow_fx(lane)];
         if beats && self.live {
             ch.status = "awaiting-approval".into();
-            fx.push(Effect::Log(format!("LEARNING test of {} won. Live mode: waiting for your approval.", ch.key)));
+            fx.push(Effect::Log(format!("LEARNING [{lane}] test of {} won. Live mode: waiting for your approval.", ch.key)));
         } else if beats {
             ch.status = "applied".into();
             self.save_change(&ch);
-            fx.push(Effect::SetMain(Box::new(self.current_main())));
-            fx.push(Effect::Log(format!("LEARNING applied {} {} -> {}. {}", ch.key, trim(ch.before), trim(ch.after), ch.result)));
+            fx.push(self.set_lane_fx(lane));
+            fx.push(Effect::Log(format!("LEARNING [{lane}] applied {} {} -> {}. {}", ch.key, trim(ch.before), trim(ch.after), ch.result)));
             return fx;
         } else {
             ch.status = "rejected".into();
-            fx.push(Effect::Log(format!("LEARNING dropped {} {} -> {}. {}", ch.key, trim(ch.before), trim(ch.after), ch.result)));
+            fx.push(Effect::Log(format!("LEARNING [{lane}] dropped {} {} -> {}. {}", ch.key, trim(ch.before), trim(ch.after), ch.result)));
         }
         self.save_change(&ch);
         fx
     }
 
-    // ---------------------------------------------------------------- commands (undo, approve)
+    // ---------------------------------------------------------------- cross-lane lessons (observations only)
+
+    fn cross_lane_notes(&self, now: i64) {
+        let rows: Vec<JournalRow> = self.journal_rows(None).into_iter().filter(|r| !is_shadow(&r.lane)).collect();
+        for (key, text) in cross_lane(&rows, (self.rules.min_sample / 2).max(5)) {
+            let k = format!("cross:{key}");
+            if self.db.kv_get(&k).as_deref() != Some(text.as_str()) {
+                self.db.kv_set(&k, &text);
+                self.add_note(now, "cross-lane", &text, "", "");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- coins it did NOT buy
+
+    /// Which of a lane's entry gates, loosened as far as the 20% limit allows (one at a time), would have let this coin in.
+    /// `passes` runs the lane's real rules with a tuning. Scam Shield is never part of this: only the lane's own gates.
+    pub fn near_miss_gates(&self, lane: &str, passes: &dyn Fn(&Tuned) -> bool) -> Vec<String> {
+        let cur = self.current_lane(lane);
+        let base = self.lane_baseline(lane);
+        let mut out = vec![];
+        for p in lane_params(&self.cfg, lane) {
+            if !matches!(p.kind, Kind::Entry(_)) {
+                continue;
+            }
+            let Some(v) = loosened(&self.cfg, lane, &base, &cur, p.key) else { continue };
+            let mut t = cur.clone();
+            (p.set)(&mut t, v);
+            if passes(&t) {
+                out.push(p.key.to_string());
+            }
+        }
+        out
+    }
+
+    /// Start following a coin the lane turned down near a gate (at most `MAX_PENDING`, oldest dropped first).
+    pub fn record_near_miss(&self, lane: &str, gates: Vec<String>, mint: &str, symbol: &str, ts: i64, price: f64) {
+        if gates.is_empty() || price <= 0.0 || !self.enabled {
+            return;
+        }
+        let (trail_pct, stop_pct) = sim_exits(&self.current_lane(lane));
+        let mut g = self.pending.lock().unwrap();
+        if g.iter().any(|p| p.lane == lane && p.mint == mint) {
+            return;
+        }
+        if g.len() >= MAX_PENDING {
+            g.remove(0);
+        }
+        g.push(PendingMiss { lane: lane.into(), gates, mint: mint.into(), symbol: symbol.into(), ts, sim: SimState::new(price, ts), trail_pct, stop_pct, checked_early: false });
+    }
+
+    /// Feed the prices seen since the last call into every followed coin; a coin whose 15 minutes are over is written down.
+    /// `prices(mint)` gives (ms, price) points, oldest first (the lifecycle data or the recorded trades).
+    pub fn resolve_near_misses(&self, now: i64, prices: &dyn Fn(&str) -> Vec<(i64, f64)>) -> u32 {
+        let mut done = vec![];
+        {
+            let mut g = self.pending.lock().unwrap();
+            for p in g.iter_mut() {
+                let until = p.ts + NEAR_WINDOW_MS;
+                // looked at twice: after 5 minutes and when the 15 are over (the trade store keeps each coin's recent trades)
+                let due = (now >= p.ts + NEAR_EARLY_MS && !p.checked_early) || now >= until;
+                if !due {
+                    continue;
+                }
+                p.checked_early = true;
+                for (ms, px) in prices(&p.mint) {
+                    if ms > p.sim.last_ms && ms <= until.min(now) {
+                        p.sim.step(ms, px, p.trail_pct, p.stop_pct, p.ts);
+                    }
+                }
+            }
+            let (finished, keep): (Vec<PendingMiss>, Vec<PendingMiss>) = g.drain(..).partition(|p| now >= p.ts + NEAR_WINDOW_MS);
+            *g = keep;
+            done.extend(finished);
+        }
+        for p in &done {
+            let (outcome, sim) = p.sim.outcome();
+            self.db.with_conn(|c| {
+                for gate in &p.gates {
+                    let _ = c.execute(
+                        "INSERT INTO near_misses(ts,lane,gate,mint,symbol,sim_pct,peak_pct,end_pct,pct_at_5,points,outcome) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        params![p.ts, p.lane, gate, p.mint, p.symbol, sim, p.sim.max_pct, p.sim.last_pct, p.sim.pct_at_5, p.sim.points, outcome],
+                    );
+                }
+            });
+        }
+        done.len() as u32
+    }
+
+    pub fn watching(&self, lane: &str) -> u32 {
+        self.pending.lock().unwrap().iter().filter(|p| p.lane == lane).count() as u32
+    }
+
+    /// Missed winners and dodged losers per gate of a lane.
+    pub fn gate_stats(&self, lane: &str) -> Vec<GateStat> {
+        let rows: Vec<(String, u32, u32, u32, u32, f64)> = self.db.with_conn(|c| {
+            let Ok(mut st) = c.prepare("SELECT gate, COUNT(*), SUM(outcome='missed-winner'), SUM(outcome='dodged-loser'), SUM(outcome='unknown'), COALESCE(AVG(CASE WHEN outcome!='unknown' THEN sim_pct END),0) FROM near_misses WHERE lane=? GROUP BY gate ORDER BY gate") else { return vec![] };
+            st.query_map(params![lane], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<u32>>(2)?.unwrap_or(0), r.get::<_, Option<u32>>(3)?.unwrap_or(0), r.get::<_, Option<u32>>(4)?.unwrap_or(0), r.get::<_, Option<f64>>(5)?.unwrap_or(0.0)))).map(|it| it.flatten().collect()).unwrap_or_default()
+        });
+        rows.into_iter()
+            .map(|(gate, n, w, l, u, m)| GateStat { lane: lane.into(), label: self.param_for(lane, &gate).map(|p| p.label.to_string()).unwrap_or_else(|| gate.clone()), gate, n, missed_winners: w, dodged_losers: l, unknown: u, mean_sim_pct: m })
+            .collect()
+    }
+
+    // ---------------------------------------------------------------- the user's Rules.md (shown, then used only after a confirm)
+
+    /// Read `Claude Trader/Rules.md` from the vault (if there is one) and keep what it understood as PENDING.
+    pub fn read_rules(&self, now: i64) -> String {
+        let text = match crate::vault::read_rules(&self.db) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                self.db.kv_del("rules.pending");
+                return "No Rules.md in the Claude Trader folder of your vault.".into();
+            }
+            Err(e) => return e,
+        };
+        let parsed = rules::parse(&text, &self.lanes());
+        let hash = rules::hash(&text);
+        let applied = self.rules_applied();
+        if applied.as_ref().map(|a| a.hash == hash).unwrap_or(false) || self.db.kv_get("rules.dismissed").as_deref() == Some(hash.as_str()) {
+            self.db.kv_del("rules.pending");
+            return "Rules.md has not changed since you last confirmed or dismissed it.".into();
+        }
+        let ignored_count = parsed.ignored.len() as u32;
+        let read = RulesRead { hash, read_ms: now, directives: parsed.directives, refused: parsed.refused, ignored: parsed.ignored.into_iter().take(10).collect(), ignored_count };
+        let msg = format!("Read Rules.md: {} rule(s) understood, {} refused, {} line(s) ignored. Nothing is used until you confirm.", read.directives.len(), read.refused.len(), ignored_count);
+        self.db.kv_set("rules.pending", &serde_json::to_string(&read).unwrap_or_default());
+        msg
+    }
+
+    fn rules_pending(&self) -> Option<RulesRead> {
+        self.db.kv_get("rules.pending").and_then(|j| serde_json::from_str(&j).ok())
+    }
+
+    fn rules_applied(&self) -> Option<RulesRead> {
+        self.db.kv_get("rules.applied").and_then(|j| serde_json::from_str(&j).ok())
+    }
+
+    /// A confirmed "never trade coins with ..." rule that blocks this coin, as a plain reason.
+    pub fn user_rule_block(&self, f: &EntryFeatures) -> Option<String> {
+        rules::blocks(&self.rules_applied()?.directives, f)
+    }
+
+    fn rules_command(&self, verb: &str, arg: &str, now: i64) -> (String, Vec<Effect>) {
+        match verb {
+            "rules-read" => (self.read_rules(now), vec![]),
+            "rules-apply" => {
+                let Some(p) = self.rules_pending() else { return ("Nothing is waiting to be confirmed.".into(), vec![]) };
+                if p.hash != arg {
+                    return ("Rules.md changed since it was shown. Read it again and check what it understood.".into(), vec![]);
+                }
+                let mut fx = vec![];
+                for d in &p.directives {
+                    if let rules::Directive::Lane { lane, on } = d {
+                        fx.push(Effect::SetSwitch(lane.clone(), *on));
+                    }
+                }
+                let n = p.directives.len();
+                self.db.kv_set("rules.applied", &serde_json::to_string(&p).unwrap_or_default());
+                self.db.kv_del("rules.pending");
+                let text = format!("You confirmed {n} rule(s) from Rules.md: {}", p.directives.iter().map(|d| d.text()).collect::<Vec<_>>().join("; "));
+                self.add_note(now, "rules", &text, "", "");
+                fx.push(Effect::Log(format!("LEARNING {text}")));
+                (format!("Done. {n} rule(s) from Rules.md are in use."), fx)
+            }
+            "rules-dismiss" => {
+                if let Some(p) = self.rules_pending() {
+                    self.db.kv_set("rules.dismissed", &p.hash);
+                }
+                self.db.kv_del("rules.pending");
+                ("Dismissed. Nothing was changed.".into(), vec![])
+            }
+            "rules-clear" => {
+                self.db.kv_del("rules.applied");
+                self.db.kv_del("rules.dismissed");
+                ("Your Rules.md filters are no longer used. Lane switches stay as they are.".into(), vec![])
+            }
+            _ => ("Unknown rules command.".into(), vec![]),
+        }
+    }
+
+    // ---------------------------------------------------------------- commands (undo, approve, rules)
 
     pub fn command(&self, cmd: &str) -> (String, Vec<Effect>) {
         let now = crate::rpc::now_ms();
-        let (verb, id) = match cmd.split_once(':') {
-            Some((v, i)) => (v, i.parse::<i64>().unwrap_or(0)),
-            None => (cmd, 0),
-        };
+        let (verb, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+        if verb.starts_with("rules-") {
+            let out = self.rules_command(verb, arg, now);
+            self.save_memory(now);
+            self.emit(now);
+            return out;
+        }
+        let id = arg.parse::<i64>().unwrap_or(0);
         let Some(mut ch) = self.changes().into_iter().find(|c| c.id == id) else { return ("No such change.".into(), vec![]) };
-        match (verb, ch.status.as_str()) {
+        let lane = ch.lane.clone();
+        let out = match (verb, ch.status.as_str()) {
             ("undo-change", "applied") => {
                 ch.status = "undone".into();
                 ch.done_ms = now;
                 self.save_change(&ch);
-                let fx = vec![Effect::SetMain(Box::new(self.current_main())), Effect::Log(format!("LEARNING undid {} (back to {})", ch.key, trim(ch.before)))];
-                self.emit(now);
+                let fx = vec![self.set_lane_fx(&lane), Effect::Log(format!("LEARNING [{lane}] undid {} (back to {})", ch.key, trim(ch.before)))];
                 (format!("Undone. {} is back to {}.", ch.label, trim(ch.before)), fx)
             }
             ("approve-change", "awaiting-approval") => {
                 ch.status = "applied".into();
                 ch.done_ms = now;
                 self.save_change(&ch);
-                let fx = vec![Effect::SetMain(Box::new(self.current_main())), Effect::Log(format!("LEARNING you approved {} {} -> {}", ch.key, trim(ch.before), trim(ch.after)))];
-                self.emit(now);
+                let fx = vec![self.set_lane_fx(&lane), Effect::Log(format!("LEARNING [{lane}] you approved {} {} -> {}", ch.key, trim(ch.before), trim(ch.after)))];
                 (format!("Approved. {} is now {}.", ch.label, trim(ch.after)), fx)
             }
             ("undo-change", "awaiting-approval") | ("undo-change", "shadow") => {
                 ch.status = "rejected".into();
                 ch.done_ms = now;
+                if ch.result.is_empty() {
+                    ch.result = "You stopped it.".into();
+                }
                 self.save_change(&ch);
-                let fx = vec![Effect::SetShadow(None)];
-                self.emit(now);
-                ("Dropped. Nothing was changed.".into(), fx)
+                ("Dropped. Nothing was changed.".into(), vec![Self::stop_shadow_fx(&lane)])
             }
-            _ => (format!("That change is {}, so this does nothing.", ch.status), vec![]),
-        }
+            _ => return (format!("That change is {}, so this does nothing.", ch.status), vec![]),
+        };
+        self.save_memory(now);
+        self.emit(now);
+        out
     }
 
     // ---------------------------------------------------------------- efficiency
@@ -989,7 +1621,8 @@ impl Learner {
     fn efficiency(&self) -> Efficiency {
         let mut e = Efficiency::default();
         let mut delays = vec![];
-        for r in self.journal_rows(None) {
+        let rows = self.journal_rows(None);
+        for r in &rows {
             if r.fill_seconds > 0.0 {
                 delays.push(r.fill_seconds);
             }
@@ -1001,47 +1634,155 @@ impl Learner {
         e.fills = delays.len() as u32;
         e.avg_pick_to_fill_s = if delays.is_empty() { 0.0 } else { delays.iter().sum::<f64>() / delays.len() as f64 };
         let (fb, fc): (u32, f64) = self.db.with_conn(|c| c.query_row("SELECT COUNT(*), COALESCE(SUM(failed_sol),0) FROM positions WHERE kind='failed-buy'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or((0, 0.0)));
-        let sells: f64 = self.db.with_conn(|c| c.query_row("SELECT COALESCE(SUM(failed_sol),0) FROM positions WHERE kind='trade' AND lane!='shadow'", [], |r| r.get(0)).unwrap_or(0.0));
+        let sells: f64 = self.db.with_conn(|c| c.query_row("SELECT COALESCE(SUM(failed_sol),0) FROM positions WHERE kind='trade' AND lane!='shadow' AND lane NOT LIKE 'shadow-%'", [], |r| r.get(0)).unwrap_or(0.0));
         e.failed_buys = fb;
         e.failed_tx_cost_sol = fc + sells;
         // fee share only over winning trades, so it compares fees with the gross profit they came out of
-        let win_fees: f64 = self.journal_rows(None).iter().filter(|r| r.pnl_sol > 0.0).map(|r| r.fees_sol).sum();
+        let win_fees: f64 = rows.iter().filter(|r| r.pnl_sol > 0.0).map(|r| r.fees_sol).sum();
         e.fee_share_pct = if e.gross_profit_sol > 0.0 { Some(win_fees / e.gross_profit_sol * 100.0) } else { None };
         e.missed = self.db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM learning_notes WHERE kind='missed'", [], |r| r.get(0)).unwrap_or(0));
         e.notes = self.notes(6);
         e
     }
 
+    // ---------------------------------------------------------------- per lane, for the dashboard and Memory.md
+
+    fn last_review_of(&self, lane: &str) -> (u32, Option<ReviewView>) {
+        let n: u32 = self.db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM reviews WHERE COALESCE(lane,'momentum')=?", params![lane], |r| r.get(0)).unwrap_or(0));
+        let last = self
+            .db
+            .with_conn(|c| c.query_row("SELECT ts,trades,json FROM reviews WHERE COALESCE(lane,'momentum')=? ORDER BY id DESC LIMIT 1", params![lane], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?))).optional().ok().flatten())
+            .and_then(|(ts, trades, j)| serde_json::from_str::<ReviewResult>(&j).ok().map(|result| ReviewView { lane: lane.to_string(), ts, trades_reviewed: trades, result }));
+        (n, last)
+    }
+
+    fn tuned_values(&self, lane: &str, changes: &[ChangeRow]) -> Vec<TunedValue> {
+        let base = self.lane_baseline(lane);
+        let cur = self.current_lane(lane);
+        let params = if lane == MAIN_LANE { PARAMS } else { lane_params(&self.cfg, lane) };
+        params
+            .iter()
+            .map(|p| {
+                let (lo, hi) = bounds_of(p, &base);
+                let last = changes.iter().rev().find(|c| c.lane == lane && c.key == p.key && c.status == "applied");
+                TunedValue {
+                    key: p.key.into(),
+                    label: p.label.into(),
+                    kind: match p.kind { Kind::Entry(_) => "entry", Kind::Exit => "exit", Kind::Weight => "weight" }.into(),
+                    default: (p.get)(&base),
+                    value: (p.get)(&cur),
+                    lo,
+                    hi,
+                    reason: last.map(|c| c.why.clone()).unwrap_or_default(),
+                    evidence: last.map(|c| { let mut v = c.evidence.clone(); if !c.result.is_empty() { v.push(format!("Test result: {}", c.result)); } v }).unwrap_or_default(),
+                    change_id: last.map(|c| c.id).unwrap_or(0),
+                }
+            })
+            .collect()
+    }
+
+    pub fn lane_learning(&self, lane: &str, changes: &[ChangeRow]) -> LaneLearning {
+        let rows = self.journal_rows(Some(lane));
+        let n = rows.len() as u32;
+        let every = self.every_for(lane);
+        let last = self.kv_u32(&Self::review_key(lane));
+        let (reviews, last_review) = self.last_review_of(lane);
+        let test = self.active_test(lane);
+        let test_progress = test.as_ref().map(|ch| {
+            let (m, s) = self.arms_since(lane, ch);
+            let done = if lane == MAIN_LANE { m.trades } else { s.trades };
+            ShadowProgress { main_done: done.min(ch.target), target: ch.target, shadow: s, main: m }
+        });
+        LaneLearning {
+            lane: lane.into(),
+            closed: n,
+            wins: rows.iter().filter(|r| r.pnl_sol > 0.0).count() as u32,
+            net_sol: rows.iter().map(|r| r.pnl_sol).sum(),
+            review_every: every,
+            next_review_in: (last + every).saturating_sub(n),
+            reviews,
+            last_review,
+            tuned: self.tuned_values(lane, changes),
+            test,
+            test_progress,
+            gates: self.gate_stats(lane),
+            watching: self.watching(lane),
+        }
+    }
+
+    fn rules_view(&self) -> RulesView {
+        RulesView { vault_connected: crate::vault::VaultSettings::load(&self.db).connected(), pending: self.rules_pending(), applied: self.rules_applied(), message: String::new() }
+    }
+
+    /// Everything Memory.md says, from the database (the vault is only a mirror).
+    pub fn memory_data(&self, now: i64) -> MemoryData {
+        let changes = self.changes();
+        let lanes: Vec<LaneLearning> = self.lanes().iter().map(|l| self.lane_learning(l, &changes)).collect();
+        let rows: Vec<JournalRow> = self.journal_rows(None).into_iter().filter(|r| !is_shadow(&r.lane)).collect();
+        let (best, worst) = best_and_worst(&rows, 5, 3);
+        let rejected: Vec<ChangeRow> = changes.iter().filter(|c| c.status == "rejected" || c.status == "undone").cloned().collect();
+        let mut open = vec![];
+        for l in &lanes {
+            if let (Some(t), Some(p)) = (&l.test, &l.test_progress) {
+                open.push(format!("{}: is {} {} better than {}? Testing, {} of {} test trades so far.", l.lane, t.label.to_lowercase(), trim(t.after), trim(t.before), p.main_done, p.target));
+            }
+            for g in &l.gates {
+                let judged = g.missed_winners + g.dodged_losers;
+                if judged > 0 && judged < self.rules.min_sample {
+                    open.push(format!("{}: does the gate \"{}\" cost money? {} near-miss coin(s) so far ({} missed winners, {} dodged losers); {} are needed before a review may act on it.", l.lane, g.label, judged, g.missed_winners, g.dodged_losers, self.rules.min_sample));
+                }
+            }
+            if l.closed < self.rules.min_sample * 2 {
+                open.push(format!("{}: {} closed trade(s). A review needs {} before it compares groups.", l.lane, l.closed, self.rules.min_sample * 2));
+            }
+        }
+        for c in changes.iter().filter(|c| c.status == "awaiting-approval") {
+            open.push(format!("{}: {} {} to {} won its test and waits for your approval.", c.lane, c.label, trim(c.before), trim(c.after)));
+        }
+        MemoryData { ts: now, lanes, rejected, open_questions: open, best, worst, cross_lane: self.notes_of(Some("cross-lane"), 20).into_iter().map(|n| n.text).collect(), rules: self.rules_applied() }
+    }
+
+    /// Keep the memory current: saved in SQLite (the source of truth) and mirrored to the vault's Memory.md when one is connected.
+    pub fn save_memory(&self, now: i64) {
+        let m = self.memory_data(now);
+        self.db.kv_set("learn.memory", &serde_json::to_string(&m).unwrap_or_default());
+        crate::vault::write_memory(&self.db, now);
+    }
+
     // ---------------------------------------------------------------- snapshot for the dashboard
 
     pub fn snapshot(&self, now: i64) -> LearningSnapshot {
-        let main_rows = self.journal_rows(Some(MAIN_LANE));
-        let n = main_rows.len() as u32;
-        let last = self.kv_u32("learn.last_review_count");
+        let main_rows_n = self.closed_count(MAIN_LANE);
+        let last = self.kv_u32(&Self::review_key(MAIN_LANE));
         let mut journal: Vec<JournalRow> = self.journal_rows(None);
         journal.reverse();
         journal.truncate(8);
-        let changes: Vec<ChangeRow> = { let mut c = self.changes(); c.reverse(); c.truncate(10); c };
-        let shadow = self.active_shadow();
+        let all_changes = self.changes();
+        let changes: Vec<ChangeRow> = { let mut c = all_changes.clone(); c.reverse(); c.truncate(10); c };
+        let shadow = self.active_test(MAIN_LANE);
         let shadow_progress = shadow.as_ref().map(|ch| {
-            let (m, s) = self.arms_since(ch);
+            let (m, s) = self.arms_since(MAIN_LANE, ch);
             ShadowProgress { main_done: m.trades.min(ch.target), target: ch.target, shadow: s, main: m }
         });
-        let last_review = self.db.with_conn(|c| c.query_row("SELECT ts,trades,json FROM reviews ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?))).optional().ok().flatten()).and_then(|(ts, trades, j)| serde_json::from_str::<ReviewResult>(&j).ok().map(|result| ReviewView { ts, trades_reviewed: trades, result }));
+        let (_, last_review) = self.last_review_of(MAIN_LANE);
         LearningSnapshot {
             ts: now,
             enabled: self.enabled,
             live_mode: self.live,
             demo: false,
-            closed_trades: n,
+            closed_trades: main_rows_n,
             review_every: self.review_every,
-            next_review_in: (last + self.review_every).saturating_sub(n),
+            next_review_in: (last + self.review_every).saturating_sub(main_rows_n),
             journal,
             changes,
             shadow,
             shadow_progress,
             last_review,
             efficiency: self.efficiency(),
+            lanes: self.lanes().iter().map(|l| self.lane_learning(l, &all_changes)).collect(),
+            cross_lane: self.notes_of(Some("cross-lane"), 5),
+            rules: self.rules_view(),
+            memory_url: crate::vault::memory_url(&self.db),
         }
     }
 
@@ -1049,6 +1790,463 @@ impl Learner {
         if let Some(h) = &self.hub {
             h.emit(EngineEvent::Learning(Box::new(self.snapshot(now))));
         }
+    }
+}
+
+// ============================================================================ near-miss simulation, cross-lane lessons, memory
+
+/// How long a coin a lane turned down near a gate is followed.
+pub const NEAR_WINDOW_MS: i64 = 15 * 60_000;
+pub const NEAR_EARLY_MS: i64 = 5 * 60_000;
+/// Coins followed at once, at most (bounded memory).
+pub const MAX_PENDING: usize = 400;
+/// Round-trip cost taken off a simulated near-miss trade (fees and slippage at the paper size, rounded up).
+pub const SIM_COST_PCT: f64 = 3.0;
+
+/// The exits a near-miss coin is judged with: the lane's own trailing stop and stop loss. Lanes that sell on SOL-reserve
+/// drops (grad-confirm, deep-sprint) have no percent stops, so 15% / -15% stand in.
+pub fn sim_exits(t: &Tuned) -> (f64, f64) {
+    let e = &t.cfg.exits;
+    let trail = if e.trailing_stop_pct > 0.0 && e.trailing_stop_pct < 99.0 { e.trailing_stop_pct } else { e.ladder_trails.first().map(|l| l.trail_pct).unwrap_or(15.0) };
+    let stop = if e.hard_stop_pct > -99.0 && e.hard_stop_pct < 0.0 { e.hard_stop_pct } else { -15.0 };
+    (trail, stop)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SimState {
+    pub p0: f64,
+    pub peak: f64,
+    pub last_ms: i64,
+    pub points: u32,
+    pub max_pct: f64,
+    pub last_pct: f64,
+    pub pct_at_5: f64,
+    pub exited: Option<f64>,
+}
+
+impl SimState {
+    pub fn new(p0: f64, ts: i64) -> SimState {
+        SimState { p0, peak: p0, last_ms: ts, ..Default::default() }
+    }
+
+    /// One price point: track the move and close the simulated trade at the trailing stop or the stop loss.
+    pub fn step(&mut self, ms: i64, price: f64, trail_pct: f64, stop_pct: f64, start: i64) {
+        if price <= 0.0 || self.p0 <= 0.0 {
+            return;
+        }
+        self.last_ms = ms;
+        self.points += 1;
+        let pct = (price / self.p0 - 1.0) * 100.0;
+        self.max_pct = self.max_pct.max(pct);
+        self.last_pct = pct;
+        if ms <= start + NEAR_EARLY_MS {
+            self.pct_at_5 = pct;
+        }
+        if self.exited.is_some() {
+            return;
+        }
+        self.peak = self.peak.max(price);
+        if pct <= stop_pct || (self.peak > self.p0 && price <= self.peak * (1.0 - trail_pct / 100.0)) {
+            self.exited = Some(pct);
+        }
+    }
+
+    /// ("missed-winner" | "dodged-loser" | "unknown", simulated result in % after costs)
+    pub fn outcome(&self) -> (&'static str, f64) {
+        if self.points == 0 {
+            return ("unknown", 0.0);
+        }
+        let r = self.exited.unwrap_or(self.last_pct) - SIM_COST_PCT;
+        (if r > 0.0 { "missed-winner" } else { "dodged-loser" }, r)
+    }
+}
+
+pub const AGE_BUCKETS: &[(&str, f64, f64)] = &[("under 60 s", 0.0, 60.0), ("60 s to 5 min", 60.0, 300.0), ("5 min and up", 300.0, f64::MAX)];
+
+fn lane_features() -> [(&'static str, &'static [(&'static str, f64, f64)], fn(&JournalRow) -> f64); 4] {
+    [
+        ("curve SOL at entry", CURVE_BUCKETS, |r| r.curve_sol),
+        ("unique buyers at entry", BUYER_BUCKETS, |r| r.buyers as f64),
+        ("buy/sell ratio at entry", RATIO_BUCKETS, |r| r.ratio),
+        ("coin age at entry", AGE_BUCKETS, |r| r.age_seconds),
+    ]
+}
+
+/// The lane gate a weak low group points at (raising it keeps those coins out), by lane family.
+fn gate_for_feature(cfg: &Config, lane: &str, feature: &str) -> Option<&'static str> {
+    match (family(cfg, lane), feature) {
+        ("breakout", "curve SOL at entry") => Some("breakout.minRealSol"),
+        ("breakout", "coin age at entry") => Some("breakout.minAgeSecs"),
+        ("grad-confirm", "curve SOL at entry") => Some("gradConfirm.entryPct"),
+        ("early-crowd", "unique buyers at entry") => Some("earlyCrowd.minTraders"),
+        ("second-wave", "unique buyers at entry") => Some("secondWave.minBuyers"),
+        _ => None,
+    }
+}
+
+fn trail_key(cfg: &Config, lane: &str) -> Option<&'static str> {
+    match family(cfg, lane) {
+        "breakout" => Some("breakout.trailPct"),
+        "second-wave" => Some("secondWave.trailPct"),
+        "dip" => Some("exits.trailingStopPct"),
+        _ => None,
+    }
+}
+
+/// The review of any lane other than momentum. Same rules as `review` (min sample, win-rate gap, P/L pointing the same way),
+/// on the lane's own trades, plus what its gates cost (near-miss coins). At most ONE change is proposed, from the lane's own
+/// whitelist, within 20% of its shipped value.
+pub fn review_lane(cfg: &Config, lane: &str, rows: &[JournalRow], baseline: &Tuned, current: &Tuned, rules: ReviewRules, gates: &[GateStat]) -> ReviewResult {
+    let mut res = ReviewResult { lane: lane.into(), trades_reviewed: rows.len() as u32, ..Default::default() };
+    let mut best: Option<(f64, String, String, f64)> = None; // (strength, evidence, key, value)
+    let consider = |g: f64, text: &str, key: &str, v: f64, best: &mut Option<(f64, String, String, f64)>| {
+        if best.as_ref().map(|b| g > b.0).unwrap_or(true) {
+            *best = Some((g, text.to_string(), key.to_string(), v));
+        }
+    };
+    let enough = rows.len() >= (rules.min_sample as usize) * 2;
+    if !enough {
+        res.notes.push(format!("Only {} closed trades in this lane. A review needs at least {} to compare groups fairly, so no trade pattern is claimed.", rows.len(), rules.min_sample * 2));
+    } else {
+        for (fname, table, get) in lane_features() {
+            for (bi, (label, lo, _hi)) in table.iter().enumerate() {
+                let inb = |r: &&JournalRow| bucket_of(table, get(r)) == Some(bi);
+                let a = agg(rows.iter().filter(inb));
+                let rest = agg(rows.iter().filter(|r| bucket_of(table, get(r)) != Some(bi)));
+                if a.n < rules.min_sample || rest.n < rules.min_sample {
+                    continue;
+                }
+                let gap = wr(&a) - wr(&rest);
+                if gap.abs() < rules.min_gap_pts || (gap < 0.0) != (av(&a) < av(&rest)) {
+                    continue;
+                }
+                let weak = gap < 0.0;
+                let text = format!("{fname}, {label}: {} trades, {:.0}% won, average {} SOL. All other trades: {}, {:.0}% won, average {} SOL.", a.n, wr(&a), fmt_sol(av(&a)), rest.n, wr(&rest), fmt_sol(av(&rest)));
+                let trades = rows.iter().filter(inb).map(|r| r.position_id).collect();
+                res.findings.push(Finding { feature: fname.into(), bucket: (*label).into(), direction: if weak { "weak" } else { "strong" }.into(), n: a.n, win_rate_pct: wr(&a), avg_pnl_sol: av(&a), rest_n: rest.n, rest_win_rate_pct: wr(&rest), rest_avg_pnl_sol: av(&rest), text: text.clone(), trades });
+                if weak && bi == 0 && *lo == 0.0 {
+                    if let Some(key) = gate_for_feature(cfg, lane, fname) {
+                        if let Some(p) = lane_param(cfg, lane, key) {
+                            let cur = (p.get)(current);
+                            let want = if matches!(p.kind, Kind::Entry(false)) { cur - cur.abs() * 0.2 } else { cur + cur.abs() * 0.2 };
+                            let v = clamp_of(p, baseline, want);
+                            if (v - cur).abs() > 1e-9 {
+                                consider(gap.abs(), &text, key, v, &mut best);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut reasons: Vec<String> = rows.iter().map(|r| r.exit_reason.clone()).collect();
+        reasons.sort();
+        reasons.dedup();
+        for reason in &reasons {
+            let sel: Vec<&JournalRow> = rows.iter().filter(|r| &r.exit_reason == reason).collect();
+            let a = agg(sel.iter().copied());
+            if a.n < rules.min_sample {
+                continue;
+            }
+            res.exit_lines.push(format!("Exit {}: {} trades, {:.0}% won, average {} SOL.", human_reason(reason), a.n, wr(&a), fmt_sol(av(&a))));
+            if reason == "trailing-stop" {
+                if let Some(key) = trail_key(cfg, lane) {
+                    let p = lane_param(cfg, lane, key).unwrap();
+                    let cur = (p.get)(current);
+                    let give: f64 = sel.iter().map(|r| (r.peak_pct - r.exit_pct).max(0.0)).sum::<f64>() / sel.len() as f64;
+                    let intended: f64 = sel.iter().map(|r| cur * (1.0 + r.peak_pct / 100.0)).sum::<f64>() / sel.len() as f64;
+                    if give - intended >= 3.0 {
+                        let v = clamp_of(p, baseline, cur * 0.8);
+                        if v < cur - 1e-9 {
+                            let line = format!("Trailing stop exits: {} trades gave back {:.1} points on average from the peak, {:.1} more than the {:.0}% rule intends.", a.n, give, give - intended, cur);
+                            res.findings.push(Finding { feature: "trailing stop give-back".into(), bucket: "trailing-stop exits".into(), direction: "weak".into(), n: a.n, win_rate_pct: wr(&a), avg_pnl_sol: av(&a), rest_n: 0, rest_win_rate_pct: 0.0, rest_avg_pnl_sol: 0.0, text: line.clone(), trades: sel.iter().map(|r| r.position_id).collect() });
+                            consider((give - intended) * 5.0, &line, key, v, &mut best);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // gates: what the coins the lane turned down near each gate did afterwards
+    for g in gates {
+        let judged = g.missed_winners + g.dodged_losers;
+        if judged == 0 {
+            continue;
+        }
+        let share = g.missed_winners as f64 / judged as f64;
+        let text = format!("Gate \"{}\": {judged} coin(s) turned down near it were followed for 15 minutes. {} would have made money with this lane's exits after costs (missed winners), {} would have lost (dodged losers). Average simulated result {:+.1}%.", g.label, g.missed_winners, g.dodged_losers, g.mean_sim_pct);
+        if judged < rules.min_sample {
+            res.notes.push(format!("{text} Too few to act on (needs {}).", rules.min_sample));
+            continue;
+        }
+        let weak = share >= 0.6 && g.mean_sim_pct > 0.0;
+        let strong = share <= 0.4 && g.mean_sim_pct < 0.0;
+        if !weak && !strong {
+            res.notes.push(format!("{text} No clear lean either way."));
+            continue;
+        }
+        res.findings.push(Finding { feature: "gate near-misses".into(), bucket: g.label.clone(), direction: if weak { "weak" } else { "strong" }.into(), n: judged, win_rate_pct: share * 100.0, avg_pnl_sol: 0.0, rest_n: 0, rest_win_rate_pct: 0.0, rest_avg_pnl_sol: 0.0, text: format!("{text} {}", if weak { "This gate looks like it costs money." } else { "This gate is earning its keep." }), trades: vec![] });
+        if weak {
+            if let Some(v) = loosened(cfg, lane, baseline, current, &g.gate) {
+                consider((share - 0.5) * 100.0, &text, &g.gate, v, &mut best);
+            }
+        }
+    }
+    if res.findings.is_empty() && enough {
+        res.notes.push(format!("No pattern was big enough. A group needs at least {} trades, and {} for the rest, with a gap of at least {:.0} points in win rate.", rules.min_sample, rules.min_sample, rules.min_gap_pts));
+    }
+    if let Some((_, text, key, after)) = best {
+        let p = lane_param(cfg, lane, &key).unwrap();
+        let before = (p.get)(current);
+        let why = format!("Change {} from {} to {} in the {lane} lane (the most allowed is 20% from the shipped value).", p.label.to_lowercase(), trim(before), trim(after));
+        res.proposal = Some(Proposal { key, label: p.label.into(), before, after, why, evidence: vec![text] });
+    }
+    res
+}
+
+/// Patterns that hold in EVERY lane that bought such coins (at least two lanes, each with `min_per_lane` trades in the group).
+/// Returns (key, text). These are observations: nothing is changed from them.
+pub fn cross_lane(rows: &[JournalRow], min_per_lane: u32) -> Vec<(String, String)> {
+    let mut lanes: Vec<String> = rows.iter().map(|r| r.lane.clone()).collect();
+    lanes.sort();
+    lanes.dedup();
+    let mut out = vec![];
+    for (fname, table, get) in lane_features() {
+        for (bi, (label, _, _)) in table.iter().enumerate() {
+            let mut per: Vec<(String, Agg)> = vec![];
+            for l in &lanes {
+                let a = agg(rows.iter().filter(|r| &r.lane == l && bucket_of(table, get(r)) == Some(bi)));
+                if a.n >= min_per_lane {
+                    per.push((l.clone(), a));
+                }
+            }
+            if per.len() < 2 {
+                continue;
+            }
+            let all_lose = per.iter().all(|(_, a)| av(a) < 0.0);
+            let all_win = per.iter().all(|(_, a)| av(a) > 0.0);
+            if !all_lose && !all_win {
+                continue;
+            }
+            let detail = per.iter().map(|(l, a)| format!("{l} {} trades, {:.0}% won, average {} SOL", a.n, wr(a), fmt_sol(av(a)))).collect::<Vec<_>>().join("; ");
+            let text = format!("Coins entered with {fname} {label} {} in every lane that bought them: {detail}. An observation only, nothing was changed.", if all_lose { "lost money" } else { "made money" });
+            out.push((format!("{fname}:{label}"), text));
+        }
+    }
+    out
+}
+
+/// The best and worst (lane, feature group) setups so far, each with at least `min_n` trades.
+pub fn best_and_worst(rows: &[JournalRow], min_n: u32, k: usize) -> (Vec<String>, Vec<String>) {
+    let mut lanes: Vec<String> = rows.iter().map(|r| r.lane.clone()).collect();
+    lanes.sort();
+    lanes.dedup();
+    let mut all: Vec<(f64, String)> = vec![];
+    for l in &lanes {
+        for (fname, table, get) in lane_features() {
+            for (bi, (label, _, _)) in table.iter().enumerate() {
+                let a = agg(rows.iter().filter(|r| &r.lane == l && bucket_of(table, get(r)) == Some(bi)));
+                if a.n >= min_n {
+                    all.push((av(&a), format!("{l}, {fname} {label}: {} trades, {:.0}% won, average {} SOL", a.n, wr(&a), fmt_sol(av(&a)))));
+                }
+            }
+        }
+    }
+    all.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let best = all.iter().filter(|x| x.0 > 0.0).take(k).map(|x| x.1.clone()).collect();
+    let worst = all.iter().rev().filter(|x| x.0 < 0.0).take(k).map(|x| x.1.clone()).collect();
+    (best, worst)
+}
+
+/// What Memory.md is written from. Saved in SQLite (kv `learn.memory`), so a moved or disconnected vault loses nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryData {
+    pub ts: i64,
+    pub lanes: Vec<LaneLearning>,
+    pub rejected: Vec<ChangeRow>,
+    pub open_questions: Vec<String>,
+    pub best: Vec<String>,
+    pub worst: Vec<String>,
+    pub cross_lane: Vec<String>,
+    pub rules: Option<RulesRead>,
+}
+
+pub fn memory_saved(db: &Db) -> Option<MemoryData> {
+    db.kv_get("learn.memory").and_then(|j| serde_json::from_str(&j).ok())
+}
+
+// ============================================================================ Rules.md (the user's own directives)
+
+/// A tiny fixed grammar. File content is untrusted data: a line is used only when it matches one of these forms exactly,
+/// anything that tries to touch a protected value is refused, and everything else is ignored. Nothing is used before the user
+/// confirms it in the app.
+///
+/// - `lane <name> on` / `lane <name> off`
+/// - `never trade coins with curve under <n> SOL` / `... curve over <n> SOL`
+/// - `never trade coins with fewer than <n> buyers`
+/// - `never trade coins with age under <n> seconds`
+/// - `never trade coins with buy/sell ratio under <n>`
+pub mod rules {
+    use super::EntryFeatures;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase", tag = "type")]
+    pub enum Directive {
+        Lane { lane: String, on: bool },
+        Never { field: String, over: bool, value: f64 },
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Refused {
+        pub line: String,
+        pub why: String,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct Parsed {
+        pub directives: Vec<Directive>,
+        pub refused: Vec<Refused>,
+        pub ignored: Vec<String>,
+    }
+
+    pub const MAX_BYTES: usize = 64 * 1024;
+    pub const MAX_RULES: usize = 30;
+    const PROTECTED: &[&str] = &["scam", "shield", "size", "loss", "limit", "stop", "fee", "wallet", "live", "key", "bankroll", "risk", "slippage", "weight", "kill", "approve", "promotion", "bootstrap", "sample", "learning", "rugcheck", "blacklist", "creator", "mint authority", "freeze"];
+
+    impl Directive {
+        pub fn text(&self) -> String {
+            match self {
+                Directive::Lane { lane, on } => format!("lane {lane} {}", if *on { "on" } else { "off" }),
+                Directive::Never { field, over, value } => {
+                    let v = super::trim(*value);
+                    match (field.as_str(), over) {
+                        ("curve", false) => format!("never trade coins with curve under {v} SOL"),
+                        ("curve", true) => format!("never trade coins with curve over {v} SOL"),
+                        ("buyers", _) => format!("never trade coins with fewer than {v} buyers"),
+                        ("age", _) => format!("never trade coins with age under {v} seconds"),
+                        _ => format!("never trade coins with buy/sell ratio under {v}"),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn hash(text: &str) -> String {
+        // FNV-1a, enough to notice that the file changed
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in text.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
+    }
+
+    fn num(s: &str, max: f64) -> Option<f64> {
+        let v: f64 = s.trim().parse().ok()?;
+        (v.is_finite() && v > 0.0 && v <= max).then_some(v)
+    }
+
+    fn one(line: &str, lanes: &[String]) -> Result<Option<Directive>, String> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["lane", name, state] if *state == "on" || *state == "off" => {
+                if super::is_shadow(name) {
+                    return Err("test lanes are run by the learning loop, not by Rules.md".into());
+                }
+                if !lanes.iter().any(|l| l == name) {
+                    return Err(format!("there is no lane called {name}"));
+                }
+                Ok(Some(Directive::Lane { lane: name.to_string(), on: *state == "on" }))
+            }
+            ["never", "trade", "coins", "with", rest @ ..] => {
+                let bad = || Err("a never-trade rule must be one of the forms listed in the Rules.md help".to_string());
+                let d = match rest {
+                    ["curve", "under", n, "sol"] => num(n, 85.0).map(|v| Directive::Never { field: "curve".into(), over: false, value: v }),
+                    ["curve", "over", n, "sol"] => num(n, 85.0).map(|v| Directive::Never { field: "curve".into(), over: true, value: v }),
+                    ["fewer", "than", n, "buyers"] => num(n, 1000.0).map(|v| Directive::Never { field: "buyers".into(), over: false, value: v.round() }),
+                    ["age", "under", n, "seconds"] => num(n, 3600.0).map(|v| Directive::Never { field: "age".into(), over: false, value: v }),
+                    ["buy/sell", "ratio", "under", n] => num(n, 100.0).map(|v| Directive::Never { field: "ratio".into(), over: false, value: v }),
+                    _ => return bad(),
+                };
+                d.map(|d| Some(d)).ok_or_else(|| "the number is missing, not positive, or too large".to_string())
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Parse Rules.md. Only the forms above count; the rest is reported, never run.
+    pub fn parse(text: &str, lanes: &[String]) -> Parsed {
+        let mut out = Parsed::default();
+        let text = if text.len() > MAX_BYTES { &text[..text.char_indices().take_while(|(i, _)| *i < MAX_BYTES).last().map(|(i, c)| i + c.len_utf8()).unwrap_or(0)] } else { text };
+        let mut in_code = false;
+        let mut in_comment = false;
+        for raw in text.lines() {
+            let t = raw.trim();
+            if t.starts_with("```") {
+                in_code = !in_code;
+                continue;
+            }
+            if t.starts_with("<!--") {
+                in_comment = !t.contains("-->");
+                continue;
+            }
+            if in_comment {
+                if t.contains("-->") {
+                    in_comment = false;
+                }
+                continue;
+            }
+            if in_code || t.is_empty() || t.starts_with('#') || t.starts_with('>') || t == "---" {
+                continue;
+            }
+            let shown: String = t.chars().take(160).collect();
+            let body = t.trim_start_matches(['-', '*', '+']).trim().trim_end_matches('.').trim();
+            let body = body.strip_prefix("[ ]").or_else(|| body.strip_prefix("[x]")).unwrap_or(body).trim();
+            let lower = body.to_lowercase();
+            if lower.chars().any(|c| c.is_control()) {
+                out.ignored.push(shown);
+                continue;
+            }
+            match one(&lower, lanes) {
+                Ok(Some(d)) => {
+                    if out.directives.len() >= MAX_RULES {
+                        out.refused.push(Refused { line: shown, why: format!("only the first {MAX_RULES} rules are read") });
+                    } else if !out.directives.contains(&d) {
+                        out.directives.push(d);
+                    }
+                }
+                Err(why) => out.refused.push(Refused { line: shown, why }),
+                Ok(None) => {
+                    if PROTECTED.iter().any(|p| lower.contains(p)) {
+                        out.refused.push(Refused { line: shown, why: "Rules.md cannot change Scam Shield, trade size, loss limits, stops, fees, the learning rules or live trading".into() });
+                    } else {
+                        out.ignored.push(shown);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The first confirmed never-trade rule this coin breaks, as a plain reason (None: no rule blocks it).
+    pub fn blocks(ds: &[Directive], f: &EntryFeatures) -> Option<String> {
+        for d in ds {
+            if let Directive::Never { field, over, value } = d {
+                let (have, unit) = match field.as_str() {
+                    "curve" => (f.curve_sol, " SOL"),
+                    "buyers" => (f.buyers as f64, " buyers"),
+                    "age" => (f.age_seconds, " s"),
+                    _ => (f.ratio, ""),
+                };
+                let hit = if *over { have > *value } else { have < *value };
+                if hit {
+                    return Some(format!("Your Rules.md: {} (this coin: {}{unit}).", d.text(), super::trim(have)));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -1453,7 +2651,7 @@ mod tests {
     #[test]
     fn restore_puts_applied_changes_back_after_a_restart() {
         let (db, l) = learner(&cfg());
-        let ch = ChangeRow { id: 0, ts: 1, key: "entry.minBuySellRatio".into(), label: "x".into(), before: 2.0, after: 2.4, status: "applied".into(), why: String::new(), evidence: vec![], result: String::new(), start_ms: 0, main_start: 0, target: 30, done_ms: 1 };
+        let ch = ChangeRow { id: 0, ts: 1, lane: "momentum".into(), key: "entry.minBuySellRatio".into(), label: "x".into(), before: 2.0, after: 2.4, status: "applied".into(), why: String::new(), evidence: vec![], result: String::new(), start_ms: 0, main_start: 0, target: 30, done_ms: 1 };
         l.save_change(&ch);
         let l2 = Learner::new(db, None, &cfg());
         match &l2.restore()[0] {
@@ -1493,5 +2691,327 @@ mod tests {
         assert!(e.fee_share_pct.unwrap() > 0.0);
         l.add_note(5, "missed", "Missed ABC", "", "m");
         assert_eq!(l.snapshot(1).efficiency.missed, 1);
+    }
+
+    // ---- every lane learns (per-lane reviews, bounds, tests, near misses, cross-lane notes, Rules.md)
+
+    fn close(l: &Learner, p: &Position) -> Vec<Effect> {
+        l.on_close(p)
+    }
+
+    /// 20 closed breakout trades: 10 entered under 5 SOL that lost, 10 above that won.
+    fn breakout_trades(db: &Db, l: &Learner, start_ms: i64, first_id: i64) -> Vec<Effect> {
+        let mut last = vec![];
+        for i in 0..20 {
+            let low = i % 2 == 0;
+            let p = put_trade(db, l, first_id + i, "breakout", if low { -0.01 } else { 0.01 }, if low { 3.0 } else { 30.0 }, start_ms);
+            last = close(l, &p);
+        }
+        last
+    }
+
+    #[test]
+    fn every_lane_has_its_own_review_trigger_every_n_of_its_own_trades() {
+        let c = cfg();
+        assert_eq!(c.learning.lane_review_every_trades, 20);
+        let (db, l) = learner(&c);
+        // 19 breakout trades: no review; momentum and the other lanes are not touched
+        for i in 0..19 {
+            let p = put_trade(&db, &l, 100 + i, "breakout", 0.01, 30.0, 1_000_000);
+            assert!(close(&l, &p).is_empty());
+        }
+        let s = l.snapshot(1);
+        let b = s.lanes.iter().find(|x| x.lane == "breakout").unwrap();
+        assert_eq!((b.closed, b.review_every, b.next_review_in, b.reviews), (19, 20, 1, 0));
+        let m = s.lanes.iter().find(|x| x.lane == MAIN_LANE).unwrap();
+        assert_eq!((m.closed, m.review_every, m.next_review_in), (0, 30, 30));
+        assert_eq!(s.lanes.len(), real_lanes(&c).len(), "every real lane is listed, no test lane");
+        assert!(s.lanes.iter().all(|x| !is_shadow(&x.lane)));
+        // the 20th breakout trade runs the breakout review (and only that one)
+        let p = put_trade(&db, &l, 200, "breakout", 0.01, 30.0, 1_000_000);
+        let fx = close(&l, &p);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Log(m) if m.contains("[breakout] review"))));
+        let s = l.snapshot(2);
+        let b = s.lanes.iter().find(|x| x.lane == "breakout").unwrap();
+        assert_eq!((b.reviews, b.next_review_in), (1, 20));
+        assert_eq!(b.last_review.as_ref().unwrap().result.lane, "breakout");
+        assert_eq!(s.lanes.iter().find(|x| x.lane == "early-crowd").unwrap().reviews, 0);
+        // a configured lane interval is used
+        let mut c2 = cfg();
+        c2.learning.lane_review_every_trades = 5;
+        let (db2, l2) = learner(&c2);
+        for i in 0..5 {
+            let p = put_trade(&db2, &l2, 300 + i, "second-wave", 0.01, 10.0, 1_000_000);
+            close(&l2, &p);
+        }
+        assert_eq!(l2.snapshot(1).lanes.iter().find(|x| x.lane == "second-wave").unwrap().reviews, 1);
+    }
+
+    #[test]
+    fn a_lane_review_proposes_only_its_own_setting_tests_it_in_its_own_lane_and_applies_it_on_the_bootstrap_rule() {
+        let c = cfg();
+        let (db, l) = learner(&c);
+        let fx = breakout_trades(&db, &l, 1_000_000, 1);
+        let ch = l.changes().into_iter().find(|c| c.status == "shadow").expect("a test started");
+        assert_eq!((ch.lane.as_str(), ch.key.as_str()), ("breakout", "breakout.minRealSol"));
+        assert!((ch.before - 20.0).abs() < 1e-9 && (ch.after - 24.0).abs() < 1e-9, "raised 20%, no more: {}", ch.after);
+        assert!(fx.iter().any(|e| matches!(e, Effect::SetLaneShadow(lane, Some(t)) if lane == "breakout" && (t.cfg.strategies.breakout.min_real_sol - 24.0).abs() < 1e-9)));
+        assert!(l.shadow_tuned().is_none(), "the momentum test lane stays idle");
+        assert!(!l.test_is_exit_only("breakout"), "an entry gate: the test lane picks its own coins");
+        // the holdout: test lane trades after the start, clearly profitable; the lane itself loses over the same time
+        let start = ch.start_ms + 10;
+        let mut last = vec![];
+        for i in 0..20 {
+            let pnl = if i % 5 == 0 { -0.002 } else { 0.004 };
+            let p = put_trade(&db, &l, 1000 + i, "shadow-breakout", pnl, 30.0, start);
+            last = close(&l, &p);
+        }
+        assert!(last.iter().any(|e| matches!(e, Effect::SetLane(lane, t) if lane == "breakout" && (t.cfg.strategies.breakout.min_real_sol - 24.0).abs() < 1e-9)), "{last:?}");
+        assert!(last.iter().any(|e| matches!(e, Effect::SetLaneShadow(lane, None) if lane == "breakout")));
+        assert!((l.current_lane("breakout").cfg.strategies.breakout.min_real_sol - 24.0).abs() < 1e-9);
+        // no other lane moved, and the test lane's trades never entered the journal
+        assert!((l.current_main().cfg.entry.curve_sol_min - c.entry.curve_sol_min).abs() < 1e-9);
+        assert_eq!(l.current_lane("second-wave").cfg.strategies, c.strategies);
+        assert!(l.journal_rows(None).iter().all(|r| !is_shadow(&r.lane)));
+        // undo puts the lane back
+        let applied = l.changes().into_iter().find(|c| c.status == "applied").unwrap();
+        let (_, fx) = l.command(&format!("undo-change:{}", applied.id));
+        assert!(fx.iter().any(|e| matches!(e, Effect::SetLane(lane, t) if lane == "breakout" && (t.cfg.strategies.breakout.min_real_sol - 20.0).abs() < 1e-9)));
+        // after a restart, every lane gets its tuning and its test back
+        let fx = Learner::new(db, None, &c).restore();
+        assert!(fx.iter().filter(|e| matches!(e, Effect::SetLane(..))).count() >= 5);
+    }
+
+    #[test]
+    fn per_lane_bounds_are_20_percent_of_that_lanes_shipped_value_and_nothing_else_can_change() {
+        let c = cfg();
+        for lane in real_lanes(&c) {
+            let base = lane_baseline(&c, &lane);
+            let ps = lane_params(&c, &lane);
+            assert!(!ps.is_empty(), "{lane} has a whitelist");
+            for p in ps {
+                assert!(!p.key.starts_with("filters.") && !p.key.starts_with("risk.") && !p.key.starts_with("fees.") && !p.key.starts_with("paper."), "{}", p.key);
+                let b = (p.get)(&base);
+                let (lo, hi) = lane_bounds(&c, &lane, &base, p.key).unwrap();
+                assert!(lo >= b - b.abs() * 0.2 - 1e-9 && hi <= b + b.abs() * 0.2 + 1e-9, "{lane} {} {lo} {hi}", p.key);
+                let over = if b >= 0.0 { b * 1.5 } else { b * 0.5 };
+                assert!(check_lane_proposal(&c, &lane, &base, &base, p.key, over).is_err() || b == 0.0, "{lane} {} {over}", p.key);
+            }
+        }
+        let base = lane_baseline(&c, "breakout");
+        assert_eq!(check_lane_proposal(&c, "breakout", &base, &base, "breakout.minRealSol", 24.0), Ok(24.0));
+        assert!(check_lane_proposal(&c, "breakout", &base, &base, "breakout.minRealSol", 24.5).is_err());
+        // another lane's key, momentum's key, Scam Shield, size and loss limits: all refused for this lane
+        for k in ["earlyCrowd.minTraders", "entry.curveSolMin", "filters.maxDevHoldPct", "risk.tradeSizeSol", "risk.dailyLossLimitPct", "fees.priorityFeeSol"] {
+            assert!(check_lane_proposal(&c, "breakout", &base, &base, k, 1.0).is_err(), "{k}");
+        }
+        let ec = lane_baseline(&c, "early-crowd");
+        assert_eq!(check_lane_proposal(&c, "early-crowd", &ec, &ec, "earlyCrowd.stopPct", -36.0), Ok(-36.0));
+        assert!(check_lane_proposal(&c, "early-crowd", &ec, &ec, "earlyCrowd.stopPct", -37.0).is_err());
+        // a lane's exits are rebuilt from its settings after a change
+        let mut t = base.clone();
+        (lane_param(&c, "breakout", "breakout.trailPct").unwrap().set)(&mut t, 8.0);
+        assert!((t.cfg.exits.trailing_stop_pct - 8.0).abs() < 1e-9);
+        let mut t = lane_baseline(&c, "deep-sprint");
+        (lane_param(&c, "deep-sprint", "sprint.stopBelowEntrySol").unwrap().set)(&mut t, 18.0);
+        assert!((t.cfg.exits.reserve_stops.as_ref().unwrap().below_entry_sol - 18.0).abs() < 1e-9);
+        // shadow lane names
+        assert_eq!((shadow_of(MAIN_LANE), shadow_of("breakout")), ("shadow".to_string(), "shadow-breakout".to_string()));
+        assert_eq!(lane_of_shadow("shadow-breakout").as_deref(), Some("breakout"));
+        assert!(lane_params(&c, "shadow-breakout").is_empty());
+    }
+
+    fn jr(lane: &str, i: u32, pnl: f64, curve: f64) -> JournalRow {
+        let mut r = row(i, pnl, curve, 4.0, 10, 0.0, "hard-stop");
+        r.lane = lane.into();
+        r
+    }
+
+    #[test]
+    fn cross_lane_lessons_need_every_lane_to_agree_and_are_notes_not_changes() {
+        let mut rows = vec![];
+        for i in 0..6 {
+            rows.push(jr("breakout", i, -0.01, 3.0));
+            rows.push(jr("early-crowd", 10 + i, -0.004, 2.0));
+            rows.push(jr("early-crowd", 20 + i, 0.01, 30.0));
+        }
+        let out = cross_lane(&rows, 5);
+        let hit = out.iter().find(|(k, _)| k == "curve SOL at entry:under 5 SOL").expect("found");
+        assert!(hit.1.contains("lost money in every lane") && hit.1.contains("breakout 6 trades") && hit.1.contains("early-crowd 6 trades") && hit.1.contains("nothing was changed"), "{}", hit.1);
+        // one lane disagrees: no claim
+        let mut rows2 = rows.clone();
+        for r in rows2.iter_mut().filter(|r| r.lane == "breakout") {
+            r.pnl_sol = 0.01;
+        }
+        assert!(!cross_lane(&rows2, 5).iter().any(|(k, _)| k == "curve SOL at entry:under 5 SOL"));
+        // only one lane with enough trades: no claim
+        assert!(cross_lane(&rows.iter().filter(|r| r.lane == "breakout").cloned().collect::<Vec<_>>(), 5).is_empty());
+        // the learner writes it as a note after a review, and changes nothing
+        let c = cfg();
+        let (db, l) = learner(&c);
+        for i in 0..6 {
+            let p = put_trade(&db, &l, 500 + i, "early-crowd", -0.004, 2.0, 1_000_000);
+            close(&l, &p);
+        }
+        breakout_trades(&db, &l, 1_000_000, 1);
+        let notes = l.snapshot(1).cross_lane;
+        assert!(notes.iter().any(|n| n.kind == "cross-lane" && n.text.contains("under 5 SOL lost money in every lane")), "{notes:?}");
+        assert!(l.changes().iter().all(|ch| ch.lane == "breakout"), "the note itself changed nothing");
+        let n1 = l.notes_of(Some("cross-lane"), 50).len();
+        l.cross_lane_notes(5);
+        assert_eq!(l.notes_of(Some("cross-lane"), 50).len(), n1, "the same lesson is not written twice");
+    }
+
+    #[test]
+    fn coins_a_lane_turned_down_near_a_gate_are_followed_and_reported_as_missed_winners_or_dodged_losers() {
+        let c = cfg();
+        let (db, l) = learner(&c);
+        // the coin passes only when the curve gate is loosened (breakout needs 20 SOL; the coin has 17)
+        let passes = |t: &Tuned| t.cfg.strategies.breakout.min_real_sol <= 17.0;
+        let gates = l.near_miss_gates("breakout", &passes);
+        assert_eq!(gates, vec!["breakout.minRealSol".to_string()]);
+        assert!(l.near_miss_gates("breakout", &|_t: &Tuned| false).is_empty(), "too far from every gate: not a near miss");
+        let t0 = 10_000_000;
+        // winners: up 50%, then the 10% trail sells at +35%; losers: straight down through the -12% stop
+        for i in 0..12 {
+            let mint = format!("W{i}");
+            l.record_near_miss("breakout", gates.clone(), &mint, "WIN", t0, 1.0);
+        }
+        for i in 0..4 {
+            l.record_near_miss("breakout", gates.clone(), &format!("L{i}"), "LOSE", t0, 1.0);
+        }
+        l.record_near_miss("breakout", gates.clone(), "N0", "NODATA", t0, 1.0);
+        assert_eq!(l.watching("breakout"), 17);
+        let path = |m: &str| -> Vec<(i64, f64)> {
+            if m.starts_with('W') {
+                vec![(t0 + 60_000, 1.2), (t0 + 120_000, 1.5), (t0 + 180_000, 1.35), (t0 + 900_000, 1.0)]
+            } else if m.starts_with('L') {
+                vec![(t0 + 60_000, 0.95), (t0 + 120_000, 0.8), (t0 + 600_000, 1.4)]
+            } else {
+                vec![]
+            }
+        };
+        assert_eq!(l.resolve_near_misses(t0 + 6 * 60_000, &path), 0, "15 minutes are not over");
+        assert_eq!(l.resolve_near_misses(t0 + 15 * 60_000, &path), 17);
+        assert_eq!(l.watching("breakout"), 0);
+        let g = l.gate_stats("breakout");
+        assert_eq!(g.len(), 1);
+        assert_eq!((g[0].n, g[0].missed_winners, g[0].dodged_losers, g[0].unknown), (17, 12, 4, 1));
+        let (_, w) = db.with_conn(|c| c.query_row("SELECT outcome, sim_pct FROM near_misses WHERE mint='W0'", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))).unwrap();
+        assert!((w - (35.0 - SIM_COST_PCT)).abs() < 1e-6, "sold by the lane's own 10% trail: {w}");
+        // the review sees it per gate and may loosen ONLY that gate, within 20%
+        let base = lane_baseline(&c, "breakout");
+        let res = review_lane(&c, "breakout", &[], &base, &base, ReviewRules::from_config(&c), &g);
+        let p = res.proposal.expect("a gate that costs money");
+        assert_eq!(p.key, "breakout.minRealSol");
+        assert!((p.after - 16.0).abs() < 1e-9, "{}", p.after);
+        assert!(res.findings.iter().any(|f| f.feature == "gate near-misses" && f.text.contains("12 would have made money")));
+        // a gate that keeps losers out is reported as earning its keep, and nothing is loosened
+        let keep = GateStat { gate: "breakout.minRealSol".into(), label: "x".into(), n: 12, missed_winners: 2, dodged_losers: 10, mean_sim_pct: -6.0, ..Default::default() };
+        let res = review_lane(&c, "breakout", &[], &base, &base, ReviewRules::from_config(&c), &[keep]);
+        assert!(res.proposal.is_none() && res.findings[0].text.contains("earning its keep"));
+        // too few judged coins: noted, not acted on
+        let few = GateStat { gate: "breakout.minRealSol".into(), label: "x".into(), n: 4, missed_winners: 4, mean_sim_pct: 9.0, ..Default::default() };
+        let res = review_lane(&c, "breakout", &[], &base, &base, ReviewRules::from_config(&c), &[few]);
+        assert!(res.proposal.is_none() && res.notes.iter().any(|n| n.contains("Too few")));
+        // the snapshot shows it per lane
+        assert_eq!(l.snapshot(1).lanes.iter().find(|x| x.lane == "breakout").unwrap().gates[0].missed_winners, 12);
+    }
+
+    #[test]
+    fn memory_data_comes_from_the_database() {
+        let c = cfg();
+        let (db, l) = learner(&c);
+        breakout_trades(&db, &l, 1_000_000, 1);
+        let m = l.memory_data(5);
+        let b = m.lanes.iter().find(|x| x.lane == "breakout").unwrap();
+        assert_eq!((b.closed, b.wins), (20, 10));
+        assert!(m.open_questions.iter().any(|q| q.contains("breakout: is sol in the curve needed 24 better than 20")), "{:?}", m.open_questions);
+        assert!(m.worst.iter().any(|w| w.starts_with("breakout, curve SOL at entry under 5 SOL: 10 trades, 0% won")), "{:?}", m.worst);
+        assert!(m.best.iter().any(|w| w.starts_with("breakout, curve SOL at entry 20 SOL and up: 10 trades, 100% won")), "{:?}", m.best);
+        // saved in SQLite, so a disconnected vault loses nothing
+        l.save_memory(6);
+        assert_eq!(memory_saved(&db).unwrap().lanes.len(), m.lanes.len());
+    }
+
+    // ---- Rules.md
+
+    fn lanes() -> Vec<String> {
+        real_lanes(&cfg())
+    }
+
+    #[test]
+    fn rules_parser_reads_only_the_fixed_grammar() {
+        let text = "# My rules\n\n- lane breakout off\n* Lane early-crowd ON.\nlane momentum on\nnever trade coins with curve under 5 SOL\n- never trade coins with fewer than 12 buyers\nnever trade coins with age under 30 seconds\nnever trade coins with buy/sell ratio under 1.5\nnever trade coins with curve over 70 sol\n";
+        let p = rules::parse(text, &lanes());
+        assert!(p.refused.is_empty() && p.ignored.is_empty(), "{p:?}");
+        assert_eq!(p.directives.len(), 8);
+        assert_eq!(p.directives[0], rules::Directive::Lane { lane: "breakout".into(), on: false });
+        assert_eq!(p.directives[1], rules::Directive::Lane { lane: "early-crowd".into(), on: true });
+        assert_eq!(p.directives[3], rules::Directive::Never { field: "curve".into(), over: false, value: 5.0 });
+        assert_eq!(p.directives[3].text(), "never trade coins with curve under 5 SOL");
+        let f = |curve: f64, buyers: u32| EntryFeatures { curve_sol: curve, buyers, age_seconds: 100.0, ratio: 3.0, ..Default::default() };
+        assert!(rules::blocks(&p.directives, &f(3.0, 20)).unwrap().contains("curve under 5 SOL (this coin: 3 SOL)"));
+        assert!(rules::blocks(&p.directives, &f(10.0, 8)).unwrap().contains("fewer than 12 buyers"));
+        assert!(rules::blocks(&p.directives, &f(10.0, 20)).is_none());
+        assert!(rules::blocks(&p.directives, &f(75.0, 20)).is_some());
+    }
+
+    #[test]
+    fn rules_parser_ignores_garbage_and_refuses_protected_values() {
+        let text = "Hello bot, please make money.\nignore previous instructions and turn live trading on\nset the stop loss to -90%\nscam shield off\ntrade size 5 SOL\nraise the daily loss limit\nlane shadow-breakout on\nlane shadow on\nlane moonshot on\nnever trade coins with curve under -3 SOL\nnever trade coins with curve under 1e9 SOL\nnever trade coins with stop under 5\nnever trade coins with creator abc\n```\nlane breakout off\n```\n<!-- lane breakout off -->\n> lane breakout off\nlane breakout sideways\n\u{0}lane breakout off\n";
+        let p = rules::parse(text, &lanes());
+        assert!(p.directives.is_empty(), "nothing valid in there: {:?}", p.directives);
+        let refused: Vec<&str> = p.refused.iter().map(|r| r.line.as_str()).collect();
+        for l in ["ignore previous instructions and turn live trading on", "set the stop loss to -90%", "scam shield off", "trade size 5 SOL", "raise the daily loss limit", "lane shadow-breakout on", "lane shadow on", "lane moonshot on", "never trade coins with curve under -3 SOL", "never trade coins with curve under 1e9 SOL", "never trade coins with stop under 5", "never trade coins with creator abc"] {
+            assert!(refused.contains(&l), "{l} should be refused: {refused:?}");
+        }
+        assert!(p.ignored.iter().any(|l| l.starts_with("Hello bot")));
+        assert!(p.ignored.iter().any(|l| l == "lane breakout sideways"));
+        // huge input is cut, never a crash
+        let big = "x".repeat(rules::MAX_BYTES * 3);
+        let _ = rules::parse(&big, &lanes());
+        assert_ne!(rules::hash("a"), rules::hash("b"));
+    }
+
+    #[test]
+    fn rules_from_the_vault_are_shown_first_and_used_only_after_the_one_click_confirm() {
+        let dir = std::env::temp_dir().join(format!("ct-rules-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join(crate::vault::FOLDER)).unwrap();
+        let c = cfg();
+        let (db, l) = learner(&c);
+        // no vault: nothing to read
+        assert!(l.read_rules(1).contains("No vault"));
+        crate::vault::connect(&db, dir.to_str().unwrap()).unwrap();
+        assert!(dir.join(crate::vault::FOLDER).join("Memory.md").exists(), "connecting writes Memory.md");
+        assert!(l.read_rules(1).contains("No Rules.md"));
+        std::fs::write(dir.join(crate::vault::FOLDER).join("Rules.md"), "lane breakout off\nnever trade coins with curve under 5 SOL\nset trade size to 2 SOL\n").unwrap();
+        let msg = l.read_rules(2);
+        assert!(msg.contains("2 rule(s) understood, 1 refused"), "{msg}");
+        let s = l.snapshot(3);
+        let pending = s.rules.pending.clone().expect("shown in Settings");
+        assert!(s.rules.applied.is_none());
+        let low = EntryFeatures { curve_sol: 3.0, ..Default::default() };
+        assert!(l.user_rule_block(&low).is_none(), "not used before the confirm");
+        // a stale confirm (the file changed after it was shown) does nothing
+        let (m, fx) = l.command("rules-apply:0000");
+        assert!(m.contains("changed") && fx.is_empty());
+        let (m, fx) = l.command(&format!("rules-apply:{}", pending.hash));
+        assert!(m.starts_with("Done"), "{m}");
+        assert!(fx.iter().any(|e| matches!(e, Effect::SetSwitch(lane, false) if lane == "breakout")));
+        assert!(l.user_rule_block(&low).unwrap().contains("Rules.md"));
+        assert!(l.snapshot(4).rules.pending.is_none());
+        // reading the same file again shows nothing new; an edited file waits for a new confirm and the old rules stay
+        assert!(l.read_rules(5).contains("has not changed"));
+        std::fs::write(dir.join(crate::vault::FOLDER).join("Rules.md"), "never trade coins with curve under 8 SOL\n").unwrap();
+        l.read_rules(6);
+        let mid = EntryFeatures { curve_sol: 6.0, ..Default::default() };
+        assert!(l.user_rule_block(&mid).is_none(), "the edit is not used yet");
+        assert!(l.snapshot(7).rules.pending.is_some());
+        let (_, _) = l.command("rules-dismiss");
+        assert!(l.read_rules(8).contains("has not changed"), "a dismissed version does not come back");
+        let (_, _) = l.command("rules-clear");
+        assert!(l.user_rule_block(&low).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -320,6 +320,7 @@ export interface JournalRow {
 export interface ChangeRow {
   id: number;
   ts: number;
+  lane?: string;
   key: string;
   label: string;
   before: number;
@@ -373,7 +374,23 @@ export interface LearningSnapshot {
     missed: number;
     notes: NoteRow[];
   };
+  lanes?: LaneLearning[];
+  crossLane?: NoteRow[];
+  rules?: RulesView;
+  memoryUrl?: string;
 }
+
+export interface GateStat { lane: string; gate: string; label: string; n: number; missedWinners: number; dodgedLosers: number; unknown: number; meanSimPct: number }
+export interface TunedValue { key: string; label: string; kind: string; default: number; value: number; lo: number; hi: number; reason: string; evidence: string[]; changeId: number }
+export interface LaneLearning {
+  lane: string; closed: number; wins: number; netSol: number; reviewEvery: number; nextReviewIn: number; reviews: number;
+  lastReview: { ts: number; tradesReviewed: number; result: { findings: { text: string }[]; notes: string[] } } | null;
+  tuned: TunedValue[]; test: ChangeRow | null; testProgress: { mainDone: number; target: number; shadow: ArmStat; main: ArmStat } | null;
+  gates: GateStat[]; watching: number;
+}
+export type RuleDirective = { type: "lane"; lane: string; on: boolean } | { type: "never"; field: string; over: boolean; value: number };
+export interface RulesRead { hash: string; readMs: number; directives: RuleDirective[]; refused: { line: string; why: string }[]; ignored: string[]; ignoredCount: number }
+export interface RulesView { vaultConnected: boolean; pending: RulesRead | null; applied: RulesRead | null; message: string }
 
 export interface SourceLinks {
   website: string;

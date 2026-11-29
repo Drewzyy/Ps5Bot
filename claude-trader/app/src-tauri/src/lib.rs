@@ -271,7 +271,9 @@ async fn check_for_updates() -> Result<UpdateCheck, String> {
 /// Open a web page in the user's browser. http and https only.
 #[tauri::command]
 fn open_link(url: String) -> Result<(), String> {
-    if !engine::update::is_safe_web_link(&url) {
+    // the one non-web link: Memory.md in the vault, built by the engine as obsidian://open?path=<percent-encoded path>
+    let memory = url.strip_prefix("obsidian://open?path=").map(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric() || b"%._~-".contains(&c))).unwrap_or(false);
+    if !memory && !engine::update::is_safe_web_link(&url) {
         return Err("That is not a normal web link.".into());
     }
     #[cfg(windows)]
