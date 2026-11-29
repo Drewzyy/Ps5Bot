@@ -651,3 +651,22 @@ svg.chart .xhair rect { fill: var(--card); stroke: var(--line); }
 svg.chart .xhair text { font-size: 11px; fill: var(--heading); font-variant-numeric: tabular-nums; }
 svg.chart .xhair text.up { fill: var(--green); } svg.chart .xhair text.dn { fill: var(--red); }
 @media (max-width: 560px) { .pchart .pcreset { margin-left: 0; } .pchart .seg button { padding: 4px 7px; } }
+
+/* Market conditions risk dial (SPEC 6e) */
+.market-card { margin-bottom: 12px; padding: 10px 14px; }
+.mm-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.mm-chip { display: inline-block; border-radius: 999px; padding: 4px 14px; font-size: 14px; font-weight: 800; border: 1px solid var(--line); background: var(--surface); color: var(--heading); }
+.mm-chip.hot { background: color-mix(in srgb, var(--c-orange) 20%, var(--card)); border-color: var(--c-orange); color: var(--c-orange); }
+.mm-chip.normal { background: var(--surface); color: var(--heading); }
+.mm-chip.cold { background: color-mix(in srgb, var(--c-blue) 18%, var(--card)); border-color: var(--c-blue); color: var(--c-blue); }
+.mm-effect { font-size: 13px; color: var(--text); flex: 1 1 320px; }
+.mm-reasons { list-style: none; margin: 8px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 3px 18px; font-size: 12.5px; color: var(--text); }
+.mm-reasons li b { display: inline-block; min-width: 22px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.mm-reasons li.up b { color: var(--c-orange); }
+.mm-reasons li.down b { color: var(--c-blue); }
+.meta-row .meta-coins { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.chip.meta-coin.runner { background: var(--green); border-color: var(--green); color: var(--on-green); }
+.chip.meta-coin.beta { background: color-mix(in srgb, var(--c-purple) 14%, var(--card)); border-color: color-mix(in srgb, var(--c-purple) 40%, var(--card)); color: var(--c-purple); }
+.lane-opts { display: grid; grid-template-columns: minmax(150px, 1.4fr) repeat(3, minmax(110px, 1fr)); gap: 6px 10px; align-items: center; font-size: 12.5px; margin: 8px 0; }
+.lane-opts .lo-head { font-weight: 700; color: var(--muted); }
+@media (max-width: 760px) { .lane-opts { grid-template-columns: 1fr 1fr; } }

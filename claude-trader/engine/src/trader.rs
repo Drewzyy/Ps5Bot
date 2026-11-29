@@ -480,7 +480,9 @@ impl Trader {
     pub fn normal_max_open(&self, style: &str) -> usize {
         let base = style.strip_prefix("shadow-").unwrap_or(style);
         let st = &self.cfg.strategies;
-        if st.styles().iter().any(|s| s == base) {
+        if let Some(l) = st.extra_lane(base) {
+            l.max_open as usize
+        } else if [&st.grad_confirm.style, &st.early_crowd.style, &st.breakout.style, &st.second_wave.style].iter().any(|s| s.as_str() == base) {
             st.max_open_for(base)
         } else if base == self.cfg.sprint.style {
             self.cfg.sprint.max_open as usize
@@ -1167,7 +1169,7 @@ impl Trader {
         lane.live.lock().unwrap().insert(id, pos.clone());
         self.db.save_position(&pos);
         let rem = pos.tokens_remaining;
-        let mut qty = if a.sell_all || qty_in <= 0.0 { rem } else { qty_in.min(rem) };
+        let mut qty = if qty_in <= 0.0 { rem } else { qty_in.min(rem) };
         if rem - qty < pos.tokens_initial * 1e-6 || (last && a.sell_all) {
             qty = rem;
         }
@@ -1854,6 +1856,197 @@ mod tests {
 
     fn pick_of(mint: &str) -> Pick {
         Pick { mint: mint.into(), symbol: "KIL".into(), creator: "CREATOR".into(), curve_key: "CURVE".into(), score: 90.0, features: EntryFeatures::default(), size_factor: 1.0 }
+    }
+
+
+    // ---------------------------------------------------------------- SPEC 6e: market mode, pieces, re-check, meta exit, options
+
+    fn reading(mode: crate::market_mode::Mode) -> crate::market_mode::Reading {
+        crate::market_mode::Reading { mode, points: if mode == crate::market_mode::Mode::Cold { -3.0 } else { 0.0 }, factors: vec![] }
+    }
+
+    #[tokio::test]
+    async fn cold_halves_the_size_halves_the_open_positions_pauses_fresh_launch_lanes_and_hot_never_raises_the_size() {
+        let dir = std::env::temp_dir().join(format!("ct-cold-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(test_cfg(), db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        let mut sim2 = Sim::new("MINT2");
+        seed_mint(&t, &mut sim2, "MINT2");
+        // Normal: the lane's fixed 0.1
+        let a = t.try_enter("proof-momentum", &pick()).await.unwrap();
+        assert!((db.position_by_id(a).unwrap().size_sol - 0.1).abs() < 1e-9);
+        assert_eq!(t.learner.features_of(a).unwrap().market_mode, "normal", "the journal knows the mode of every entry");
+        // Hot: the same size, never above the configured maximum
+        assert!(t.set_market_mode(&reading(crate::market_mode::Mode::Hot), now_ms()));
+        let h = t.try_enter("proof-momentum", &pick_of("MINT2")).await.unwrap();
+        assert!((db.position_by_id(h).unwrap().size_sol - 0.1).abs() < 1e-9, "Hot is normal size");
+        // Cold: half the size, at most half the open positions (3 -> 1), the fresh-launch lanes are paused
+        let mut sim3 = Sim::new("MINT3");
+        seed_mint(&t, &mut sim3, "MINT3");
+        assert!(t.set_market_mode(&reading(crate::market_mode::Mode::Cold), now_ms()));
+        assert_eq!(t.try_enter("quick-scalp", &pick_of("MINT3")).await.unwrap_err(), "MARKET_COLD_LANE");
+        assert_eq!(t.try_enter("proof-momentum", &pick_of("MINT3")).await.unwrap_err(), "MARKET_COLD_MAX_OPEN", "the lane already holds 2");
+        let g = t.try_enter("grad-confirm", &pick_of("MINT3")).await.unwrap();
+        let normal = t.lane("grad-confirm").unwrap().risk.lock().unwrap().size();
+        assert!((db.position_by_id(g).unwrap().size_sol - normal * 0.5).abs() < 1e-9, "half the size in Cold");
+        assert_eq!(t.learner.features_of(g).unwrap().market_mode, "cold");
+        assert_eq!(t.max_open_now("proof-momentum"), 1);
+        assert!(t.mode_pauses("shadow-attention-early") && !t.mode_pauses("grad-confirm"));
+        // back to Normal: everything is as before
+        t.set_market_mode(&reading(crate::market_mode::Mode::Normal), now_ms());
+        assert!(!t.mode_pauses("quick-scalp") && t.max_open_now("proof-momentum") == 3);
+        // the mode survives a restart (kv), and the dial can be switched off
+        let (t2, _h2) = mk(test_cfg(), db.clone(), &dir);
+        assert_eq!(t2.market_mode(), crate::market_mode::Mode::Normal);
+        let mut off = test_cfg();
+        off.market_mode.enabled = false;
+        let (t3, _) = mk(off, db.clone(), &dir);
+        t3.set_market_mode(&reading(crate::market_mode::Mode::Cold), now_ms());
+        assert_eq!(t3.market_mode(), crate::market_mode::Mode::Normal, "switched off: always Normal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_sell_that_would_move_the_price_is_split_into_pieces_urgent_exits_and_small_sells_are_not() {
+        let dir = std::env::temp_dir().join(format!("ct-slice-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let mut cfg = test_cfg();
+        // our sizes are tiny, so the test lowers the trigger instead of enlarging the trade
+        cfg.slicing.trigger_impact_pct = 0.1;
+        cfg.slicing.chunk_impact_pct = 0.04;
+        cfg.exits.max_hold_seconds = 100_000;
+        let (t, _h) = mk(cfg, db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        let lane = t.lane("proof-momentum").unwrap();
+        let id = t.try_enter("proof-momentum", &pick()).await.unwrap();
+        let before = lane.live.lock().unwrap().get(&id).unwrap().tokens_remaining;
+        let a = ExitAction { reason: "take-profit-1".into(), sell_all: true, fraction: 1.0, of_remaining: true, tranche: None, taper: false };
+        t.do_sell(&lane, id, a).await;
+        let p = db.position_by_id(id).unwrap();
+        assert_eq!(p.state, PosState::Closed);
+        assert!(p.stages.len() >= 3, "sold in {} pieces", p.stages.len());
+        assert!((p.stages.iter().map(|s| s.tokens).sum::<f64>() - before).abs() < before * 1e-6, "the pieces add up to the whole");
+        let rows = db.decisions_for_mint("TESTMINT");
+        assert!(rows.iter().any(|d| d.stage == "slice" && d.reason == "SOLD_IN_PIECES"), "{rows:?}");
+        let saved: f64 = db.kv_get("slice-saved-sol").unwrap().parse().unwrap();
+        assert!(saved > 0.0, "the slippage saved is logged");
+        // an urgent exit (dev sell) goes out in one piece
+        let mut sim2 = Sim::new("MINT2");
+        seed_mint(&t, &mut sim2, "MINT2");
+        let id2 = t.try_enter("proof-momentum", &pick_of("MINT2")).await.unwrap();
+        t.do_sell(&lane, id2, ExitAction::all("dev-sell")).await;
+        assert_eq!(db.position_by_id(id2).unwrap().stages.len(), 1);
+        // with the default trigger (3%) a 0.1 SOL position is one piece
+        let (t2, _h2) = mk(test_cfg(), Arc::new(Db::open(":memory:").unwrap()), &dir);
+        let mut sim3 = Sim::new("TESTMINT");
+        seed(&t2, &mut sim3);
+        let lane2 = t2.lane("proof-momentum").unwrap();
+        let id3 = t2.try_enter("proof-momentum", &pick()).await.unwrap();
+        t2.do_sell(&lane2, id3, ExitAction::all("max-hold")).await;
+        assert_eq!(t2.db.position_by_id(id3).unwrap().stages.len(), 1, "small sizes rarely trigger it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_recheck_sells_half_once_when_the_lane_would_not_buy_now_and_only_for_lanes_that_have_it_on() {
+        let dir = std::env::temp_dir().join(format!("ct-recheck-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let mut cfg = test_cfg();
+        cfg.strategies.recheck.every_secs = 1;
+        let (t, _h) = mk(cfg, db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        // graduation confirm wants 55% progress; the seeded curve holds 14 SOL (16%): it would not buy it now
+        let lane = t.lane("grad-confirm").unwrap();
+        let id = t.try_enter("grad-confirm", &pick()).await.unwrap();
+        let pos = lane.live.lock().unwrap().get(&id).cloned().unwrap();
+        let trades = t.feed.store.snapshot("TESTMINT");
+        assert!(t.recheck_action(&lane, &pos, &trades, pos.entry_ms + 500).is_none(), "not due yet");
+        let a = t.recheck_action(&lane, &pos, &trades, pos.entry_ms + 2000).expect("due and failing");
+        assert_eq!((a.reason.as_str(), a.sell_all, a.of_remaining, a.fraction), ("recheck", false, true, 0.5));
+        assert!(t.recheck_action(&lane, &pos, &trades, pos.entry_ms + 4000).is_none(), "once per position");
+        assert!(db.decisions_for_mint("TESTMINT").iter().any(|d| d.stage == "recheck" && d.detail.contains("grad-confirm")), "it is logged");
+        // a lane with the option off is left alone
+        let mut sim2 = Sim::new("MINT2");
+        seed_mint(&t, &mut sim2, "MINT2");
+        let q = t.lane("quick-scalp").unwrap();
+        let id2 = t.try_enter("quick-scalp", &pick_of("MINT2")).await.unwrap();
+        let p2 = q.live.lock().unwrap().get(&id2).cloned().unwrap();
+        let tr2 = t.feed.store.snapshot("MINT2");
+        assert!(!t.lane_opts("quick-scalp").recheck);
+        assert!(t.recheck_action(&q, &p2, &tr2, p2.entry_ms + 2000).is_none());
+        // and the user can switch it on from the Lab
+        t.set_lane_opt("quick-scalp", "recheck", "on").unwrap();
+        assert!(t.lane_opts("quick-scalp").recheck);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_beta_leaves_when_the_runner_of_its_meta_falls_40_percent_from_its_peak() {
+        let dir = std::env::temp_dir().join(format!("ct-meta-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(test_cfg(), db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        // the runner: climbs, then falls
+        let mut run = Sim::new("RUNNER");
+        t.hold_feed("RUNNER", "CURVE");
+        for i in 0..14 {
+            run.trade(i as f64, &format!("r{i}"), true, 2.0);
+        }
+        push(&t, &mut run);
+        db.kv_set("meta-runner:meta-beta:TESTMINT", "RUNNER");
+        let lane = t.lane("meta-beta").unwrap();
+        let id = t.try_enter("meta-beta", &pick()).await.unwrap();
+        let pos = lane.live.lock().unwrap().get(&id).cloned().unwrap();
+        assert!(t.meta_exit("meta-beta", &pos).is_none(), "the runner is at its peak");
+        for i in 0..14 {
+            run.trade(20.0 + i as f64, &format!("s{i}"), false, 1.3);
+        }
+        push(&t, &mut run);
+        let drop = t.feed.store.drop_from_peak_pct("RUNNER").unwrap();
+        assert!(drop >= 40.0, "the runner fell {drop}%");
+        let a = t.meta_exit("meta-beta", &pos).expect("the meta is dying");
+        assert_eq!(a.reason, "meta-dying");
+        assert!(a.sell_all);
+        // a lane that is not a meta lane never reads it
+        assert!(t.meta_exit("quick-scalp", &pos).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lane_options_come_from_the_shipped_defaults_then_the_config_then_the_user_and_bad_values_are_refused() {
+        let dir = std::env::temp_dir().join(format!("ct-opts-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(test_cfg(), db.clone(), &dir);
+        // shipped: structure on for the dip lanes, re-check on for the slow lanes, presets on the two preset lanes
+        for l in ["setuh-dip", "monty-dip-entry", "monty-dip-entry-3x", "dip-reclaim", "meta-runner-dip"] {
+            assert!(t.lane_opts(l).require_structure, "{l}");
+        }
+        for l in ["grad-confirm", "meta-beta", "meta-runner-dip"] {
+            assert!(t.lane_opts(l).recheck, "{l}");
+        }
+        assert!(!t.lane_opts("quick-scalp").require_structure && !t.lane_opts("quick-scalp").recheck);
+        assert_eq!(t.lane_opts("setuh-preset-momentum").preset, "setuh");
+        assert_eq!(t.lane_opts("tjr-preset-momentum").preset, "tjr");
+        assert_eq!(t.lane_opts("quick-scalp").preset, "none");
+        // the user
+        t.set_lane_opt("quick-scalp", "preset", "tjr").unwrap();
+        t.set_lane_opt("setuh-dip", "structure", "off").unwrap();
+        assert_eq!(t.lane_opts("quick-scalp").preset, "tjr");
+        assert!(!t.lane_opts("setuh-dip").require_structure);
+        assert!(t.set_lane_opt("quick-scalp", "preset", "yolo").is_err());
+        assert!(t.set_lane_opt("quick-scalp", "colour", "on").is_err());
+        assert!(t.set_lane_opt("momentum", "preset", "tjr").is_err(), "only the strategy lanes have these options");
+        // saved: a new trader reads them
+        let (t2, _) = mk(test_cfg(), db, &dir);
+        assert_eq!(t2.lane_opts("quick-scalp").preset, "tjr");
+        // a test lane runs with its lane's options
+        assert_eq!(t2.lane_strategies("shadow-quick-scalp").opts_for("shadow-quick-scalp").preset, "tjr");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

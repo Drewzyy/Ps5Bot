@@ -60,7 +60,8 @@ export type EngineEvent =
   | ({ type: "funnel" } & Funnel)
   | ({ type: "lab" } & LabView)
   | ({ type: "lanes" } & LanesView)
-  | ({ type: "x-monitor" } & XMonitorView);
+  | ({ type: "x-monitor" } & XMonitorView)
+  | ({ type: "market" } & MarketView);
 
 /** Mirrors engine/src/xmon/mod.rs XMonitorView: X Monitor and Thesis Finder. */
 export interface XMonitorView {
@@ -791,7 +792,64 @@ export interface LabView {
   limits: string;
 }
 
+/** Mirrors engine/src/config.rs ResolvedOpts: what a strategy lane runs with (SPEC 6e). */
+export interface LaneOpts {
+  requireStructure: boolean;
+  recheck: boolean;
+  /** none | setuh | tjr */
+  preset: string;
+}
+
+/** Mirrors engine/src/market_mode.rs MarketView: the market conditions risk dial and the active metas (SPEC 6e). */
+export interface MarketFactor {
+  name: string;
+  points: number;
+  text: string;
+}
+
+export interface MetaCoin {
+  mint: string;
+  symbol: string;
+  mcapSol: number;
+  runnerPct: number;
+  isRunner: boolean;
+  gaining: boolean;
+}
+
+export interface Meta {
+  theme: string;
+  label: string;
+  active: boolean;
+  coins: MetaCoin[];
+  runnerMint: string;
+  runnerSymbol: string;
+  runnerMcapSol: number;
+  runnerDropPct: number;
+  volumeSol: number;
+  firstMs: number;
+  lastMs: number;
+  /** x (a shared X post, community or account) or words (name, ticker and description). */
+  source: string;
+}
+
+export interface MarketView {
+  ts: number;
+  enabled: boolean;
+  mode: "hot" | "normal" | "cold";
+  sinceMs: number;
+  updatedMs: number;
+  points: number;
+  factors: MarketFactor[];
+  sizeMult: number;
+  openMult: number;
+  pausedLanes: string[];
+  solUsd: number;
+  metas: Meta[];
+  demo: boolean;
+}
+
 export interface LaneLive {
+  opts?: LaneOpts | null;
   lane: string;
   name: string;
   on: boolean;

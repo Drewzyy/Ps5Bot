@@ -112,6 +112,19 @@
     "setuhDip": { "enabled": true, "style": "setuh-dip", "maxAgeMins": 40, "maxCreatorPct": 5, "maxInsidersPct": 20, "minTraders": 10, "botTradeCount": 25, "minMcapSol": 55, "minAthMult": 2, "minDipPct": 40, "maxDipPct": 50, "tp1Pct": 40, "tp1SellPct": 50, "trailPct": 15, "stopPct": -6.5, "sizeSol": 0.1, "maxHoldSeconds": 1800, "maxOpen": 3 },
     "montyDipEntry": { "enabled": true, "style": "monty-dip-entry", "signalBuyers": 25, "signalWindowSecs": 60, "signalRatio": 2, "minPullbackPct": 10, "maxPullbackPct": 20, "windowSecs": 180, "verticalMult": 4, "tp1Pct": 100, "tp1SellPct": 50, "trailPct": 25, "stopPct": -30, "sizeSol": 0.1, "maxHoldSeconds": 900, "maxOpen": 3 },
     "montyDipEntry3x": { "enabled": true, "style": "monty-dip-entry-3x", "signalBuyers": 25, "signalWindowSecs": 60, "signalRatio": 2, "minPullbackPct": 10, "maxPullbackPct": 20, "windowSecs": 180, "verticalMult": 4, "tp1Pct": 200, "tp1SellPct": 50, "trailPct": 25, "stopPct": -30, "sizeSol": 0.1, "maxHoldSeconds": 900, "maxOpen": 3 },
+    "metaBeta": { "enabled": true, "style": "meta-beta", "maxRunnerMcapPct": 10, "minBuyers": 6, "windowSecs": 60, "tp1Pct": 100, "tp1SellPct": 50, "trailPct": 25, "stopPct": -30, "runnerDropExitPct": 40, "sizeSol": 0.1, "maxHoldSeconds": 1800, "maxOpen": 3 },
+    "metaRunnerDip": { "enabled": true, "style": "meta-runner-dip", "minDipPct": 40, "maxDipPct": 50, "minAthMult": 2, "tp1Pct": 40, "tp1SellPct": 50, "trailPct": 15, "stopPct": -6.5, "sizeSol": 0.1, "maxHoldSeconds": 1800, "maxOpen": 2 },
+    "setuhPresetMomentum": { "enabled": true, "style": "setuh-preset-momentum", "preset": "setuh", "decideWithinSecs": 60, "sizeSol": 0.1, "maxHoldSeconds": 300, "maxOpen": 3 },
+    "tjrPresetMomentum": { "enabled": true, "style": "tjr-preset-momentum", "preset": "tjr", "decideWithinSecs": 60, "sizeSol": 0.1, "maxHoldSeconds": 300, "maxOpen": 3 },
+    "meta": { "enabled": true, "windowMins": 60, "minCoins": 3, "minVolumeSol": 30, "minThemeLen": 3, "vampGuard": true, "keepMins": 30 },
+    "presets": {
+      "setuh": { "newPairsMinMcapUsd": 7000, "finalStretchMaxAgeMins": 40, "finalStretchMaxDevPct": 5, "finalStretchMaxInsidersPct": 20, "finalStretchMinProTraders": 10, "finalStretchMinMcapUsd": 8000, "proTraderBotTradeCount": 25 },
+      "tjr": { "newPairsMinVolumeUsd": 50, "finalStretchMinMcapUsd": 15000, "migratedMinLiquidityUsd": 1000, "migratedMinMcapUsd": 35000, "minGlobalFeesSol": 1.5 },
+      "finalStretchFromPct": 40
+    },
+    "structure": { "candleSecs": 15 },
+    "recheck": { "everySecs": 30, "belowPctOfThreshold": 50, "sellFraction": 0.5 },
+    "laneOptions": {},
     "maxCostPctOfR": 60,
     "skipNearGraduation": { "enabled": false, "atProgressPct": 85 },
     "xBar": { "minSamples": 20, "sdMult": 1, "window": 200 },
@@ -119,6 +132,8 @@
     "autoPause": { "enabled": true, "minTrades": 30, "includeMomentum": false },
     "lab": { "delaysMs": [1000, 2500], "minTrades": 30, "defaultDays": 0, "buyFailPct": 10, "sellFailPct": 15 }
   },
+  "marketMode": { "enabled": true, "intervalSecs": 600, "coldSizeMult": 0.5, "coldOpenMult": 0.5, "coldPausedLanes": ["early-crowd", "attention-early", "attention-early-clean", "quick-scalp", "sweep-reclaim", "bos-fvg", "meta-beta"], "hotPoints": 2, "coldPoints": 2, "sol24hDownPct": -5, "sol24hUpPct": 5, "sol7dDownPct": -10, "sol7dUpPct": 10, "launchesColdRatio": 0.7, "launchesHotRatio": 1.3, "reachColdRatio": 0.6, "reachHotRatio": 1.4, "mcapColdRatio": 0.8, "mcapHotRatio": 1.25, "winRateColdPct": 30, "winRateHotPct": 45, "winRateMinTrades": 20, "winRateHours": 24, "recentHours": 6, "baselineDays": 7, "minBaselineCoins": 200 },
+  "slicing": { "enabled": true, "triggerImpactPct": 3, "chunkImpactPct": 1, "maxChunks": 12, "gapSecsMin": 3, "gapSecsMax": 6, "waitForBuySecs": 4 },
   "xMonitor": {
     "weights": { "kol": 30, "engagement": 20, "replies": 10, "growth": 10, "integrity": 10, "community": 10, "narrative": 10 },
     "pointsFactor": 0.15,

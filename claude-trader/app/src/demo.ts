@@ -241,7 +241,17 @@ export function demoEvents(): EngineEvent[] {
     { lane: "setuh-dip", name: "Community dip (Setuh) (DEMO)", b: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE), s: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE) },
     { lane: "monty-dip-entry", name: "Pullback entry (Monty) (DEMO)", b: bd(6, 3, 0.01, null, null, 1.2, 0.04, "not-enough", NE), s: bd(6, 2, -0.01, null, null, 0.9, 0.05, "not-enough", NE) },
     { lane: "monty-dip-entry-3x", name: "Pullback entry, initials at 3x (DEMO)", b: bd(6, 3, 0.02, null, null, 1.3, 0.04, "not-enough", NE), s: bd(6, 2, -0.01, null, null, 0.9, 0.05, "not-enough", NE) },
+    { lane: "meta-beta", name: "Meta beta (DEMO)", b: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE), s: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE) },
+    { lane: "meta-runner-dip", name: "Meta runner dip (DEMO)", b: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE), s: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE) },
+    { lane: "setuh-preset-momentum", name: "Momentum, Setuh preset (DEMO)", b: bd(9, 3, -0.02, null, null, 0.9, 0.06, "not-enough", NE), s: bd(9, 3, -0.04, null, null, 0.8, 0.07, "not-enough", NE) },
+    { lane: "tjr-preset-momentum", name: "Momentum, TJR and Insentos preset (DEMO)", b: bd(14, 5, 0.01, null, null, 1.05, 0.08, "not-enough", NE), s: bd(14, 4, -0.02, null, null, 0.95, 0.09, "not-enough", NE) },
   ];
+  const demoOpts = (lane: string) => {
+    const dip = ["setuh-dip", "monty-dip-entry", "monty-dip-entry-3x", "dip-reclaim", "meta-runner-dip"].includes(lane);
+    const slow = ["grad-confirm", "deep-sprint", "meta-beta", "meta-runner-dip"].includes(lane);
+    const preset = lane === "setuh-preset-momentum" ? "setuh" : lane === "tjr-preset-momentum" ? "tjr" : "none";
+    return lane === "momentum" || lane === "dip-40pct" || lane === "deep-sprint" ? null : { requireStructure: dip, recheck: slow, preset };
+  };
   ev.push({
     type: "lab", running: false, cancelled: false, startedMs: NOW - 90_000, finishedMs: NOW - 10_000, progressPct: 100, stage: "done", error: "",
     daysAsked: 0, range: "DEMO data, 2026-11-21 to 2026-11-28", files: 8, launches: 41210, coinsWithTrades: 18842, gaps: 3, minTrades: 30, buyFailPct: 10, sellFailPct: 15,
@@ -265,7 +275,33 @@ export function demoEvents(): EngineEvent[] {
   });
   ev.push({
     type: "lanes", ts: NOW, minTrades: 30,
-    lanes: labLanes.map((l) => ({ lane: l.lane, name: l.name, on: l.lane !== "deep-sprint", paused: l.lane === "early-crowd" ? "Paused by itself: the 95% range is below 0 after 52 trades (DEMO)" : "", open: l.lane === "breakout" ? 1 : 0, board: bd(Math.floor(l.b.trades / 3), Math.floor(l.b.wins / 3), l.b.netPnlSol / 3, null, null, l.b.profitFactor, l.b.maxDrawdownSol / 2, "not-enough", NE), driftSignals: 5, drift1sPct: 1.5, drift25sPct: 3.9, switchable: true })),
+    lanes: labLanes.map((l) => ({ lane: l.lane, name: l.name, on: l.lane !== "deep-sprint", paused: l.lane === "early-crowd" ? "Paused by itself: the 95% range is below 0 after 52 trades (DEMO)" : "", open: l.lane === "breakout" ? 1 : 0, board: bd(Math.floor(l.b.trades / 3), Math.floor(l.b.wins / 3), l.b.netPnlSol / 3, null, null, l.b.profitFactor, l.b.maxDrawdownSol / 2, "not-enough", NE), driftSignals: 5, drift1sPct: 1.5, drift25sPct: 3.9, switchable: true, opts: demoOpts(l.lane) })),
+  });
+  // Market mode and metas: DEMO numbers only (a Cold reading with its reasons, and one meta with a runner and three betas)
+  ev.push({
+    type: "market", ts: NOW, enabled: true, mode: "cold", sinceMs: NOW - 52 * 60_000, updatedMs: NOW - 4 * 60_000, points: -3, demo: true, solUsd: 148.2,
+    sizeMult: 0.5, openMult: 0.5, pausedLanes: ["early-crowd", "attention-early", "attention-early-clean", "quick-scalp", "sweep-reclaim", "bos-fvg", "meta-beta"],
+    factors: [
+      { name: "SOL 24 h", points: -1, text: "SOL 24 h: SOL -6.4% (at or under -5%), cold" },
+      { name: "SOL 7 days", points: 0, text: "SOL 7 days: SOL -3.1% (flat)" },
+      { name: "Launches per hour", points: 0, text: "Launches per hour: 96.0 against a baseline of 104.0 (0.92x, normal)" },
+      { name: "Coins reaching 30/50/85 SOL", points: -1, text: "Coins reaching 30/50/85 SOL: 30 SOL 4.1% (baseline 7.9%), 50 SOL 1.3% (baseline 2.9%), 85 SOL 0.2% (baseline 0.5%), cold" },
+      { name: "Median peak market cap", points: -1, text: "Median peak market cap: 33.0 SOL against a baseline of 44.0 SOL (0.75x, at or under 0.8x), cold" },
+      { name: "Our win rate", points: 0, text: "Our win rate: 38% over 41 trades (normal)" },
+    ],
+    metas: [
+      { theme: "cyber", label: "cyber", active: true, runnerMint: "DemoRunner", runnerSymbol: "CYBER", runnerMcapSol: 612, runnerDropPct: 8, volumeSol: 340, firstMs: NOW - 48 * 60_000, lastMs: NOW, source: "words", coins: [
+        { mint: "DemoRunner", symbol: "CYBER", mcapSol: 612, runnerPct: 100, isRunner: true, gaining: true },
+        { mint: "DemoB1", symbol: "CYBERDOG", mcapSol: 52, runnerPct: 8.5, isRunner: false, gaining: true },
+        { mint: "DemoB2", symbol: "CYBRCAT", mcapSol: 31, runnerPct: 5.1, isRunner: false, gaining: false },
+        { mint: "DemoB3", symbol: "SECUREAPE", mcapSol: 140, runnerPct: 22.9, isRunner: false, gaining: false },
+      ] },
+      { theme: "x:tweet:1861", label: "Same post (3 coins)", active: false, runnerMint: "DemoX1", runnerSymbol: "MOONCAT", runnerMcapSol: 71, runnerDropPct: 0, volumeSol: 22, firstMs: NOW - 31 * 60_000, lastMs: NOW, source: "x", coins: [
+        { mint: "DemoX1", symbol: "MOONCAT", mcapSol: 71, runnerPct: 100, isRunner: true, gaining: true },
+        { mint: "DemoX2", symbol: "MOONCAT2", mcapSol: 14, runnerPct: 19.7, isRunner: false, gaining: false },
+        { mint: "DemoX3", symbol: "MCAT", mcapSol: 9, runnerPct: 12.7, isRunner: false, gaining: false },
+      ] },
+    ],
   });
   return ev;
 }

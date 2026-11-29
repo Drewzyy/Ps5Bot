@@ -1,6 +1,6 @@
 // Strategy Lab (SPEC 6d): replay the recorded feed through every lane, and the live paper leaderboard of all lanes.
 // Paper only. Nothing on this screen can place a trade: the buttons only start or stop a replay and switch paper lanes on or off.
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { api } from "../source";
 import type { Board, LabLane, LabView, LaneLive } from "../types";
 import type { EngineState } from "../useEngine";
@@ -116,7 +116,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
   return (
     <div data-testid="lab-settings">
       <p className="acc-blurb">
-        Run on recorded data replays every coin the recorder saved through every lane (Momentum, Dip variant, Deep sprint, Graduation confirm, Early crowd, Breakout, Second wave, Sweep and reclaim, Break and gap, Momentum after proof, Dip reclaim, Attention early, Attention early clean, Quick scalp), filled 1 s and 2.5 s after the signal, with fees and the paper fail rates. It runs in the background. Everything here is paper: no lane can trade real money.
+        Run on recorded data replays every coin the recorder saved through every lane (Momentum, Dip variant, Deep sprint, Graduation confirm, Early crowd, Breakout, Second wave, Sweep and reclaim, Break and gap, Momentum after proof, Dip reclaim, Attention early, Attention early clean, Quick scalp, Community dip, the two Pullback entries, Meta beta, Meta runner dip, and Momentum behind the Setuh preset and behind the TJR and Insentos preset), filled 1 s and 2.5 s after the signal, with fees and the paper fail rates. It runs in the background. Everything here is paper: no lane can trade real money.
       </p>
       <div className="btns">
         <label>Days to replay (0 = everything recorded){" "}
@@ -162,6 +162,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
           </div>
         </>
       )}
+      <TraderPresets engine={engine} send={send} />
       <h4>Lanes</h4>
       <p className="acc-blurb">
         Switch a paper lane on or off. A lane whose 95% range is fully below 0 after {live?.minTrades ?? 30} trades is paused by itself; press Resume to try it again.
@@ -268,6 +269,45 @@ function ExitCompareBox({ lab, engine, send, days }: { lab: LabView | null | und
           </div>
           <p className="lab-note">{c.note}</p>
         </>
+      )}
+    </div>
+  );
+}
+
+const PRESETS = [
+  { id: "none", label: "No preset" },
+  { id: "setuh", label: "Setuh preset" },
+  { id: "tjr", label: "TJR and Insentos preset" },
+];
+
+/** Trader presets and the per-lane entry and exit options (SPEC 6e). A lane can run behind a trader's Axiom filter set. */
+function TraderPresets({ engine, send }: { engine: EngineState; send: (c: string) => void }) {
+  const lanes = (engine.lanes?.lanes ?? []).filter((l) => l.opts);
+  return (
+    <div data-testid="trader-presets">
+      <h4>Trader presets and lane options</h4>
+      <p className="acc-blurb">
+        A preset is a set of Axiom filters a trader says they use; a lane behind a preset only buys a coin that passes it too. Setuh: new pairs market cap at least $7k; final stretch age at most 40 min, dev at most 5%, insiders at most 20%, pro traders at least 10, market cap at least $8k. TJR and Insentos: new pairs volume at least $50; final stretch market cap at least $15k; migrated liquidity at least $1k and market cap at least $35k; global fees paid at least 1.5 SOL. These are what the traders say, not verified results. Axiom has a list of pro traders and we do not, so real traders on the coin stand in for it. Our lanes only buy on the curve, so the migrated lines never apply. The lanes Momentum behind the Setuh preset and Momentum behind the TJR and Insentos preset run the same entry as the baseline momentum lane plus a preset, so the Lab can compare them.
+      </p>
+      <p className="acc-blurb">
+        Structure filter (Spyzer): buy only when the 15 second candles are not making lower highs and lower lows and the last higher low still holds. On by default for the dip lanes. Re-check while holding (Spyzer): every 30 seconds the lane asks if it would buy the coin now, and sells half once if it would now fail badly. On by default for the slow lanes.
+      </p>
+      {lanes.length === 0 ? (
+        <div className="empty">The engine has not sent its lanes yet.</div>
+      ) : (
+        <div className="lane-opts" role="table">
+          <span className="lo-head">Lane</span><span className="lo-head">Preset</span><span className="lo-head">Structure filter</span><span className="lo-head">Re-check while holding</span>
+          {lanes.map((l) => (
+            <Fragment key={l.lane}>
+              <span><b>{l.name}</b></span>
+              <select aria-label={`Preset for ${l.name}`} value={l.opts!.preset} onChange={(e) => send(`lane-opt:${l.lane}:preset:${e.target.value}`)}>
+                {PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+              </select>
+              <button className="btn ghost small" aria-pressed={l.opts!.requireStructure} onClick={() => send(`lane-opt:${l.lane}:structure:${l.opts!.requireStructure ? "off" : "on"}`)}>{l.opts!.requireStructure ? "On" : "Off"}</button>
+              <button className="btn ghost small" aria-pressed={l.opts!.recheck} onClick={() => send(`lane-opt:${l.lane}:recheck:${l.opts!.recheck ? "off" : "on"}`)}>{l.opts!.recheck ? "On" : "Off"}</button>
+            </Fragment>
+          ))}
+        </div>
       )}
     </div>
   );

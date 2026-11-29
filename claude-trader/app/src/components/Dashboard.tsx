@@ -12,6 +12,7 @@ import { FunnelCard } from "./Health";
 import { LabCard } from "./Lab";
 import { openSection } from "../nav";
 import { XCommunityCard, ThesisCard } from "./XMonitor";
+import { MarketChip } from "./Market";
 
 const label = (id: string) => WIDGETS.find((w) => w.id === id)?.label ?? id;
 
@@ -69,6 +70,7 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
 
   return (
     <>
+      <MarketChip engine={engine} />
       <div className="dash-bar">
         {editing ? (
           <>

@@ -1196,4 +1196,179 @@ mod tests {
         assert_eq!(st.max_open_for("setuh-dip"), 3);
         assert!(setup_for("monty-dip-entry-3x", st, &[], &info(), at(10.0)).is_some() && setup_for("setuh-dip", st, &[], &info(), at(10.0)).is_some());
     }
+
+    // ---------------------------------------------------------------- SPEC 6e: meta lanes, structure filter, presets
+
+    use crate::meta::MetaCtx;
+
+    fn beta_ctx() -> MetaCtx {
+        MetaCtx { theme: "cyber".into(), label: "cyber".into(), active: true, coins: 4, is_runner: false, runner_mint: "RUN".into(), runner_symbol: "CYBER".into(), runner_mcap_sol: 600.0, runner_peak_mcap_sol: 650.0, runner_drop_pct: 5.0, coin_mcap_sol: 45.0, vamp_by: None }
+    }
+
+    /// 4 buyers in the first minute, 8 in the second: rising buys on a small coin (price 1.5x launch, about 45 SOL market cap).
+    fn beta_market() -> Vec<Trade> {
+        let mut v: Vec<Trade> = (0..4).map(|i| tr(&format!("a{i}"), true, 10.0 + i as f64 * 10.0, 1.2, 0.5, 8.0)).collect();
+        v.extend((0..8).map(|i| tr(&format!("b{i}"), true, 62.0 + i as f64 * 6.0, 1.3 + i as f64 * 0.03, 0.5, 9.0)));
+        v
+    }
+
+    #[test]
+    fn meta_beta_buys_a_small_coin_of_an_active_meta_with_rising_buys() {
+        let b = MetaBeta::default();
+        let ci = CoinInfo { meta: Some(beta_ctx()), ..info() };
+        let o = meta_beta(&b, &beta_market(), &ci, at(115.0));
+        assert!(enters(&o), "{}", why(&o));
+        assert!(o.unwrap().reason.contains("beta of \"cyber\""));
+    }
+
+    #[test]
+    fn meta_beta_waits_or_rejects_for_each_rule() {
+        let b = MetaBeta::default();
+        let m = beta_market();
+        let go = |ctx: Option<MetaCtx>, t: &[Trade]| meta_beta(&b, t, &CoinInfo { meta: ctx, ..info() }, at(115.0));
+        assert!(why(&go(None, &m)).contains("no meta known"));
+        assert!(why(&go(Some(MetaCtx { active: false, ..beta_ctx() }), &m)).contains("not an active meta"));
+        assert!(matches!(go(Some(MetaCtx { is_runner: true, ..beta_ctx() }), &m), Err(Verdict::Reject(w)) if w.contains("runner")));
+        // a beta reaches at most about 10% of the runner's market cap (Spyzer)
+        assert!(why(&go(Some(MetaCtx { runner_mcap_sol: 300.0, ..beta_ctx() }), &m)).contains("of the runner"));
+        // the meta is dying: the runner is 40% under its peak
+        assert!(matches!(go(Some(MetaCtx { runner_drop_pct: 41.0, ..beta_ctx() }), &m), Err(Verdict::Reject(w)) if w.contains("dying")));
+        // the vamp guard: a better matching coin of the theme is gaining
+        assert!(why(&go(Some(MetaCtx { vamp_by: Some("CYBER2".into()), ..beta_ctx() }), &m)).contains("vamp guard"));
+        // too few buyers, buys not rising, the creator sold
+        assert!(why(&go(Some(beta_ctx()), &m[..8])).contains("buyers in"));
+        let flat: Vec<Trade> = (0..8).map(|i| tr(&format!("a{i}"), true, 10.0 + i as f64 * 7.0, 1.3, 0.5, 8.0)).chain((0..6).map(|i| tr(&format!("b{i}"), true, 70.0 + i as f64 * 8.0, 1.3, 0.5, 9.0))).collect();
+        assert!(why(&go(Some(beta_ctx()), &flat)).contains("not rising"));
+        let mut sold = m.clone();
+        sold.push(tr("creator", false, 100.0, 1.3, 0.5, 9.0));
+        assert!(matches!(go(Some(beta_ctx()), &sold), Err(Verdict::Reject(w)) if w.contains("creator")));
+    }
+
+    #[test]
+    fn the_meta_beta_lane_runs_on_the_shipped_exits_half_at_100_percent_trail_25_stop_30() {
+        let base = crate::config::Config::from_json(include_str!("../../config.json")).unwrap();
+        let e = base.strategies.lane_config("meta-beta", &base).unwrap().exits;
+        assert_eq!((e.tranches[0].at_pct, e.tranches[0].sell_pct, e.trailing_stop_pct, e.hard_stop_pct), (100.0, 50.0, 25.0, -30.0));
+        let r = base.strategies.lane_config("meta-runner-dip", &base).unwrap().exits;
+        assert_eq!((r.tranches[0].at_pct, r.trailing_stop_pct, r.hard_stop_pct), (40.0, 15.0, -6.5));
+        assert_eq!(base.strategies.meta_beta.runner_drop_exit_pct, 40.0);
+        assert!(setup_for("meta-beta", &base.strategies, &[], &info(), at(10.0)).is_some() && setup_for("meta-runner-dip", &base.strategies, &[], &info(), at(10.0)).is_some());
+    }
+
+    #[test]
+    fn meta_runner_dip_buys_the_runner_on_a_40_to_50_percent_dip_and_only_the_runner() {
+        let d = MetaRunnerDip::default();
+        let runner = MetaCtx { is_runner: true, runner_mint: "M".into(), ..beta_ctx() };
+        let ci = CoinInfo { meta: Some(runner.clone()), ..info() };
+        let m = community_market(3.5, 2.0, 12);
+        let o = meta_runner_dip(&d, &m, &ci, at(210.0));
+        assert!(enters(&o), "{}", why(&o));
+        // not the runner, not an active meta, a dip too small, a dip too deep, a high under 2x
+        assert!(why(&meta_runner_dip(&d, &m, &CoinInfo { meta: Some(beta_ctx()), ..info() }, at(210.0))).contains("not the runner"));
+        assert!(why(&meta_runner_dip(&d, &m, &CoinInfo { meta: Some(MetaCtx { active: false, ..runner.clone() }), ..info() }, at(210.0))).contains("not an active meta"));
+        assert!(why(&meta_runner_dip(&d, &community_market(3.5, 2.5, 12), &ci, at(210.0))).contains("dip"));
+        assert!(matches!(meta_runner_dip(&d, &community_market(7.0, 3.4, 12), &ci, at(210.0)), Err(Verdict::Reject(w)) if w.contains("breaking down")));
+        assert!(why(&meta_runner_dip(&d, &m, &CoinInfo { launch_price: 6.0e-8, ..ci.clone() }, at(210.0))).contains("high only"));
+        assert!(why(&meta_runner_dip(&d, &m, &CoinInfo { meta: Some(MetaCtx { vamp_by: Some("X".into()), ..runner }), ..info() }, at(210.0))).contains("vamp guard"));
+    }
+
+    /// 15 s candles from (first price, second price) pairs in multiples of the launch price: two buys by two distinct wallets each.
+    fn candle_market(pairs: &[(f64, f64)]) -> (Vec<Trade>, i64) {
+        let mut v = vec![];
+        for (k, (a, b)) in pairs.iter().enumerate() {
+            v.push(tr(&format!("u{}", 2 * k), true, k as f64 * 15.0 + 3.0, *a, 1.0, 20.0));
+            v.push(tr(&format!("u{}", 2 * k + 1), true, k as f64 * 15.0 + 9.0, *b, 1.0, 20.0));
+        }
+        (v, at(pairs.len() as f64 * 15.0 + 0.5))
+    }
+
+    /// An early high of 3.8x, then lower highs and lower lows down to 2.1x: a falling knife 45% under its high.
+    const KNIFE: [(f64, f64); 11] = [(1.0, 1.6), (1.3, 2.4), (2.0, 3.0), (2.6, 3.8), (2.8, 3.3), (2.4, 3.0), (2.5, 3.1), (2.0, 2.7), (2.1, 2.8), (1.8, 2.3), (1.9, 2.1)];
+    /// The same high and the same 2.1x price now, but higher highs and higher lows: the last higher low (1.8) still holds.
+    const HEALTHY: [(f64, f64); 8] = [(1.0, 1.5), (1.5, 2.2), (1.4, 2.0), (1.6, 2.8), (1.9, 2.6), (1.8, 3.8), (2.3, 3.4), (3.0, 2.1)];
+
+    fn dip_info<'a>() -> CoinInfo<'a> {
+        setuh_info()
+    }
+
+    #[test]
+    fn the_structure_filter_blocks_a_dip_in_a_falling_market_and_buys_one_whose_last_higher_low_holds() {
+        let (knife, now_k) = candle_market(&KNIFE);
+        let (healthy, now_h) = candle_market(&HEALTHY);
+        let sk = crate::structure::analyze(&knife, T0, 15, now_k);
+        let sh = crate::structure::analyze(&healthy, T0, 15, now_h);
+        assert_eq!(sk.trend, crate::structure::Trend::Bearish, "{}", sk.text);
+        assert_eq!(sh.trend, crate::structure::Trend::Bullish, "{}", sh.text);
+        let mut st = st();
+        // both are the same Setuh dip (high 3.8x, now 2.1x), so the lane's own rule says enter on both
+        for (m, now) in [(&knife, now_k), (&healthy, now_h)] {
+            let o = setuh_dip(&st.setuh_dip, m, &dip_info(), now);
+            assert!(enters(&o), "{}", why(&o));
+        }
+        assert!(st.opts_for("setuh-dip").require_structure, "on by default for the dip lanes");
+        // with the filter on (the default) the knife is a wait and the healthy dip enters
+        match crate::strategies::verdict_for("setuh-dip", &st, &knife, &dip_info(), now_k) {
+            Verdict::Wait(w) => assert!(w.contains("structure filter") && w.contains("lower highs"), "{w}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(crate::strategies::verdict_for("setuh-dip", &st, &healthy, &dip_info(), now_h).is_enter());
+        // the option can be turned off for the lane
+        st.lane_options.insert("setuh-dip".into(), crate::config::LaneOpts { require_structure: Some(false), ..Default::default() });
+        assert!(crate::strategies::verdict_for("setuh-dip", &st, &knife, &dip_info(), now_k).is_enter());
+        // and on for any other lane: quick-scalp has it off by default
+        assert!(!Strategies::default().opts_for("quick-scalp").require_structure);
+        let mut on = Strategies::default();
+        on.lane_options.insert("quick-scalp".into(), crate::config::LaneOpts { require_structure: Some(true), ..Default::default() });
+        assert!(entry_gate("quick-scalp", &on, &knife, &info(), now_k).is_some());
+        assert!(entry_gate("quick-scalp", &on, &healthy, &info(), now_h).is_none());
+        assert!(entry_gate("quick-scalp", &Strategies::default(), &knife, &info(), now_k).is_none());
+    }
+
+    /// 20 buyers in 60 s with a rising rate, price from 1.0x to `end` times the launch price, 10 SOL in the curve.
+    fn momentum_market(end: f64) -> Vec<Trade> {
+        (0..24).map(|i| tr(&format!("m{i:02}"), true, 2.0 + 62.0 * (i as f64 / 23.0).powf(0.6), 1.0 + (end - 1.0) * i as f64 / 23.0, 0.8, 10.0)).collect()
+    }
+
+    #[test]
+    fn the_preset_momentum_lanes_run_the_momentum_entry_behind_their_preset() {
+        let st = st();
+        let ci = info();
+        // the momentum entry on its own (no preset): enters at the observation window
+        let m = momentum_market(1.8);
+        let o = momentum_entry(&st.setuh_preset_momentum, &st.momentum_ref, &m, &ci, at(66.0));
+        assert!(enters(&o), "{}", why(&o));
+        assert!(why(&momentum_entry(&st.setuh_preset_momentum, &st.momentum_ref, &m, &ci, at(30.0))).contains("observation needs"));
+        assert!(matches!(momentum_entry(&st.setuh_preset_momentum, &st.momentum_ref, &m, &ci, at(400.0)), Err(Verdict::Reject(w)) if w.contains("observation window")));
+        // Setuh preset, new pairs: market cap at least $7k. 1.8x launch = 54 SOL = $8.1k at $150: passes
+        assert!(crate::strategies::verdict_for("setuh-preset-momentum", &st, &m, &ci, at(66.0)).is_enter());
+        // 1.3x = 39 SOL = $5.9k: the momentum entry still enters, the Setuh preset says wait, the TJR preset (volume at least $50) passes
+        let small = momentum_market(1.3);
+        assert!(enters(&momentum_entry(&st.setuh_preset_momentum, &st.momentum_ref, &small, &ci, at(66.0))), "the momentum entry alone is fine");
+        match crate::strategies::verdict_for("setuh-preset-momentum", &st, &small, &ci, at(66.0)) {
+            Verdict::Wait(w) => assert!(w.contains("Setuh preset, new pairs") && w.contains("market cap"), "{w}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(crate::strategies::verdict_for("tjr-preset-momentum", &st, &small, &ci, at(66.0)).is_enter());
+        // TJR preset, new pairs: volume at least $50 (about 0.33 SOL): a nearly silent coin waits
+        let quiet: Vec<Trade> = momentum_market(1.3).into_iter().map(|t| Trade { sol: 0.001, ..t }).collect();
+        match crate::strategies::verdict_for("tjr-preset-momentum", &st, &quiet, &ci, at(66.0)) {
+            Verdict::Wait(w) => assert!(w.contains("TJR preset") || w.contains("momentum score"), "{w}"),
+            other => panic!("{other:?}"),
+        }
+        // a non-preset lane is not touched by presets, and the user can put any lane behind one
+        assert!(entry_gate("quick-scalp", &st, &small, &ci, at(66.0)).is_none());
+        let mut behind = st.clone();
+        behind.lane_options.insert("quick-scalp".into(), crate::config::LaneOpts { preset: Some("setuh".into()), ..Default::default() });
+        assert!(entry_gate("quick-scalp", &behind, &small, &ci, at(66.0)).unwrap().contains("Setuh preset"));
+        assert!(entry_gate("quick-scalp", &behind, &m, &ci, at(66.0)).is_none());
+    }
+
+    #[test]
+    fn the_preset_momentum_lanes_keep_the_momentum_exits_untouched() {
+        let base = crate::config::Config::from_json(include_str!("../../config.json")).unwrap();
+        for l in ["setuh-preset-momentum", "tjr-preset-momentum"] {
+            let c = base.strategies.lane_config(l, &base).unwrap();
+            assert_eq!(c.exits, base.exits, "{l}");
+        }
+    }
 }

@@ -1325,12 +1325,16 @@ async fn market_tick(ctx: &Arc<Ctx>, now: i64) {
     // the learning loop's per-mode numbers: every lane against the mode it was entered in (replaces the earlier lines)
     let rows: Vec<(String, String, f64)> = crate::market_mode::closed_with_modes(&ctx.db).into_iter().map(|r| (r.0, r.1, r.2)).collect();
     let lines = crate::market_mode::mode_lines(&crate::market_mode::by_mode(&rows));
-    ctx.db.with_conn(|cx| {
-        let _ = cx.execute("DELETE FROM learning_notes WHERE kind='market-mode-lanes'", []);
-        for l in &lines {
-            let _ = cx.execute("INSERT INTO learning_notes(ts,kind,text,source_url,mint) VALUES(?,?,?,?,?)", rusqlite::params![now, "market-mode-lanes", l, "", ""]);
-        }
-    });
+    if !lines.is_empty() {
+        // one journal line, updated in place (so it does not push newer notes down the list)
+        let text = format!("Lanes per market mode: {}", lines.join("; "));
+        ctx.db.with_conn(|cx| {
+            let n = cx.execute("UPDATE learning_notes SET ts=?, text=? WHERE kind='market-mode-lanes'", rusqlite::params![now, text]).unwrap_or(0);
+            if n == 0 {
+                let _ = cx.execute("INSERT INTO learning_notes(ts,kind,text,source_url,mint) VALUES(?,?,?,?,?)", rusqlite::params![now, "market-mode-lanes", text, "", ""]);
+            }
+        });
+    }
     ctx.hub.emit(EngineEvent::Market(Box::new(market_view(ctx, now))));
 }
 
@@ -2530,6 +2534,106 @@ mod tests {
         let unknown = decisions_of(&ctx, &t.mint, "lane-holder-checks");
         assert_eq!(unknown.len(), 1, "{unknown:?}");
         assert!(unknown[0].2.contains("unknown never blocks"), "{unknown:?}");
+    }
+
+
+    // ---------------------------------------------------------------- SPEC 6e
+
+    #[tokio::test]
+    async fn a_beta_of_an_active_meta_is_bought_through_the_live_watcher_and_a_vamp_is_not() {
+        let meta_ctx = |vamp: Option<&str>| crate::meta::MetaCtx { theme: "cyber".into(), label: "cyber".into(), active: true, coins: 4, is_runner: false, runner_mint: "RUNNERMINT".into(), runner_symbol: "CYBER".into(), runner_mcap_sol: 900.0, runner_peak_mcap_sol: 950.0, runner_drop_pct: 3.0, coin_mcap_sol: 40.0, vamp_by: vamp.map(String::from) };
+        for (vamp, want) in [(None, 1), (Some("BETTER"), 0)] {
+            let ctx = test_ctx(good_report(), false);
+            let t = create();
+            let t0 = seed_market(&ctx, &t, 100, |s| {
+                for i in 0..4 {
+                    s.trade(10.0 + i as f64 * 10.0, &format!("a{i:02}"), true, 0.3);
+                }
+                for i in 0..10 {
+                    s.trade(62.0 + i as f64 * 3.5, &format!("b{i:02}"), true, 0.3);
+                }
+            });
+            let mut d = crate::meta::Detected::default();
+            d.ctx.insert(t.mint.clone(), meta_ctx(vamp));
+            ctx.trader.metas.store(d, now_ms());
+            strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+            assert_eq!(lane_positions(&ctx, "meta-beta"), want, "{:?}", lane_rows(&ctx, &t.mint, "meta-beta"));
+            if want == 1 {
+                assert_eq!(ctx.db.kv_get(&format!("meta-runner:meta-beta:{}", t.mint)).as_deref(), Some("RUNNERMINT"), "the exit rule needs to know whose runner it was");
+            } else {
+                assert!(lane_rows(&ctx, &t.mint, "meta-beta").iter().all(|r| r.0 != "pass"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_meta_tick_clusters_live_coins_and_marks_the_runner() {
+        let ctx = test_ctx(good_report(), false);
+        let now = now_ms();
+        for (i, (mint, sym, name, big)) in [("MA", "CYBER", "Cyber Security", 4.0), ("MB", "CYBERDOG", "Cyber Dog", 0.6), ("MC", "CYBRCAT", "Cyber Cat", 0.5), ("MD", "PEPE", "Frog", 0.5)].iter().enumerate() {
+            ctx.trader.hold_feed(mint, "C");
+            ctx.trader.metas.register(mint, sym, name, now - 600_000);
+            let mut sim = crate::replay::Sim::new(mint);
+            for k in 0..14 {
+                sim.trade(k as f64, &format!("w{i}{k}"), true, *big);
+            }
+            for (j, (o, tr)) in sim.out.iter().enumerate() {
+                ctx.trader.feed.store.add(Trade { recv_ms: now - 590_000 + o, slot: 1000 + j as u64, signature: format!("m{i}-{j}"), ..tr.clone() });
+            }
+        }
+        meta_tick(&ctx, now);
+        let views = ctx.trader.metas.views();
+        assert_eq!(views.len(), 1, "{views:?}");
+        assert_eq!((views[0].label.as_str(), views[0].runner_symbol.as_str(), views[0].coins.len()), ("cyber", "CYBER", 3));
+        assert!(views[0].active, "volume {}", views[0].volume_sol);
+        let beta = ctx.trader.metas.ctx_for("MB").unwrap();
+        assert!(!beta.is_runner && beta.runner_mint == "MA");
+        assert!(ctx.trader.metas.ctx_for("MD").is_none());
+        // the dashboard gets it as one event
+        let snap = ctx.hub.snapshot();
+        assert!(snap.iter().any(|e| matches!(e, EngineEvent::Market(v) if v.metas.len() == 1)));
+    }
+
+    #[tokio::test]
+    async fn the_market_tick_reads_the_sol_trend_the_trench_and_our_lanes_sets_cold_and_logs_it() {
+        let ctx = test_ctx(good_report(), false);
+        let now = 40 * 86_400_000i64;
+        let day = 86_400_000i64;
+        // SOL fell: 100 seven days ago, 92 a day ago, 85 now (own samples; a replay does not fetch)
+        ctx.db.kv_set("sol.samples", &serde_json::to_string(&vec![(now - 7 * day, 100.0), (now - 4 * day, 97.0), (now - day, 92.0), (now - 60_000, 85.0)]).unwrap());
+        // the trench: 300 older coins that often got far, 20 recent coins that did not
+        let mut coins: Vec<crate::market_mode::TrenchCoin> = (0..300).map(|i| crate::market_mode::TrenchCoin { mint: format!("old{i}"), created_ms: now - 8 * 3_600_000 - i * 14 * 60_000, peak_real_sol: if i % 5 == 0 { 35.0 } else { 3.0 }, peak_mcap_sol: 100.0 }).collect();
+        coins.extend((0..20).map(|i| crate::market_mode::TrenchCoin { mint: format!("new{i}"), created_ms: now - 50 * 60_000 - i * 17 * 60_000, peak_real_sol: 3.0, peak_mcap_sol: 30.0 }));
+        crate::market_mode::trench_put(&ctx.db, &coins, now);
+        assert_eq!(ctx.trader.market_mode(), crate::market_mode::Mode::Normal);
+        market_tick(&ctx, now).await;
+        assert_eq!(ctx.trader.market_mode(), crate::market_mode::Mode::Cold);
+        assert!(ctx.trader.mode_pauses("quick-scalp"));
+        // the reasons are on the dashboard event, in the journal, and in the mode log that feeds the Days note
+        let snap = ctx.hub.snapshot();
+        let v = snap.iter().find_map(|e| if let EngineEvent::Market(v) = e { Some(v.clone()) } else { None }).expect("a market event");
+        assert_eq!(v.mode, crate::market_mode::Mode::Cold);
+        assert!(v.size_mult == 0.5 && v.open_mult == 0.5 && v.paused_lanes.contains(&"quick-scalp".to_string()));
+        assert!(v.factors.iter().any(|f| f.points < 0.0 && f.text.contains("SOL 24 h")), "{:?}", v.factors);
+        let notes = crate::learning::notes_all(&ctx.db);
+        assert!(notes.iter().any(|n| n.1 == "market-mode" && n.2.contains("Market mode is now cold")), "{notes:?}");
+        let log = crate::market_mode::mode_log_between(&ctx.db, 0, now + 1000);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].mode, crate::market_mode::Mode::Cold);
+        // a second reading with the same mode does not repeat the entry
+        market_tick(&ctx, now + 600_000).await;
+        assert_eq!(crate::market_mode::mode_log_between(&ctx.db, 0, now + 700_000).len(), 1);
+    }
+
+    #[test]
+    fn the_days_note_in_obsidian_lists_the_market_mode_changes_and_the_lanes_per_mode() {
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let r = crate::market_mode::evaluate(&crate::config::MarketModeCfg::default(), &crate::market_mode::Inputs { sol_24h_pct: Some(-9.0), sol_7d_pct: Some(-20.0), ..Default::default() });
+        crate::market_mode::mode_log_put(&db, now_ms(), &r);
+        let lm = crate::market_mode::by_mode(&[("quick-scalp".into(), "cold".into(), -0.1)]);
+        let note = crate::vault::render_day(&crate::vault::DayData { date: "2026-11-29".into(), modes: crate::market_mode::mode_log_between(&db, 0, now_ms() + 10), lane_modes: lm, trades: vec![], seen: 0, blocked: 0, scored: 0, picked: 0, bought: 0, mayhem: 0, non_sol: 0 });
+        assert!(note.contains("## Market mode") && note.contains("cold (-2 points)") && note.contains("SOL 24 h"), "{note}");
+        assert!(note.contains("| quick-scalp | cold | 1 | 0 |"), "{note}");
     }
 
     #[tokio::test]

@@ -1925,4 +1925,27 @@ mod tests {
         let unknown = CONFIG.replace("\"mode\": \"paper\"", "\"mode\": \"paper\", \"oops\": 1");
         assert!(Config::from_json(&unknown).is_err());
     }
+
+    #[test]
+    fn the_shipped_config_holds_the_defaults_of_the_new_sections_and_bad_values_are_refused() {
+        let c = Config::from_json(CONFIG).unwrap();
+        let st = &c.strategies;
+        assert_eq!(st.meta_beta, MetaBeta::default());
+        assert_eq!(st.meta_runner_dip, MetaRunnerDip::default());
+        assert_eq!((st.setuh_preset_momentum.clone(), st.tjr_preset_momentum.clone()), (PresetMomentum::setuh(), PresetMomentum::tjr()));
+        assert_eq!((st.meta.clone(), st.presets.clone(), st.structure.clone(), st.recheck.clone()), (MetaCfg::default(), PresetsCfg::default(), StructureCfg::default(), RecheckCfg::default()));
+        assert_eq!(c.market_mode, MarketModeCfg::default());
+        assert_eq!(c.slicing, SliceCfg::default());
+        // the preset numbers are the ones the traders stated
+        assert_eq!((st.presets.setuh.new_pairs_min_mcap_usd, st.presets.setuh.final_stretch_max_age_mins, st.presets.setuh.final_stretch_max_dev_pct, st.presets.setuh.final_stretch_max_insiders_pct, st.presets.setuh.final_stretch_min_pro_traders, st.presets.setuh.final_stretch_min_mcap_usd), (7000.0, 40.0, 5.0, 20.0, 10, 8000.0));
+        assert_eq!((st.presets.tjr.new_pairs_min_volume_usd, st.presets.tjr.final_stretch_min_mcap_usd, st.presets.tjr.migrated_min_liquidity_usd, st.presets.tjr.migrated_min_mcap_usd, st.presets.tjr.min_global_fees_sol), (50.0, 15000.0, 1000.0, 35000.0, 1.5));
+        // the momentum thresholds the preset lanes use are the main lane's own
+        assert_eq!(st.momentum_ref.observation, c.observation);
+        assert_eq!(st.momentum_ref.entry, c.entry);
+        // the dial can only lower risk, the pieces must be smaller than the trigger
+        for (from, to) in [("\"coldSizeMult\": 0.5", "\"coldSizeMult\": 1.5"), ("\"coldOpenMult\": 0.5", "\"coldOpenMult\": 0"), ("\"chunkImpactPct\": 1", "\"chunkImpactPct\": 5"), ("\"maxChunks\": 12", "\"maxChunks\": 1"), ("\"preset\": \"setuh\"", "\"preset\": \"yolo\""), ("\"laneOptions\": {}", "\"laneOptions\": { \"quick-scalp\": { \"preset\": \"nope\" } }")] {
+            assert!(Config::from_json(&CONFIG.replace(from, to)).is_err(), "{to}");
+        }
+        assert!(Config::from_json(&CONFIG.replace("\"laneOptions\": {}", "\"laneOptions\": { \"quick-scalp\": { \"requireStructure\": true, \"recheck\": true, \"preset\": \"tjr\" } }")).is_ok());
+    }
 }

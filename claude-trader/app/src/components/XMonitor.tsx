@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { MouseEvent, ReactNode } from "react";
 import { api } from "../source";
 import type { EngineState } from "../useEngine";
+import { MetaList } from "./Market";
 import type { XCheckRow, XMonitorView, XSettings } from "../types";
 import { linkLabel } from "./links";
 
@@ -83,10 +84,14 @@ export function ThesisCard({ engine }: { engine: EngineState }) {
     <section className="card" data-testid="thesis">
       <h3>Thesis Finder <span className="hint">{x?.demo ? "DEMO data" : "stories from the last 3 hours"}</span></h3>
       {!x ? (
-        <div className="empty">Stories appear when coins with an X link show up.</div>
+        <>
+          <div className="empty">Stories appear when coins with an X link show up.</div>
+          <MetaList engine={engine} />
+        </>
       ) : (
         <>
           <p className="fhl">{x.thesisLine}</p>
+          <MetaList engine={engine} />
           {x.narratives.map((n) => (
             <div className="xnarr" key={n.key} data-testid="x-narrative">
               <b>{n.label}: {n.count} launches</b>

@@ -14,3 +14,5 @@ Accuracy doubts:
 - Fee numbers (pump.fun 1.25%, PumpPortal 0.5%) are the SPEC's conservative model. Sources disagree (0.3% to 1%, one says 0.95%). Tips say "assumed, check before live".
 - The Tips text says dev sell and honeypot checks exist; the honeypot sell simulation is NOT run in paper mode (STATUS M2). The Tips say so.
 - Share of coins that graduate is not stated, because no source could be opened to confirm a number.
+
+Market mode, metas, structure, re-check, presets and selling in pieces (2026-11-29): the rules are what the traders say in transcripts the user pasted (Spyzer, Monty, Insentos, Megga, Setuh, TJR). They are stated claims, not cited studies and not verified results; the Tips text says so. TikTok and Instagram virality is a known gap.

@@ -408,4 +408,24 @@ mod tests {
         let off = SignalCfg { enabled: false, ..cfg() };
         assert!(evaluate(&off, &i).is_empty());
     }
+
+    #[test]
+    fn market_structure_is_logged_on_every_coin_flags_a_falling_market_and_never_blocks() {
+        // 12 candles of 15 s with lower highs and lower lows
+        let prices = [30.0, 24.0, 28.0, 21.0, 25.0, 18.0, 22.0, 15.0, 19.0, 12.0, 16.0, 9.0];
+        let down: Vec<Trade> = prices.iter().enumerate().flat_map(|(i, p)| vec![tr(&format!("u{i}"), true, i as f64 * 15.0 + 3.0, p * 1e-9, 1.0), tr(&format!("v{i}"), true, i as f64 * 15.0 + 9.0, (p - 1.0) * 1e-9, 1.0)]).collect();
+        let mut inp = input(&down);
+        inp.now_ms = T0 + 12 * 15_000;
+        let s = market_structure(&cfg(), &inp);
+        assert!(s.measured && s.flag && !s.block && s.value == -1.0, "{s:?}");
+        assert!(s.text.contains("lower highs and lower lows") && s.text.contains("Spyzer"));
+        // too few candles: not measured, never a block
+        let few = vec![tr("a", true, 5.0, 3e-8, 1.0)];
+        let mut i2 = input(&few);
+        i2.now_ms = T0 + 30_000;
+        let s2 = market_structure(&cfg(), &i2);
+        assert!(!s2.measured && !s2.block);
+        // it is part of the logged row on every coin
+        assert!(evaluate(&cfg(), &inp).iter().any(|x| x.name == "market_structure"));
+    }
 }
