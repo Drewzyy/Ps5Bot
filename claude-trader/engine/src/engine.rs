@@ -443,6 +443,18 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                     Err(e) => e,
                 }
             }
+            // Settings > Strategy Lab > Allocator: `alloc-set:enabled:on|off`, `alloc-set:floor:<percent>`, `alloc-set:min:<trades>`
+            c if c.starts_with("alloc-set:") => {
+                let mut it = c["alloc-set:".len()..].splitn(2, ':');
+                let (key, val) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+                match tr.alloc_set(key, val) {
+                    Ok(()) => {
+                        hub2.emit(EngineEvent::Lanes(Box::new(crate::lab::lanes_view(&tr, now_ms()))));
+                        format!("Allocator: {key} is now {val}")
+                    }
+                    Err(e) => e,
+                }
+            }
             c if c.starts_with("lane-resume:") => {
                 let lane = &c["lane-resume:".len()..];
                 let was = tr.resume_lane(lane);

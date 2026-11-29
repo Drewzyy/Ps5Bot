@@ -806,6 +806,13 @@ pub fn render_memory(m: &learning::MemoryData, my_notes: &str) -> String {
             s.push_str(&format!("- {x}\n"));
         }
     }
+    s.push_str("\n## Strategy allocator\n\n");
+    if m.allocator.is_empty() {
+        s.push_str("Nothing decided yet.\n");
+    }
+    for x in m.allocator.iter().take(30) {
+        s.push_str(&format!("- {x}\n"));
+    }
     s.push_str("\n## Your rules in use\n\n");
     match &m.rules {
         Some(r) if !r.directives.is_empty() => {
@@ -826,8 +833,20 @@ pub fn write_memory(db: &Db, now_ms: i64) {
     if m.ts == 0 {
         m.ts = now_ms;
     }
+    m.allocator = db.kv_get("alloc.memory_lines").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
     let existing = std::fs::read_to_string(root.join(FOLDER).join("Memory.md")).unwrap_or_default();
     put(db, &root, "Memory.md", &render_memory(&m, &my_notes_of(&existing)));
+}
+
+/// The weekly "Strategy league" note: standings and weight changes of the Strategy allocator (does nothing when no vault is connected).
+pub fn on_strategy_league(db: &Db, now_ms: i64, text: &str) {
+    let Some((root, st)) = root_if_on(db) else { return };
+    if !st.lessons {
+        return;
+    }
+    let body = format!("---\n{MARKER}\ntype: strategy-league\ntags: [lesson, strategy-league, paper-only]\n---\n\n# Strategy league\n\n#lesson #strategy-league\n\nWeek ending {}.\n\n{text}\n[[Index]]\n", iso_local(now_ms));
+    put(db, &root, &format!("Lessons/{} Strategy league.md", day_of(now_ms)), &body);
+    write_index(db, &root, now_ms);
 }
 
 /// obsidian:// link that opens Memory.md (empty when no vault is connected).

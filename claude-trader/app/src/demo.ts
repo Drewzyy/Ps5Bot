@@ -273,8 +273,23 @@ export function demoEvents(): EngineEvent[] {
     ] },
     limits: "Backtests skip the checks that need the network (RugCheck, X, the funder chain, holders, metadata), so the real bot would take fewer of these trades. Treat every number here as an upper bound.",
   });
+  // Strategy allocator: DEMO weights per lane, shown for the Cold mode the market demo is in
+  const modeRow = (mode: string, weight: number, status: string, reason: string, trades: number) => ({ mode, weight, status, reason, trades });
+  const demoAlloc = (name: string, lane: string, weight: number, status: string, reason: string, trades: number, lo: number | null, hi: number | null, byMode: ReturnType<typeof modeRow>[], sharedWith: string[] = []) => ({
+    lane, name, weight, sizeSol: weight <= 0 ? 0 : Math.max(0.053, 0.1 * weight), maxOpen: weight <= 0 ? 0 : Math.max(1, Math.round(3 * weight)), status, reason, trades, ciLowPct: lo, ciHighPct: hi, byMode, sharedWith,
+  });
+  const allocRows = [
+    demoAlloc("Graduation confirm (DEMO)", "grad-confirm", 0.62, "exploring", "Exploring in cold mode: 9 of 30 trades", 34, 0.6, 19.4, [modeRow("hot", 1, "winning", "Winning in hot mode: CI above 0 (+1.4% or better per trade)", 14), modeRow("normal", 1, "winning", "Winning in normal mode: CI above 0 (+0.9% or better per trade)", 11), modeRow("cold", 0.62, "exploring", "Exploring in cold mode: 9 of 30 trades", 9)]),
+    demoAlloc("Breakout (DEMO)", "breakout", 0.45, "unclear", "Unclear: CI includes 0, sized by sampling", 63, -3.4, 4.9, [modeRow("hot", 0.7, "unclear", "Unclear in hot mode: CI includes 0, sized by sampling", 21), modeRow("normal", 0.45, "unclear", "Unclear in normal mode: CI includes 0, sized by sampling", 33), modeRow("cold", 0.45, "exploring", "Exploring in cold mode: 9 of 30 trades", 9)]),
+    demoAlloc("Momentum, TJR and Insentos preset (DEMO)", "tjr-preset-momentum", 0.2, "exploring", "Exploring: 14 of 30 trades", 14, null, null, [modeRow("hot", 0.2, "exploring", "Exploring in hot mode: 3 of 30 trades", 3), modeRow("normal", 0.2, "exploring", "Exploring in normal mode: 11 of 30 trades", 11), modeRow("cold", 0.2, "exploring", "Exploring in cold mode: 0 of 30 trades", 0)], ["Momentum, Setuh preset (DEMO)"]),
+    demoAlloc("Momentum, Setuh preset (DEMO)", "setuh-preset-momentum", 0.05, "exploring", "Exploring: 9 of 30 trades", 9, null, null, [modeRow("hot", 0.05, "exploring", "Exploring in hot mode: 2 of 30 trades", 2), modeRow("normal", 0.05, "exploring", "Exploring in normal mode: 7 of 30 trades", 7), modeRow("cold", 0.05, "exploring", "Exploring in cold mode: 0 of 30 trades", 0)], ["Momentum, TJR and Insentos preset (DEMO)"]),
+    demoAlloc("Quick scalp (DEMO)", "quick-scalp", 0, "paused", "Paused in cold mode: losing (CI below 0 after 31 trades)", 48, -6.0, 1.0, [modeRow("hot", 0.4, "unclear", "Unclear in hot mode: CI includes 0, sized by sampling", 17), modeRow("normal", 0.05, "unclear", "Unclear in normal mode: CI includes 0, sized by sampling", 31), modeRow("cold", 0, "paused", "Paused in cold mode: losing (CI below 0 after 31 trades)", 31)]),
+    demoAlloc("Early crowd (DEMO)", "early-crowd", 0, "paused", "Paused: losing", 52, -14.2, -0.9, [modeRow("hot", 0, "paused", "Paused: losing", 20), modeRow("normal", 0, "paused", "Paused: losing", 24), modeRow("cold", 0, "paused", "Paused: losing", 8)]),
+  ];
+  const allocChamp = { lane: "grad-confirm", name: "Graduation confirm (DEMO)", proven: true, trades: 34, winRatePct: 55.9, netPnlSol: 0.388, meanRetPct: 11.4, ciLowPct: 0.6, ciHighPct: 19.4, profitFactor: 1.62, weight: 0.62, text: "Best lower end of the 95% range of the mean return: +0.6% per trade after 34 trades." };
   ev.push({
     type: "lanes", ts: NOW, minTrades: 30,
+    allocator: { enabled: true, floorPct: 5, minTrades: 30, mode: "cold", champion: allocChamp, rows: allocRows, demo: true },
     lanes: labLanes.map((l) => ({ lane: l.lane, name: l.name, on: l.lane !== "deep-sprint", paused: l.lane === "early-crowd" ? "Paused by itself: the 95% range is below 0 after 52 trades (DEMO)" : "", open: l.lane === "breakout" ? 1 : 0, board: bd(Math.floor(l.b.trades / 3), Math.floor(l.b.wins / 3), l.b.netPnlSol / 3, null, null, l.b.profitFactor, l.b.maxDrawdownSol / 2, "not-enough", NE), driftSignals: 5, drift1sPct: 1.5, drift25sPct: 3.9, switchable: true, opts: demoOpts(l.lane) })),
   });
   // Market mode and metas: DEMO numbers only (a Cold reading with its reasons, and one meta with a runner and three betas)

@@ -92,6 +92,8 @@ pub struct Trader {
     recheck_at: Mutex<HashMap<i64, i64>>,
     /// Position id -> runner mint of the meta a beta position was bought in.
     meta_runner: Mutex<HashMap<i64, Option<String>>>,
+    /// The Strategy allocator: weights per lane and market mode, and the groups of lanes that buy the same coins.
+    pub alloc: Mutex<crate::allocator::AllocState>,
 }
 
 /// The current market mode and the reading behind it.
@@ -189,7 +191,8 @@ impl Trader {
         let saved_mode = db.kv_get("market.mode").and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()).map(|v| ModeState { mode: crate::market_mode::Mode::parse(v["mode"].as_str().unwrap_or("")), since_ms: v["since"].as_i64().unwrap_or(0), points: v["points"].as_f64().unwrap_or(0.0), factors: serde_json::from_value(v["factors"].clone()).unwrap_or_default(), updated_ms: v["ts"].as_i64().unwrap_or(0) }).unwrap_or_default();
         let user_opts: std::collections::BTreeMap<String, crate::config::LaneOpts> = db.kv_get("lane.opts").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         let learner = Arc::new(Learner::new(db.clone(), Some(hub.clone()), &cfg));
-        Arc::new(Trader {
+        let alloc_cfg = crate::allocator::load_cfg(&db, &cfg.strategies.allocator);
+        let t = Arc::new(Trader {
             learner,
             cfg,
             db,
@@ -218,7 +221,21 @@ impl Trader {
             user_opts: Mutex::new(user_opts),
             recheck_at: Mutex::new(HashMap::new()),
             meta_runner: Mutex::new(HashMap::new()),
-        })
+            alloc: Mutex::new(crate::allocator::AllocState { cfg: alloc_cfg, ..Default::default() }),
+        });
+        // weights from the recorded trades, so a restart keeps what was learned
+        t.alloc_rebuild_all(now);
+        t
+    }
+
+    /// SOL the given lanes (all but `except`) hold in one coin right now.
+    pub fn coin_exposure(&self, lanes: &[String], mint: &str, except: &str) -> f64 {
+        self.lanes.iter().filter(|l| l.style != except && lanes.iter().any(|g| *g == l.style)).map(|l| l.live.lock().unwrap().values().filter(|p| p.mint == mint).map(|p| p.size_sol).sum::<f64>()).sum()
+    }
+
+    /// The fee that must stay under 1% of a trade (priority fee plus tip).
+    pub fn fee_gate_sol(&self) -> f64 {
+        self.fees.priority_sol + self.fees.jito_sol
     }
 
     // ------------------------------------------------------------ lane switches and auto-pause (SPEC 6d)
@@ -493,7 +510,12 @@ impl Trader {
 
     /// The open-position limit in the current mode.
     pub fn max_open_now(&self, style: &str) -> usize {
-        crate::market_mode::max_open(&self.cfg.market_mode, self.market_mode(), self.normal_max_open(style))
+        let by_mode = crate::market_mode::max_open(&self.cfg.market_mode, self.market_mode(), self.normal_max_open(style));
+        // the Strategy allocator: a lane that loses or is still unproven holds fewer positions at once
+        match self.alloc_open_limit(style, by_mode) {
+            Some(l) => l.min(by_mode),
+            None => by_mode,
+        }
     }
 
     /// Is this lane paused by the current market mode (Cold pauses the fresh-launch lanes)?
@@ -766,6 +788,19 @@ impl Trader {
             self.block(style, p, "MARKET_COLD_LANE", "The market mode is Cold: this fresh-launch lane is paused.");
             return Err("MARKET_COLD_LANE".into());
         }
+        // the Strategy allocator: no entries while the lane is paused in this market mode, and no more open positions than its weight allows
+        let alloc_w = self.alloc_weight(style);
+        if self.alloc_applies(style) {
+            if alloc_w <= 0.0 {
+                let why = self.alloc.lock().unwrap().rows.get(style).and_then(|r| r.iter().find(|w| w.mode == mode.name()).map(|w| w.reason.clone())).unwrap_or_else(|| "Paused: losing".into());
+                self.block(style, p, "ALLOC_PAUSED", &format!("Strategy allocator: {why}."));
+                return Err("ALLOC_PAUSED".into());
+            }
+            if self.lane_open(style) >= self.max_open_now(style) {
+                self.block(style, p, "ALLOC_MAX_OPEN", &format!("Strategy allocator: this lane's weight is {:.0}%, so at most {} open position(s).", alloc_w * 100.0, self.max_open_now(style)));
+                return Err("ALLOC_MAX_OPEN".into());
+            }
+        }
         if mode == crate::market_mode::Mode::Cold && self.lane_open(style) >= self.max_open_now(style) {
             self.block(style, p, "MARKET_COLD_MAX_OPEN", &format!("The market mode is Cold: at most {} open position(s) in this lane.", self.max_open_now(style)));
             return Err("MARKET_COLD_MAX_OPEN".into());
@@ -808,6 +843,13 @@ impl Trader {
         // Cold halves the size; Hot and Normal are the same size (the factor never goes above 1: the dial can only reduce risk)
         let mode_mult = crate::market_mode::size_mult(&self.cfg.market_mode, mode);
         let size = scaled_size(self.cfg.strategies.fixed_size_for(style).unwrap_or_else(|| lane.risk.lock().unwrap().size()), p.size_factor * mode_mult);
+        // the Strategy allocator scales the size down by the lane's weight (never up), then the correlation guard keeps one coin from double exposure
+        let size = self.alloc_size(style, size);
+        let size = self.alloc_coin_room(style, &p.mint, size);
+        if size <= 0.0 {
+            self.block(style, p, "ALLOC_COIN_FULL", "Strategy allocator: lanes that keep buying the same coins already hold the most one coin may carry.");
+            return Err("ALLOC_COIN_FULL".into());
+        }
         // fill drift (SPEC 6d): what the same buy would have paid at the signal, 1 s later and 2.5 s later, for every lane
         self.log_fill_drift(style, p, size, now);
         let (tokens, quote_price, after) = self.exec.quote_buy(&curve, size);
@@ -863,6 +905,7 @@ impl Trader {
                 pos.entry_ms = now;
                 pos.fill_buy(f.entry_price, f.tokens, mcap_usd, &f.fees, f.slippage_pct)?;
                 self.db.save_position(&pos);
+                self.alloc_on_entry(pos.id, style, &p.mint, now);
                 let mut feats = p.features.clone();
                 feats.market_mode = mode.name().to_string();
                 self.learner.record_features(pos.id, style, &feats);
@@ -1251,6 +1294,8 @@ impl Trader {
         // the learning journal: one entry per closed trade, then a review or a shadow verdict if one is due
         let fx = self.learner.on_close(&pos);
         self.apply_effects(fx);
+        // the Strategy allocator learns from every closed paper trade at once
+        self.alloc_on_close(&pos, exit_ms);
         // Obsidian vault (does nothing unless connected in Settings > Connectors)
         crate::vault::on_trade_closed(&self.db, &pos);
         // outgoing connectors (Discord, generic webhook): the trade as it really closed
@@ -1452,6 +1497,15 @@ impl Trader {
                 if n % 10 == 5 {
                     me.hub.emit(EngineEvent::Lanes(Box::new(crate::lab::lanes_view(&me, now_ms()))));
                 }
+                // lanes that buy the same coins share an allocation (a few seconds of database work every 5 minutes)
+                if n % 300 == 17 {
+                    me.alloc_refresh_groups(now_ms());
+                }
+                // the weekly Strategy league note and Memory.md
+                if n % 600 == 123 {
+                    let v = crate::lab::lanes_view(&me, now_ms());
+                    me.alloc_weekly(&v.allocator, now_ms(), false);
+                }
                 n += 1;
                 let open: usize = me.lanes.iter().map(|l| l.live.lock().unwrap().len()).sum();
                 let halted = me.lanes.first().and_then(|l| l.risk.lock().unwrap().halt.clone());
@@ -1487,6 +1541,8 @@ mod tests {
         c.paper_fill.sell_fail_pct = 0.0;
         c.paper_fill.delay_ms_min = 0;
         c.paper_fill.delay_ms_max = 0;
+        // the Strategy allocator has its own tests below; the older tests check sizes and limits of the lanes themselves
+        c.strategies.allocator.enabled = false;
         c
     }
 
@@ -2144,6 +2200,203 @@ mod tests {
         let p = db.position_by_id(id).unwrap();
         assert_eq!((p.state, p.exit_reason.as_str()), (PosState::Closed, "kill-switch"));
         assert!(p.failed_sol >= 0.0 && p.sell_fails == 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------- the Strategy allocator
+
+    fn alloc_cfg_on() -> Config {
+        let mut c = test_cfg();
+        c.strategies.allocator.enabled = true;
+        c
+    }
+
+    fn feed_trades(t: &Trader, lane: &str, mode: &str, rets: &[f64], ts0: i64) {
+        for (i, r) in rets.iter().enumerate() {
+            t.alloc_store_trade(10_000 + ts0 + i as i64 + mode.len() as i64 * 100_000, lane, &format!("C{i}"), mode, ts0 + i as i64, r * 0.1, *r);
+        }
+    }
+
+    fn good() -> Vec<f64> {
+        (0..40).map(|i| if i % 5 == 0 { -0.01 } else { 0.03 }).collect()
+    }
+
+    fn bad() -> Vec<f64> {
+        (0..40).map(|i| if i % 5 == 0 { 0.01 } else { -0.03 }).collect()
+    }
+
+    #[tokio::test]
+    async fn the_allocator_starts_a_new_lane_at_the_floor_scales_a_winner_to_full_size_and_never_goes_above_the_configured_size() {
+        let dir = std::env::temp_dir().join(format!("ct-alloc-a-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(alloc_cfg_on(), db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        let mut sim2 = Sim::new("MINT2");
+        seed_mint(&t, &mut sim2, "MINT2");
+        // a lane with no trades yet: the floor, which is the smallest size that passes the fee gate
+        let a = t.try_enter("proof-momentum", &pick()).await.unwrap();
+        let first = db.position_by_id(a).unwrap().size_sol;
+        assert!((first - t.alloc_min_viable()).abs() < 1e-9 && first < 0.1, "{first}");
+        assert!((t.alloc_weight("proof-momentum") - 0.05).abs() < 1e-9);
+        // the baseline momentum lane is not steered
+        assert_eq!(t.alloc_weight("momentum"), 1.0);
+        // 40 winning trades: the whole range is above 0, so the full configured size (and never above it)
+        feed_trades(&t, "proof-momentum", "normal", &good(), now_ms() - 100_000);
+        t.alloc_update_lane("proof-momentum", now_ms());
+        assert!((t.alloc_weight("proof-momentum") - 1.0).abs() < 1e-9);
+        let b = t.try_enter("proof-momentum", &pick_of("MINT2")).await.unwrap();
+        assert!((db.position_by_id(b).unwrap().size_sol - 0.1).abs() < 1e-9, "full size, not above the fixed 0.1");
+        // switched off: every lane is back to its own size
+        t.alloc_set("enabled", "off").unwrap();
+        assert_eq!(t.alloc_weight("proof-momentum"), 1.0);
+        assert!(t.alloc_set("floor", "80").is_err() && t.alloc_set("min", "3").is_err(), "out of range values are refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_lane_can_be_winning_in_one_market_mode_and_paused_in_another() {
+        let dir = std::env::temp_dir().join(format!("ct-alloc-b-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(alloc_cfg_on(), db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        let mut sim2 = Sim::new("MINT2");
+        seed_mint(&t, &mut sim2, "MINT2");
+        let now = now_ms();
+        feed_trades(&t, "proof-momentum", "hot", &good(), now - 200_000);
+        feed_trades(&t, "proof-momentum", "cold", &bad(), now - 100_000);
+        t.alloc_update_lane("proof-momentum", now);
+        let rows = t.alloc.lock().unwrap().rows.get("proof-momentum").cloned().unwrap();
+        let by = |m: &str| rows.iter().find(|r| r.mode == m).unwrap().clone();
+        assert_eq!((by("hot").status.as_str(), by("hot").weight), ("winning", 1.0));
+        assert_eq!((by("cold").status.as_str(), by("cold").weight), ("paused", 0.0));
+        assert_eq!(by("normal").status, "exploring");
+        // Cold: no entry for this lane
+        t.set_market_mode(&reading(crate::market_mode::Mode::Cold), now_ms());
+        assert_eq!(t.try_enter("proof-momentum", &pick()).await.unwrap_err(), "ALLOC_PAUSED");
+        assert!(db.decisions_for_mint("TESTMINT").iter().any(|d| d.reason == "ALLOC_PAUSED" && d.detail.contains("in cold mode")));
+        // Hot: full size again
+        t.set_market_mode(&reading(crate::market_mode::Mode::Hot), now_ms());
+        let id = t.try_enter("proof-momentum", &pick_of("MINT2")).await.unwrap();
+        assert!((db.position_by_id(id).unwrap().size_sol - 0.1).abs() < 1e-9);
+        assert_eq!(t.learner.features_of(id).unwrap().market_mode, "hot");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_clear_loser_is_held_at_the_floor_and_an_exploring_lane_keeps_half_its_open_slots() {
+        let dir = std::env::temp_dir().join(format!("ct-alloc-c-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(alloc_cfg_on(), db.clone(), &dir);
+        // proof-momentum normally holds 3: exploring keeps 2, a loser 1, the existing auto-pause none
+        assert_eq!(t.max_open_now("proof-momentum"), 2);
+        feed_trades(&t, "proof-momentum", "", &bad(), now_ms() - 100_000);
+        t.alloc_update_lane("proof-momentum", now_ms());
+        assert_eq!(t.alloc_row_now("proof-momentum", "all").unwrap().status, "losing");
+        assert!((t.alloc_weight("proof-momentum") - 0.05).abs() < 1e-9, "the floor, not zero");
+        assert_eq!(t.max_open_now("proof-momentum"), 1);
+        t.pause_lane("proof-momentum", "Paused after 40 trades: test");
+        t.alloc_update_lane("proof-momentum", now_ms());
+        assert_eq!(t.alloc_weight("proof-momentum"), 0.0);
+        assert_eq!(t.max_open_now("proof-momentum"), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lanes_that_keep_buying_the_same_coins_share_the_allocation_and_one_coin_cannot_get_double_exposure() {
+        let dir = std::env::temp_dir().join(format!("ct-alloc-d-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let mut cfg = alloc_cfg_on();
+        cfg.risk.max_trade_sol = 0.12; // the most one coin may carry
+        let (t, _h) = mk(cfg, db.clone(), &dir);
+        let mut sim = Sim::new("TESTMINT");
+        seed(&t, &mut sim);
+        let lanes = ["proof-momentum", "quick-scalp", "setuh-dip"];
+        let now = now_ms();
+        for l in lanes {
+            feed_trades(&t, l, "normal", &good(), now - 100_000);
+            t.alloc_update_lane(l, now);
+        }
+        // the three lanes bought the same 20 coins over the last days
+        for i in 0..20 {
+            for (k, l) in lanes.iter().enumerate() {
+                t.alloc_store_entry(i * 10 + k as i64, l, &format!("COIN{i}"), now - 3_600_000);
+            }
+        }
+        t.alloc_refresh_groups(now);
+        assert_eq!(t.alloc.lock().unwrap().groups.len(), 1);
+        // three winners of weight 1 split one allocation: a third each
+        assert!((t.alloc_weight("proof-momentum") - 1.0 / 3.0).abs() < 1e-9);
+        let a = t.try_enter("proof-momentum", &pick()).await.unwrap();
+        let b = t.try_enter("quick-scalp", &pick()).await.unwrap();
+        let sa = db.position_by_id(a).unwrap().size_sol;
+        let sb = db.position_by_id(b).unwrap().size_sol;
+        assert!(sa <= 0.1 + 1e-9 && sb <= 0.1 + 1e-9);
+        // the third lane finds the coin full: the group already holds close to the 0.12 limit
+        let held = sa + sb;
+        let third = t.try_enter("setuh-dip", &pick()).await;
+        if held + t.alloc_min_viable() > 0.12 + 1e-9 {
+            assert_eq!(third.unwrap_err(), "ALLOC_COIN_FULL");
+        } else {
+            let sc = db.position_by_id(third.unwrap()).unwrap().size_sol;
+            assert!(held + sc <= 0.12 + 1e-9, "{held} + {sc}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_weights_survive_a_restart_from_sqlite() {
+        let dir = std::env::temp_dir().join(format!("ct-alloc-e-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db").to_string_lossy().to_string();
+        let now = now_ms();
+        let before = {
+            let db = Arc::new(Db::open(&path).unwrap());
+            let (t, _h) = mk(alloc_cfg_on(), db, &dir);
+            feed_trades(&t, "proof-momentum", "hot", &good(), now - 200_000);
+            feed_trades(&t, "proof-momentum", "cold", &bad(), now - 100_000);
+            feed_trades(&t, "quick-scalp", "normal", &bad()[..12], now - 100_000);
+            t.alloc_update_lane("proof-momentum", now);
+            t.alloc_update_lane("quick-scalp", now);
+            t.alloc_set("floor", "8").unwrap();
+            let rows = t.alloc.lock().unwrap().rows.clone();
+            rows
+        };
+        let db = Arc::new(Db::open(&path).unwrap());
+        let (t, _h) = mk(alloc_cfg_on(), db, &dir);
+        let after = t.alloc.lock().unwrap().rows.clone();
+        assert_eq!(after.get("proof-momentum"), before.get("proof-momentum"));
+        assert_eq!(after.get("quick-scalp"), before.get("quick-scalp"));
+        assert_eq!(t.alloc_cfg().exploration_floor_pct, 8.0, "the chosen floor is kept");
+        assert_eq!(t.alloc_row_now("proof-momentum", "hot").unwrap().status, "winning");
+        assert_eq!(t.alloc_row_now("proof-momentum", "cold").unwrap().status, "paused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_weekly_strategy_league_note_and_memory_are_written_to_the_vault() {
+        let dir = std::env::temp_dir().join(format!("ct-alloc-f-{}", now_ms()));
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(alloc_cfg_on(), db.clone(), &dir);
+        crate::vault::connect(&db, vault.to_str().unwrap()).unwrap();
+        let now = now_ms();
+        feed_trades(&t, "proof-momentum", "normal", &good(), now - 100_000);
+        feed_trades(&t, "quick-scalp", "normal", &bad(), now - 100_000);
+        t.alloc_update_lane("proof-momentum", now);
+        t.alloc_update_lane("quick-scalp", now);
+        let lanes = crate::lab::lanes_view(&t, now);
+        // not due in the first week; due when forced
+        assert!(!t.alloc_weekly(&lanes.allocator, now, false));
+        assert!(!t.alloc_weekly(&lanes.allocator, now + 86_400_000, false));
+        assert!(t.alloc_weekly(&lanes.allocator, now + 8 * 86_400_000, false));
+        let note = std::fs::read_dir(vault.join("Claude Trader").join("Lessons")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).find(|n| n.ends_with("Strategy league.md")).expect("the league note");
+        let text = std::fs::read_to_string(vault.join("Claude Trader").join("Lessons").join(note)).unwrap();
+        assert!(text.contains("# Strategy league") && text.contains(&crate::lab::lane_label("proof-momentum")) && text.contains("Best strategy right now") && text.contains("Weight changes this week"), "{text}");
+        let mem = std::fs::read_to_string(vault.join("Claude Trader").join("Memory.md")).unwrap();
+        assert!(mem.contains("## Strategy allocator") && mem.contains("winning"), "{mem}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

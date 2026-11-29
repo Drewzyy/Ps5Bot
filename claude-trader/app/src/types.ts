@@ -862,8 +862,52 @@ export interface LaneLive {
   switchable: boolean;
 }
 
+export interface ModeWeight { mode: string; weight: number; status: string; reason: string; trades: number }
+
+export interface AllocRow {
+  lane: string;
+  name: string;
+  weight: number;
+  sizeSol: number;
+  maxOpen: number;
+  status: string;
+  reason: string;
+  trades: number;
+  ciLowPct: number | null;
+  ciHighPct: number | null;
+  byMode: ModeWeight[];
+  sharedWith: string[];
+}
+
+export interface Champion {
+  lane: string;
+  name: string;
+  proven: boolean;
+  trades: number;
+  winRatePct: number;
+  netPnlSol: number;
+  meanRetPct: number;
+  ciLowPct: number | null;
+  ciHighPct: number | null;
+  profitFactor: number | null;
+  weight: number;
+  text: string;
+}
+
+/** The Strategy allocator: the best strategy right now and a weight for every lane (paper only). */
+export interface AllocView {
+  enabled: boolean;
+  floorPct: number;
+  minTrades: number;
+  mode: string;
+  champion: Champion | null;
+  rows: AllocRow[];
+  demo?: boolean;
+}
+
 export interface LanesView {
   ts: number;
   minTrades: number;
   lanes: LaneLive[];
+  allocator?: AllocView;
 }

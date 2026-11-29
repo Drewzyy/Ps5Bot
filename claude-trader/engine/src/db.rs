@@ -80,7 +80,14 @@ impl Db {
              CREATE TABLE IF NOT EXISTS fill_drift(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, lane TEXT NOT NULL, mint TEXT NOT NULL, symbol TEXT, signal_ms INTEGER NOT NULL,
                 size_sol REAL, p0 REAL NOT NULL DEFAULT 0, p1 REAL NOT NULL DEFAULT 0, p25 REAL NOT NULL DEFAULT 0);
-             CREATE INDEX IF NOT EXISTS fill_drift_lane ON fill_drift(lane);",
+             CREATE INDEX IF NOT EXISTS fill_drift_lane ON fill_drift(lane);
+             CREATE TABLE IF NOT EXISTS alloc_trades(
+                pos_id INTEGER PRIMARY KEY, lane TEXT NOT NULL, mint TEXT NOT NULL, mode TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL,
+                pnl_sol REAL NOT NULL, ret REAL NOT NULL);
+             CREATE INDEX IF NOT EXISTS alloc_trades_lane ON alloc_trades(lane);
+             CREATE TABLE IF NOT EXISTS alloc_entries(
+                pos_id INTEGER PRIMARY KEY, lane TEXT NOT NULL, mint TEXT NOT NULL, ts INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS alloc_entries_ts ON alloc_entries(ts);",
         )
         .map_err(|e| format!("db schema: {e}"))?;
         // older databases were created before the creator fee column existed

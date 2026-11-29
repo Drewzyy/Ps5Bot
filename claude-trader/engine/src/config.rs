@@ -565,6 +565,32 @@ pub struct ExtraLane {
     pub size_sol: f64,
 }
 
+/// The Strategy allocator (paper only): steers paper position size and open positions toward the lanes that work, per market mode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct AllocatorCfg {
+    pub enabled: bool,
+    /// The smallest share of a lane's size (and the one open slot it always keeps) while it explores or loses, in percent.
+    pub exploration_floor_pct: f64,
+    /// Closed trades a lane (or a lane in one market mode) needs before it is judged winning or losing.
+    pub min_trades: u32,
+}
+
+impl Default for AllocatorCfg {
+    fn default() -> Self {
+        AllocatorCfg { enabled: true, exploration_floor_pct: 5.0, min_trades: 30 }
+    }
+}
+
+impl AllocatorCfg {
+    pub fn check(&self) -> Result<(), String> {
+        if !self.exploration_floor_pct.is_finite() || !(1.0..=50.0).contains(&self.exploration_floor_pct) || !(10..=500).contains(&self.min_trades) {
+            return Err("strategies.allocator: the exploration floor is between 1 and 50 percent and the minimum trades between 10 and 500".into());
+        }
+        Ok(())
+    }
+}
+
 /// A live paper lane whose 95% range of the mean return is entirely below 0 after enough trades is paused (new entries only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
@@ -644,12 +670,13 @@ pub struct Strategies {
     pub watch_max_minutes: u32,
     pub idle_drop_minutes: u32,
     pub auto_pause: AutoPause,
+    pub allocator: AllocatorCfg,
     pub lab: LabCfg,
 }
 
 impl Default for Strategies {
     fn default() -> Self {
-        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), setuh_dip: SetuhDip::default(), monty_dip_entry: MontyDip::default(), monty_dip_entry_3x: MontyDip::arm_3x(), meta_beta: MetaBeta::default(), meta_runner_dip: MetaRunnerDip::default(), setuh_preset_momentum: PresetMomentum::setuh(), tjr_preset_momentum: PresetMomentum::tjr(), meta: MetaCfg::default(), presets: PresetsCfg::default(), structure: StructureCfg::default(), recheck: RecheckCfg::default(), lane_options: Default::default(), momentum_ref: MomentumRef::default(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), lab: LabCfg::default() }
+        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), setuh_dip: SetuhDip::default(), monty_dip_entry: MontyDip::default(), monty_dip_entry_3x: MontyDip::arm_3x(), meta_beta: MetaBeta::default(), meta_runner_dip: MetaRunnerDip::default(), setuh_preset_momentum: PresetMomentum::setuh(), tjr_preset_momentum: PresetMomentum::tjr(), meta: MetaCfg::default(), presets: PresetsCfg::default(), structure: StructureCfg::default(), recheck: RecheckCfg::default(), lane_options: Default::default(), momentum_ref: MomentumRef::default(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), allocator: AllocatorCfg::default(), lab: LabCfg::default() }
     }
 }
 
@@ -1303,6 +1330,7 @@ impl Strategies {
         if !(0.0..=90.0).contains(&self.lab.buy_fail_pct) || !(0.0..=90.0).contains(&self.lab.sell_fail_pct) || self.auto_pause.min_trades < 10 {
             return Err("strategies: fail rates between 0 and 90%, and the auto-pause needs at least 10 trades".into());
         }
+        self.allocator.check()?;
         Ok(())
     }
 }
@@ -1934,6 +1962,11 @@ mod tests {
         assert_eq!(st.meta_runner_dip, MetaRunnerDip::default());
         assert_eq!((st.setuh_preset_momentum.clone(), st.tjr_preset_momentum.clone()), (PresetMomentum::setuh(), PresetMomentum::tjr()));
         assert_eq!((st.meta.clone(), st.presets.clone(), st.structure.clone(), st.recheck.clone()), (MetaCfg::default(), PresetsCfg::default(), StructureCfg::default(), RecheckCfg::default()));
+        assert_eq!(c.strategies.allocator, AllocatorCfg::default());
+        assert!(c.strategies.allocator.enabled && c.strategies.allocator.exploration_floor_pct == 5.0 && c.strategies.allocator.min_trades == 30);
+        for (from, to) in [("\"explorationFloorPct\": 5", "\"explorationFloorPct\": 80"), ("\"explorationFloorPct\": 5", "\"explorationFloorPct\": 0"), ("\"allocator\": { \"enabled\": true, \"explorationFloorPct\": 5, \"minTrades\": 30 }", "\"allocator\": { \"enabled\": true, \"explorationFloorPct\": 5, \"minTrades\": 3 }")] {
+            assert!(Config::from_json(&CONFIG.replace(from, to)).is_err(), "{to}");
+        }
         assert_eq!(c.market_mode, MarketModeCfg::default());
         assert_eq!(c.slicing, SliceCfg::default());
         // the preset numbers are the ones the traders stated

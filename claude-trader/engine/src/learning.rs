@@ -1886,7 +1886,7 @@ impl Learner {
         for c in changes.iter().filter(|c| c.status == "awaiting-approval") {
             open.push(format!("{}: {} {} to {} won its test and waits for your approval.", c.lane, c.label, trim(c.before), trim(c.after)));
         }
-        MemoryData { ts: now, lanes, rejected, open_questions: open, best, worst, cross_lane: self.notes_of(Some("cross-lane"), 20).into_iter().map(|n| n.text).collect(), rules: self.rules_applied() }
+        MemoryData { ts: now, lanes, rejected, open_questions: open, best, worst, cross_lane: self.notes_of(Some("cross-lane"), 20).into_iter().map(|n| n.text).collect(), rules: self.rules_applied(), allocator: vec![] }
     }
 
     /// Keep the memory current: saved in SQLite (the source of truth) and mirrored to the vault's Memory.md when one is connected.
@@ -2222,6 +2222,9 @@ pub struct MemoryData {
     pub worst: Vec<String>,
     pub cross_lane: Vec<String>,
     pub rules: Option<RulesRead>,
+    /// What the Strategy allocator decided (plain lines, filled in when Memory.md is written).
+    #[serde(default)]
+    pub allocator: Vec<String>,
 }
 
 pub fn memory_saved(db: &Db) -> Option<MemoryData> {

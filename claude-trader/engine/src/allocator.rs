@@ -1,0 +1,961 @@
+//! Strategy allocator (paper only). About 25 paper lanes run at once; this steers paper attention toward the lanes that work while
+//! every lane keeps being tried.
+//!
+//! - Each lane gets a weight between the exploration floor and 1 for every market mode (hot, normal, cold) and overall. The weight
+//!   comes from a Bayesian bandit (Thompson sampling) on the net return per trade after fees, plus the 95% bootstrap range of
+//!   the mean return the leaderboard already computes (`leaderboard.rs`).
+//! - A lane with fewer than `minTrades` trades is exploring and keeps at least the floor, so it keeps getting trades.
+//! - A clear loser (range upper end below 0 after `minTrades` trades) drops to the floor; in one market mode it is paused for that
+//!   mode (one probe trade a day). The existing auto-pause still pauses the lane everywhere.
+//! - A clear winner (range lower end above 0) gets the full size.
+//! - The weight scales the lane's position size (never above its configured size) and its open positions.
+//! - Correlation guard: lanes that keep buying the same coins share one allocation, and the lanes of a group together never hold
+//!   more than the largest configured trade size in one coin.
+//!
+//! Everything here is a number that changes how big and how many PAPER positions a lane may open. It never places a real order.
+
+use crate::config::AllocatorCfg;
+use crate::leaderboard::{self, Point};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MODES: [&str; 3] = ["hot", "normal", "cold"];
+/// A lane's overall row (all market modes together).
+pub const ALL: &str = "all";
+/// Pseudo-trades of prior belief (the lane's overall mean, or 0 for a lane with no history).
+const PRIOR_TRADES: f64 = 5.0;
+/// Spread of one trade's return that the prior assumes (10%), until the lane's own trades say otherwise.
+const PRIOR_SD: f64 = 0.10;
+/// A sampled mean return per trade at or above this (3% after fees) earns the full size.
+const TARGET_RET: f64 = 0.03;
+/// Fewer trades than this (and no history to lean on): exactly the floor, no sampling yet.
+const WARMUP_TRADES: u32 = 5;
+/// A lane paused in one mode gets one probe trade after this long without a trade in that mode.
+pub const RETEST_MS: i64 = 24 * 3_600_000;
+/// Correlation guard: a lane needs this many distinct coins in the window, and at least this share of the smaller lane's coins
+/// must also be bought by the other lane.
+pub const CORR_MIN_COINS: usize = 10;
+pub const CORR_OVERLAP: f64 = 0.6;
+pub const CORR_WINDOW_MS: i64 = 14 * 86_400_000;
+/// An exploring lane keeps at least this share of its open positions so its trades keep coming.
+const EXPLORE_OPEN_SHARE: f64 = 0.5;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Weight {
+    /// "all", "hot", "normal" or "cold".
+    pub mode: String,
+    /// 0 = no new entries, otherwise the floor up to 1.
+    pub weight: f64,
+    /// exploring, winning, unclear, losing, paused, probing or off.
+    pub status: String,
+    /// Plain words: "Exploring: 12 of 30 trades".
+    pub reason: String,
+    pub trades: u32,
+    pub mean_ret_pct: f64,
+    pub ci_low_pct: Option<f64>,
+    pub ci_high_pct: Option<f64>,
+    pub last_ts: i64,
+}
+
+// ------------------------------------------------------------------ Thompson sampling (pure)
+
+/// splitmix64: a small seeded generator, so the same seed always gives the same draws.
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// One standard normal draw (Box-Muller) from a seed.
+pub fn normal_draw(seed: u64) -> f64 {
+    let mut s = seed ^ 0xA5A5_5A5A_1234_5678;
+    let u1 = ((splitmix(&mut s) >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
+    let u2 = (splitmix(&mut s) >> 11) as f64 / (1u64 << 53) as f64;
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+/// Posterior of the mean return per trade: a normal prior worth `PRIOR_TRADES` pseudo-trades around `prior_mean`, updated with the
+/// lane's returns. Returns (mean, standard deviation of the mean).
+pub fn posterior(rets: &[f64], prior_mean: f64) -> (f64, f64) {
+    let n = rets.len() as f64;
+    let xbar = if n > 0.0 { rets.iter().sum::<f64>() / n } else { 0.0 };
+    let var = if n > 1.0 { rets.iter().map(|r| (r - xbar).powi(2)).sum::<f64>() / (n - 1.0) } else { 0.0 };
+    let k = PRIOR_TRADES + n;
+    let mean = (PRIOR_TRADES * prior_mean + n * xbar) / k;
+    let pooled = ((PRIOR_TRADES * PRIOR_SD * PRIOR_SD + (n - 1.0).max(0.0) * var) / (PRIOR_TRADES + (n - 1.0).max(0.0))).sqrt();
+    (mean, pooled / k.sqrt())
+}
+
+/// One Thompson draw of the mean return per trade.
+pub fn thompson_draw(rets: &[f64], prior_mean: f64, seed: u64) -> f64 {
+    let (m, sd) = posterior(rets, prior_mean);
+    m + sd * normal_draw(seed)
+}
+
+/// A sampled mean return as a weight: 0 and below is the floor, `TARGET_RET` and above is 1.
+pub fn draw_to_weight(theta: f64, floor: f64) -> f64 {
+    (theta / TARGET_RET).clamp(floor, 1.0)
+}
+
+/// A seed from the lane, the mode and its trades, so a weight is the same for the same trades and changes with each new trade.
+pub fn seed_of(lane: &str, mode: &str, pts: &[Point]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for b in lane.bytes().chain(std::iter::once(b'|')).chain(mode.bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^ (pts.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((pts.iter().map(|p| p.ret).sum::<f64>() * 1e9) as i64 as u64)
+}
+
+pub struct Input<'a> {
+    pub mode: &'a str,
+    pub points: &'a [Point],
+    /// The lane's overall mean return and trade count (what a mode row leans on while it has few trades of its own).
+    pub prior_mean: f64,
+    pub prior_trades: u32,
+    pub cfg: &'a AllocatorCfg,
+    pub resamples: u32,
+    pub now: i64,
+    /// The note of the existing auto-pause, when the lane is paused everywhere.
+    pub paused: Option<&'a str>,
+    pub seed: u64,
+}
+
+fn mode_words(mode: &str) -> String {
+    if mode == ALL { String::new() } else { format!(" in {mode} mode") }
+}
+
+/// The weight of one lane in one mode.
+pub fn weigh(i: &Input) -> Weight {
+    let floor = (i.cfg.exploration_floor_pct / 100.0).clamp(0.0, 1.0);
+    let min = i.cfg.min_trades;
+    let n = i.points.len() as u32;
+    let last_ts = i.points.iter().map(|p| p.ts).max().unwrap_or(0);
+    let b = leaderboard::board(i.points, min, i.resamples);
+    let mk = |weight: f64, status: &str, reason: String| Weight { mode: i.mode.to_string(), weight, status: status.into(), reason, trades: n, mean_ret_pct: b.mean_ret_pct, ci_low_pct: b.ci_low_pct, ci_high_pct: b.ci_high_pct, last_ts };
+    if let Some(note) = i.paused {
+        let short = note.split(':').next().unwrap_or("").trim();
+        return mk(0.0, "paused", format!("Paused: losing ({short})"));
+    }
+    let rets: Vec<f64> = i.points.iter().map(|p| p.ret).collect();
+    if n < min {
+        let w = if n < WARMUP_TRADES && i.prior_trades < WARMUP_TRADES { floor } else { draw_to_weight(thompson_draw(&rets, i.prior_mean, i.seed), floor) };
+        return mk(w, "exploring", format!("Exploring{}: {n} of {min} trades", mode_words(i.mode)));
+    }
+    match (b.ci_low_pct, b.ci_high_pct) {
+        (Some(lo), _) if lo > 0.0 => mk(1.0, "winning", format!("Winning{}: CI above 0 ({lo:+.1}% or better per trade)", mode_words(i.mode))),
+        (_, Some(hi)) if hi < 0.0 => {
+            if i.mode != ALL && i.now - last_ts < RETEST_MS {
+                mk(0.0, "paused", format!("Paused{}: losing (CI below 0 after {n} trades)", mode_words(i.mode)))
+            } else if i.mode != ALL {
+                mk(floor, "probing", format!("Testing again{}: one trade after a day paused", mode_words(i.mode)))
+            } else {
+                mk(floor, "losing", format!("Losing: CI below 0 after {n} trades, held at the floor"))
+            }
+        }
+        _ => mk(draw_to_weight(thompson_draw(&rets, i.prior_mean, i.seed), floor), "unclear", format!("Unclear{}: CI includes 0, sized by sampling", mode_words(i.mode))),
+    }
+}
+
+// ------------------------------------------------------------------ size and open positions (pure)
+
+/// The smallest paper size that passes the fee gate (a fee over 1% of the size is refused), rounded up to 0.001 SOL.
+pub fn min_viable_size(fee_sol: f64) -> f64 {
+    ((fee_sol / 0.01) * 1.05 * 1000.0).ceil() / 1000.0
+}
+
+/// The size a lane trades: the configured size times the weight, never below the smallest size that passes the fee gate, and
+/// never above the configured size.
+pub fn sized(base: f64, weight: f64, min_viable: f64) -> f64 {
+    if weight <= 0.0 || !base.is_finite() || base <= 0.0 {
+        return 0.0;
+    }
+    let s = (base * weight.min(1.0)).max(min_viable.min(base)).min(base);
+    (s * 1e9).round() / 1e9
+}
+
+/// Open positions a lane may hold: its normal limit times the weight, at least 1 while it trades. An exploring lane keeps at least
+/// half its slots so its trades keep coming.
+pub fn open_limit(normal: usize, weight: f64, exploring: bool) -> usize {
+    if weight <= 0.0 {
+        return 0;
+    }
+    let by_weight = (normal as f64 * weight.min(1.0)).round() as usize;
+    let keep = if exploring { (normal as f64 * EXPLORE_OPEN_SHARE).ceil() as usize } else { 0 };
+    by_weight.max(keep).clamp(1, normal.max(1))
+}
+
+// ------------------------------------------------------------------ correlation guard (pure)
+
+/// Groups of lanes that keep buying the same coins. `entries` is (lane, coin) for recent entries.
+pub fn corr_groups(entries: &[(String, String)]) -> Vec<Vec<String>> {
+    let mut sets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (l, m) in entries {
+        sets.entry(l.as_str()).or_default().insert(m.as_str());
+    }
+    let lanes: Vec<&str> = sets.iter().filter(|(_, s)| s.len() >= CORR_MIN_COINS).map(|(l, _)| *l).collect();
+    let mut parent: Vec<usize> = (0..lanes.len()).collect();
+    fn find(p: &mut Vec<usize>, x: usize) -> usize {
+        if p[x] != x {
+            let r = find(p, p[x]);
+            p[x] = r;
+        }
+        p[x]
+    }
+    for a in 0..lanes.len() {
+        for b in a + 1..lanes.len() {
+            let (sa, sb) = (&sets[lanes[a]], &sets[lanes[b]]);
+            let inter = sa.intersection(sb).count() as f64;
+            if inter / sa.len().min(sb.len()) as f64 >= CORR_OVERLAP {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                if ra != rb {
+                    parent[rb.max(ra)] = ra.min(rb);
+                }
+            }
+        }
+    }
+    let mut by_root: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for i in 0..lanes.len() {
+        let r = find(&mut parent, i);
+        by_root.entry(r).or_default().push(lanes[i].to_string());
+    }
+    by_root.into_values().filter(|g| g.len() >= 2).collect()
+}
+
+/// A lane's share of its group's allocation: the group together gets what its best lane would get alone, split in proportion to the
+/// weights. A paused lane (0) stays 0; a lane that was at or above the floor never goes below it.
+pub fn shared_weight(lane: &str, weights: &BTreeMap<String, f64>, groups: &[Vec<String>], floor: f64) -> f64 {
+    let w = weights.get(lane).copied().unwrap_or(floor);
+    if w <= 0.0 {
+        return 0.0;
+    }
+    let Some(g) = groups.iter().find(|g| g.iter().any(|l| l == lane)) else { return w };
+    let ws: Vec<f64> = g.iter().map(|l| weights.get(l).copied().unwrap_or(floor)).collect();
+    let sum: f64 = ws.iter().sum();
+    let max = ws.iter().cloned().fold(0.0, f64::max);
+    if sum <= 0.0 {
+        return w;
+    }
+    (w * max / sum).max(floor.min(w))
+}
+
+// ------------------------------------------------------------------ the view the app shows
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeWeight {
+    pub mode: String,
+    pub weight: f64,
+    pub status: String,
+    pub reason: String,
+    pub trades: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AllocRow {
+    pub lane: String,
+    pub name: String,
+    /// The weight in the current market mode after sharing with correlated lanes.
+    pub weight: f64,
+    pub size_sol: f64,
+    pub max_open: u32,
+    pub status: String,
+    pub reason: String,
+    pub trades: u32,
+    pub ci_low_pct: Option<f64>,
+    pub ci_high_pct: Option<f64>,
+    pub by_mode: Vec<ModeWeight>,
+    /// Names of the lanes that keep buying the same coins and share this lane's allocation.
+    pub shared_with: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Champion {
+    pub lane: String,
+    pub name: String,
+    /// True when the lane has the trades to be judged; false is "leading so far".
+    pub proven: bool,
+    pub trades: u32,
+    pub win_rate_pct: f64,
+    pub net_pnl_sol: f64,
+    pub mean_ret_pct: f64,
+    pub ci_low_pct: Option<f64>,
+    pub ci_high_pct: Option<f64>,
+    pub profit_factor: Option<f64>,
+    pub weight: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AllocView {
+    pub enabled: bool,
+    pub floor_pct: f64,
+    pub min_trades: u32,
+    /// The market mode the weights shown are for.
+    pub mode: String,
+    pub champion: Option<Champion>,
+    pub rows: Vec<AllocRow>,
+}
+
+/// The lane with the highest lower end of the 95% range (among lanes with enough trades; else the best so far, marked unproven).
+pub fn pick_champion(cands: &[(String, String, leaderboard::Board, f64)], min_trades: u32) -> Option<Champion> {
+    let best = |need: u32| {
+        cands
+            .iter()
+            .filter(|(_, _, b, _)| b.trades >= need && b.ci_low_pct.is_some())
+            .max_by(|x, y| x.2.ci_low_pct.partial_cmp(&y.2.ci_low_pct).unwrap_or(std::cmp::Ordering::Equal).then(x.2.net_pnl_sol.partial_cmp(&y.2.net_pnl_sol).unwrap_or(std::cmp::Ordering::Equal)).then(y.0.cmp(&x.0)))
+    };
+    let (proven, c) = match best(min_trades) {
+        Some(c) => (true, c),
+        None => (false, best(10)?),
+    };
+    let b = &c.2;
+    let text = if proven {
+        format!("Best lower end of the 95% range of the mean return: {:+.1}% per trade after {} trades.", b.ci_low_pct.unwrap_or(0.0), b.trades)
+    } else {
+        format!("Leading so far, not proven: {} trades, fewer than the {} needed for a verdict.", b.trades, min_trades)
+    };
+    Some(Champion { lane: c.0.clone(), name: c.1.clone(), proven, trades: b.trades, win_rate_pct: b.win_rate_pct, net_pnl_sol: b.net_pnl_sol, mean_ret_pct: b.mean_ret_pct, ci_low_pct: b.ci_low_pct, ci_high_pct: b.ci_high_pct, profit_factor: b.profit_factor, weight: c.3, text })
+}
+
+/// What changed in a lane's weight, in plain words, or None when it did not move enough to mention.
+pub fn change_text(lane: &str, old: &Weight, new: &Weight) -> Option<String> {
+    if old.status != new.status {
+        return Some(format!("{lane}: {} to {} (weight {:.0}% to {:.0}%)", old.status, new.status, old.weight * 100.0, new.weight * 100.0));
+    }
+    if (old.weight - new.weight).abs() >= 0.25 {
+        return Some(format!("{lane}: weight {:.0}% to {:.0}% ({})", old.weight * 100.0, new.weight * 100.0, new.reason));
+    }
+    None
+}
+
+// ------------------------------------------------------------------ the Trader side
+
+use crate::lab::LaneLive;
+use crate::trader::Trader;
+
+#[derive(Debug, Clone, Default)]
+pub struct AllocState {
+    pub cfg: AllocatorCfg,
+    /// lane -> [all, hot, normal, cold]
+    pub rows: BTreeMap<String, Vec<Weight>>,
+    pub groups: Vec<Vec<String>>,
+    /// Weight changes since the last weekly note: (time, text).
+    pub changes: Vec<(i64, String)>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// The user's choices in Settings > Strategy Lab > Allocator (kv `alloc.settings`), over the shipped config.
+pub fn load_cfg(db: &crate::db::Db, base: &AllocatorCfg) -> AllocatorCfg {
+    let mut c = base.clone();
+    if let Some(v) = db.kv_get("alloc.settings").and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()) {
+        if let Some(b) = v["enabled"].as_bool() {
+            c.enabled = b;
+        }
+        if let Some(f) = v["floor"].as_f64() {
+            c.exploration_floor_pct = f;
+        }
+        if let Some(m) = v["min"].as_u64() {
+            c.min_trades = m as u32;
+        }
+        if c.check().is_err() {
+            return base.clone();
+        }
+    }
+    c
+}
+
+impl Trader {
+    /// Lanes the allocator steers: the strategy lanes and the sprint lane. The baseline momentum lane (it feeds the learning loop)
+    /// and the learning test lanes are not touched.
+    pub fn alloc_applies(&self, style: &str) -> bool {
+        let st = &self.cfg.strategies;
+        self.alloc.lock().unwrap().cfg.enabled && style != crate::learning::MAIN_LANE && !crate::learning::is_shadow(style) && (st.styles().iter().any(|s| s == style) || style == self.cfg.sprint.style)
+    }
+
+    fn alloc_lanes(&self) -> Vec<String> {
+        self.lanes.iter().map(|l| l.style.clone()).filter(|s| s != crate::learning::MAIN_LANE && !crate::learning::is_shadow(s) && (self.cfg.strategies.styles().iter().any(|x| x == s) || *s == self.cfg.sprint.style)).collect()
+    }
+
+    pub fn alloc_cfg(&self) -> AllocatorCfg {
+        self.alloc.lock().unwrap().cfg.clone()
+    }
+
+    /// Smallest paper size that passes the fee gate with the current fee model.
+    pub fn alloc_min_viable(&self) -> f64 {
+        min_viable_size(self.fee_gate_sol())
+    }
+
+    fn alloc_load_points(&self, lane: &str) -> Vec<(Point, String)> {
+        self.db.with_conn(|c| {
+            let mut st = match c.prepare("SELECT ts,pnl_sol,ret,mode FROM alloc_trades WHERE lane=? ORDER BY ts,pos_id") {
+                Ok(s) => s,
+                Err(_) => return vec![],
+            };
+            st.query_map([lane], |r| Ok((Point { ts: r.get(0)?, pnl_sol: r.get(1)?, ret: r.get(2)? }, r.get::<_, String>(3)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+        })
+    }
+
+    /// Compute the four rows of a lane from its recorded trades.
+    pub fn alloc_rows_for(&self, lane: &str, cfg: &AllocatorCfg, now: i64) -> Vec<Weight> {
+        let all = self.alloc_load_points(lane);
+        let rs = self.cfg.learning.bootstrap_resamples.min(1500);
+        let paused = self.lane_pause_note(lane);
+        let pts_all: Vec<Point> = all.iter().map(|(p, _)| *p).collect();
+        let overall_mean = crate::stats::mean(&pts_all.iter().map(|p| p.ret).collect::<Vec<_>>());
+        let mut out = vec![weigh(&Input { mode: ALL, points: &pts_all, prior_mean: 0.0, prior_trades: 0, cfg, resamples: rs, now, paused: paused.as_deref(), seed: seed_of(lane, ALL, &pts_all) })];
+        for m in MODES {
+            let pts: Vec<Point> = all.iter().filter(|(_, md)| md == m).map(|(p, _)| *p).collect();
+            out.push(weigh(&Input { mode: m, points: &pts, prior_mean: overall_mean, prior_trades: pts_all.len() as u32, cfg, resamples: rs, now, paused: paused.as_deref(), seed: seed_of(lane, m, &pts) }));
+        }
+        out
+    }
+
+    /// Recompute one lane after its trade closed (or the settings changed). Logs and remembers a change in the lane's status.
+    pub fn alloc_update_lane(&self, lane: &str, now: i64) {
+        let cfg = self.alloc_cfg();
+        let rows = self.alloc_rows_for(lane, &cfg, now);
+        let old = self.alloc.lock().unwrap().rows.insert(lane.to_string(), rows.clone());
+        if let Some(old) = old {
+            let mut notes = vec![];
+            for (o, n) in old.iter().zip(rows.iter()) {
+                if let Some(t) = change_text(&if o.mode == ALL { lane.to_string() } else { format!("{lane} ({})", o.mode) }, o, n) {
+                    notes.push(t);
+                }
+            }
+            if !notes.is_empty() {
+                let mut g = self.alloc.lock().unwrap();
+                for t in notes {
+                    self.hub.log(format!("ALLOCATOR {t}"));
+                    g.changes.push((now, t));
+                }
+                let keep = g.changes.len().saturating_sub(300);
+                g.changes.drain(..keep);
+                let j = serde_json::to_string(&g.changes).unwrap_or_default();
+                drop(g);
+                self.db.kv_set("alloc.changes", &j);
+            }
+        }
+        self.alloc_save();
+    }
+
+    fn alloc_save(&self) {
+        let (rows, groups) = {
+            let g = self.alloc.lock().unwrap();
+            (serde_json::to_string(&g.rows).unwrap_or_default(), serde_json::to_string(&g.groups).unwrap_or_default())
+        };
+        self.db.kv_set("alloc.rows", &rows);
+        self.db.kv_set("alloc.groups", &groups);
+        self.db.kv_set("alloc.memory_lines", &serde_json::to_string(&self.alloc_memory_lines(now_ms())).unwrap_or_default());
+    }
+
+    /// Fill the allocator tables from older closed trades the first time (so a lane with history is judged at once), then rows for
+    /// every lane. Called when the trader starts.
+    pub fn alloc_rebuild_all(&self, now: i64) {
+        if self.db.kv_get("alloc.backfilled").is_none() {
+            for p in self.db.closed_trades_all() {
+                if p.size_sol <= 0.0 {
+                    continue;
+                }
+                let mode = self.learner.features_of(p.id).map(|f| f.market_mode).filter(|m| MODES.contains(&m.as_str())).unwrap_or_default();
+                self.alloc_store_trade(p.id, &p.lane, &p.mint, &mode, p.exit_ms.unwrap_or(p.entry_ms), p.pnl_sol, p.pnl_sol / p.size_sol);
+            }
+            let rows: Vec<(i64, String, String, i64)> = self.db.with_conn(|c| c.prepare("SELECT id,lane,mint,entry_ms FROM positions WHERE size_sol>0 AND state<>'FAILED'").ok().map(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|it| it.flatten().collect()).unwrap_or_default()).unwrap_or_default());
+            for (id, lane, mint, ts) in rows {
+                self.alloc_store_entry(id, &lane, &mint, ts);
+            }
+            self.db.kv_set("alloc.backfilled", &now.to_string());
+        }
+        {
+            let saved: BTreeMap<String, Vec<Weight>> = self.db.kv_get("alloc.rows").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+            let changes: Vec<(i64, String)> = self.db.kv_get("alloc.changes").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+            let mut g = self.alloc.lock().unwrap();
+            g.rows = saved;
+            g.changes = changes;
+        }
+        let cfg = self.alloc_cfg();
+        for lane in self.alloc_lanes() {
+            let rows = self.alloc_rows_for(&lane, &cfg, now);
+            self.alloc.lock().unwrap().rows.insert(lane, rows);
+        }
+        self.alloc_refresh_groups(now);
+    }
+
+    pub(crate) fn alloc_store_trade(&self, pos_id: i64, lane: &str, mint: &str, mode: &str, ts: i64, pnl: f64, ret: f64) {
+        self.db.with_conn(|c| c.execute("INSERT OR REPLACE INTO alloc_trades(pos_id,lane,mint,mode,ts,pnl_sol,ret) VALUES(?,?,?,?,?,?,?)", rusqlite::params![pos_id, lane, mint, mode, ts, pnl, ret]).ok());
+    }
+
+    pub(crate) fn alloc_store_entry(&self, pos_id: i64, lane: &str, mint: &str, ts: i64) {
+        self.db.with_conn(|c| c.execute("INSERT OR REPLACE INTO alloc_entries(pos_id,lane,mint,ts) VALUES(?,?,?,?)", rusqlite::params![pos_id, lane, mint, ts]).ok());
+    }
+
+    /// A paper buy filled: remember (lane, coin) for the correlation guard.
+    pub fn alloc_on_entry(&self, pos_id: i64, lane: &str, mint: &str, now: i64) {
+        if self.alloc_lanes().iter().any(|l| l == lane) {
+            self.alloc_store_entry(pos_id, lane, mint, now);
+        }
+    }
+
+    /// A paper trade closed: record it with the market mode it was entered in, and update the lane's weights at once.
+    pub fn alloc_on_close(&self, pos: &crate::position::Position, now: i64) {
+        if !self.alloc_lanes().iter().any(|l| *l == pos.lane) || pos.size_sol <= 0.0 {
+            return;
+        }
+        let mode = self.learner.features_of(pos.id).map(|f| f.market_mode).filter(|m| MODES.contains(&m.as_str())).unwrap_or_else(|| self.market_mode().name().to_string());
+        self.alloc_store_trade(pos.id, &pos.lane, &pos.mint, &mode, pos.exit_ms.unwrap_or(now), pos.pnl_sol, pos.pnl_sol / pos.size_sol);
+        self.alloc_update_lane(&pos.lane, now);
+    }
+
+    /// Recompute the groups of lanes that keep buying the same coins (from the entries of the last 14 days).
+    pub fn alloc_refresh_groups(&self, now: i64) {
+        let entries: Vec<(String, String)> = self.db.with_conn(|c| c.prepare("SELECT lane,mint FROM alloc_entries WHERE ts>=? ORDER BY ts").ok().map(|mut s| s.query_map([now - CORR_WINDOW_MS], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default()).unwrap_or_default());
+        let groups = corr_groups(&entries);
+        let changed = {
+            let mut g = self.alloc.lock().unwrap();
+            let ch = g.groups != groups;
+            g.groups = groups;
+            ch
+        };
+        if changed {
+            self.alloc_save();
+        }
+    }
+
+    /// Change one allocator setting from the app: `enabled` on/off, `floor` percent, `min` trades. Saved, applied at once.
+    pub fn alloc_set(&self, key: &str, val: &str) -> Result<(), String> {
+        let mut c = self.alloc_cfg();
+        match key {
+            "enabled" => c.enabled = val == "on",
+            "floor" => c.exploration_floor_pct = val.parse::<f64>().map_err(|_| "the floor is a number of percent".to_string())?,
+            "min" => c.min_trades = val.parse::<u32>().map_err(|_| "the minimum trades is a whole number".to_string())?,
+            _ => return Err("the setting is enabled, floor or min".into()),
+        }
+        c.check()?;
+        // only what the user changed is saved, so the other values keep following config.json
+        let mut saved: serde_json::Value = self.db.kv_get("alloc.settings").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_else(|| serde_json::json!({}));
+        match key {
+            "enabled" => saved["enabled"] = serde_json::json!(c.enabled),
+            "floor" => saved["floor"] = serde_json::json!(c.exploration_floor_pct),
+            _ => saved["min"] = serde_json::json!(c.min_trades),
+        }
+        self.db.kv_set("alloc.settings", &saved.to_string());
+        self.alloc.lock().unwrap().cfg = c;
+        let now = now_ms();
+        for lane in self.alloc_lanes() {
+            self.alloc_update_lane(&lane, now);
+        }
+        Ok(())
+    }
+
+    pub fn alloc_row_now(&self, lane: &str, mode: &str) -> Option<Weight> {
+        self.alloc.lock().unwrap().rows.get(lane).and_then(|r| r.iter().find(|w| w.mode == mode).cloned())
+    }
+
+    /// The weight this lane trades with right now (current market mode, shared with correlated lanes). 1 for lanes the allocator
+    /// does not steer.
+    pub fn alloc_weight(&self, style: &str) -> f64 {
+        if !self.alloc_applies(style) {
+            return 1.0;
+        }
+        let mode = self.market_mode().name();
+        let (cfg, groups) = {
+            let g = self.alloc.lock().unwrap();
+            (g.cfg.clone(), g.groups.clone())
+        };
+        let floor = cfg.exploration_floor_pct / 100.0;
+        let mut ws: BTreeMap<String, f64> = BTreeMap::new();
+        if let Some(g) = groups.iter().find(|g| g.iter().any(|l| l == style)) {
+            for l in g {
+                ws.insert(l.clone(), self.alloc_row_now(l, mode).map(|w| w.weight).unwrap_or(floor));
+            }
+        }
+        ws.insert(style.to_string(), self.alloc_row_now(style, mode).map(|w| w.weight).unwrap_or(floor));
+        shared_weight(style, &ws, &groups, floor)
+    }
+
+    /// Is the lane exploring in the current mode (it keeps its open slots)? A lane that is a clear loser overall does not keep them.
+    fn alloc_exploring(&self, style: &str) -> bool {
+        let now = self.alloc_row_now(style, self.market_mode().name()).map(|w| w.status == "exploring").unwrap_or(true);
+        now && self.alloc_row_now(style, ALL).map(|w| w.status != "losing" && w.status != "paused").unwrap_or(true)
+    }
+
+    /// The open-position limit the allocator allows (None when it does not steer the lane).
+    pub fn alloc_open_limit(&self, style: &str, normal: usize) -> Option<usize> {
+        if !self.alloc_applies(style) {
+            return None;
+        }
+        Some(open_limit(normal, self.alloc_weight(style), self.alloc_exploring(style)))
+    }
+
+    /// The paper size after the weight (never above `size`, never below the smallest size that passes the fee gate).
+    pub fn alloc_size(&self, style: &str, size: f64) -> f64 {
+        if !self.alloc_applies(style) {
+            return size;
+        }
+        sized(size, self.alloc_weight(style), self.alloc_min_viable())
+    }
+
+    /// Correlation guard: lanes of one group together never hold more than the largest configured trade in one coin. Returns the
+    /// size the lane may still buy (at most `size`), or 0 when the coin is full.
+    pub fn alloc_coin_room(&self, style: &str, mint: &str, size: f64) -> f64 {
+        let group = {
+            let g = self.alloc.lock().unwrap();
+            if !g.cfg.enabled {
+                return size;
+            }
+            g.groups.iter().find(|g| g.iter().any(|l| l == style)).cloned()
+        };
+        let Some(group) = group else { return size };
+        let held = self.coin_exposure(&group, mint, style);
+        let room = (self.cfg.risk.max_trade_sol - held).max(0.0);
+        let s = size.min(room);
+        if s < self.alloc_min_viable().min(size) { 0.0 } else { (s * 1e9).round() / 1e9 }
+    }
+
+    /// Plain-text lines for Memory.md.
+    pub fn alloc_memory_lines(&self, now: i64) -> Vec<String> {
+        let g = self.alloc.lock().unwrap();
+        let mut out = vec![];
+        let mut winners = vec![];
+        let mut losers = vec![];
+        let mut exploring = 0;
+        for (lane, rows) in &g.rows {
+            let all = &rows[0];
+            match all.status.as_str() {
+                "winning" => winners.push(format!("{lane} ({:+.1}% per trade or better)", all.ci_low_pct.unwrap_or(0.0))),
+                "losing" | "paused" => losers.push(lane.clone()),
+                "exploring" => exploring += 1,
+                _ => {}
+            }
+            for r in rows.iter().skip(1) {
+                if r.status == "paused" || r.status == "probing" {
+                    out.push(format!("{lane} is paused in {} mode: {}", r.mode, r.reason));
+                }
+                if r.status == "winning" && all.status != "winning" {
+                    out.push(format!("{lane} is winning in {} mode only ({:+.1}% per trade or better)", r.mode, r.ci_low_pct.unwrap_or(0.0)));
+                }
+            }
+        }
+        out.insert(0, format!("Strategy allocator ({}): {} lane(s) winning{}, {} losing or paused{}, {exploring} still exploring. Weights set at {}.", if g.cfg.enabled { "on" } else { "off" }, winners.len(), if winners.is_empty() { String::new() } else { format!(" ({})", winners.join(", ")) }, losers.len(), if losers.is_empty() { String::new() } else { format!(" ({})", losers.join(", ")) }, crate::timefmt::date_local(now)));
+        for grp in &g.groups {
+            out.push(format!("Lanes that keep buying the same coins and share one allocation: {}", grp.join(", ")));
+        }
+        out
+    }
+
+    /// The allocator card and the weight table for the app, built with the lane leaderboard rows.
+    pub fn alloc_view(&self, lanes: &[LaneLive]) -> AllocView {
+        let (cfg, groups) = {
+            let g = self.alloc.lock().unwrap();
+            (g.cfg.clone(), g.groups.clone())
+        };
+        let mode = self.market_mode().name();
+        let name_of = |l: &str| lanes.iter().find(|x| x.lane == l).map(|x| x.name.clone()).unwrap_or_else(|| l.to_string());
+        let mut rows = vec![];
+        let mut cands = vec![];
+        for l in lanes {
+            if !self.alloc_lanes().iter().any(|x| *x == l.lane) {
+                continue;
+            }
+            let Some(now_row) = self.alloc_row_now(&l.lane, mode) else { continue };
+            let all_row = self.alloc_row_now(&l.lane, ALL).unwrap_or_else(|| now_row.clone());
+            let weight = if cfg.enabled { self.alloc_weight(&l.lane) } else { 1.0 };
+            let lane_size = self.cfg.strategies.fixed_size_for(&l.lane).unwrap_or_else(|| self.lane(&l.lane).map(|x| x.risk.lock().unwrap().size()).unwrap_or(0.0));
+            let normal = self.normal_max_open(&l.lane);
+            let shared_with: Vec<String> = groups.iter().find(|g| g.iter().any(|x| *x == l.lane)).map(|g| g.iter().filter(|x| **x != l.lane).map(|x| name_of(x)).collect()).unwrap_or_default();
+            let by_mode: Vec<ModeWeight> = self.alloc.lock().unwrap().rows.get(&l.lane).map(|r| r.iter().filter(|w| w.mode != ALL).map(|w| ModeWeight { mode: w.mode.clone(), weight: w.weight, status: w.status.clone(), reason: w.reason.clone(), trades: w.trades }).collect()).unwrap_or_default();
+            // the reason shown is the current mode's when that mode has its own verdict, else the lane's overall one
+            let shown = if now_row.status == "exploring" && all_row.status != "exploring" { &all_row } else { &now_row };
+            rows.push(AllocRow {
+                lane: l.lane.clone(),
+                name: l.name.clone(),
+                weight,
+                size_sol: if cfg.enabled { sized(lane_size, weight, self.alloc_min_viable()) } else { lane_size },
+                max_open: if cfg.enabled { open_limit(normal, weight, self.alloc_exploring(&l.lane)) as u32 } else { normal as u32 },
+                status: if !l.on { "off".into() } else { shown.status.clone() },
+                reason: if !l.on { "Switched off".into() } else if !l.paused.is_empty() { "Paused: losing".into() } else { shown.reason.clone() },
+                trades: all_row.trades,
+                ci_low_pct: all_row.ci_low_pct,
+                ci_high_pct: all_row.ci_high_pct,
+                by_mode,
+                shared_with,
+            });
+            if l.on {
+                cands.push((l.lane.clone(), l.name.clone(), l.board.clone(), weight));
+            }
+        }
+        rows.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal).then(b.ci_low_pct.partial_cmp(&a.ci_low_pct).unwrap_or(std::cmp::Ordering::Equal)).then(a.name.cmp(&b.name)));
+        AllocView { enabled: cfg.enabled, floor_pct: cfg.exploration_floor_pct, min_trades: cfg.min_trades, mode: mode.to_string(), champion: pick_champion(&cands, cfg.min_trades), rows }
+    }
+
+    // ------------------------------------------------------------ the weekly note
+
+    /// The text of the "Strategy league" note: standings, weights per mode, groups and weight changes since the last note.
+    pub fn league_text(&self, view: &AllocView, changes: &[(i64, String)]) -> String {
+        let mut s = String::from("Weekly standings of the paper lanes by the lower end of the 95% range of the mean return per trade, with the weight the allocator gives each lane now (share of its normal paper size and open positions). Paper only.\n\n");
+        match &view.champion {
+            Some(c) => s.push_str(&format!("Best strategy right now: {} ({}). {} trades, {:.0}% won, net {:+.4} SOL, 95% range {} to {} per trade.\n\n", c.name, if c.proven { "proven" } else { "leading so far" }, c.trades, c.win_rate_pct, c.net_pnl_sol, c.ci_low_pct.map(|x| format!("{x:+.1}%")).unwrap_or("n/a".into()), c.ci_high_pct.map(|x| format!("{x:+.1}%")).unwrap_or("n/a".into()))),
+            None => s.push_str("Best strategy right now: none yet, no lane has enough trades.\n\n"),
+        }
+        s.push_str("| Lane | Trades | 95% range of the mean | Weight now | Hot | Normal | Cold | Why |\n|---|---|---|---|---|---|---|---|\n");
+        let mut rows = view.rows.clone();
+        rows.sort_by(|a, b| b.ci_low_pct.partial_cmp(&a.ci_low_pct).unwrap_or(std::cmp::Ordering::Equal).then(a.name.cmp(&b.name)));
+        for r in &rows {
+            let ci = match (r.ci_low_pct, r.ci_high_pct) {
+                (Some(a), Some(b)) => format!("{a:+.1}% to {b:+.1}%"),
+                _ => "n/a".into(),
+            };
+            let m = |name: &str| r.by_mode.iter().find(|x| x.mode == name).map(|x| format!("{:.0}% ({})", x.weight * 100.0, x.status)).unwrap_or_else(|| "n/a".into());
+            s.push_str(&format!("| {} | {} | {ci} | {:.0}% | {} | {} | {} | {} |\n", r.name, r.trades, r.weight * 100.0, m("hot"), m("normal"), m("cold"), r.reason));
+        }
+        let groups: Vec<String> = rows.iter().filter(|r| !r.shared_with.is_empty()).map(|r| format!("{} with {}", r.name, r.shared_with.join(", "))).collect();
+        s.push_str("\n## Lanes that share an allocation\n\n");
+        if groups.is_empty() {
+            s.push_str("None. No two lanes keep buying the same coins.\n");
+        }
+        for g in groups {
+            s.push_str(&format!("- {g}\n"));
+        }
+        s.push_str("\n## Weight changes this week\n\n");
+        if changes.is_empty() {
+            s.push_str("No lane changed status or moved its weight by a quarter or more.\n");
+        }
+        for (ts, t) in changes {
+            s.push_str(&format!("- {} {t}\n", crate::timefmt::date_local(*ts)));
+        }
+        s
+    }
+
+    /// Once a week (or when `force`): write the "Strategy league" note and refresh Memory.md. Returns true when it wrote.
+    pub fn alloc_weekly(&self, view: &AllocView, now: i64, force: bool) -> bool {
+        let last = self.db.kv_get("alloc.note_ts").and_then(|v| v.parse::<i64>().ok());
+        match last {
+            None if !force => {
+                // the first week starts now
+                self.db.kv_set("alloc.note_ts", &now.to_string());
+                return false;
+            }
+            Some(t) if !force && now - t < 7 * 86_400_000 => return false,
+            _ => {}
+        }
+        let changes: Vec<(i64, String)> = self.alloc.lock().unwrap().changes.clone();
+        let text = self.league_text(view, &changes);
+        self.db.kv_set("alloc.note_ts", &now.to_string());
+        self.db.kv_set("alloc.last_league", &text);
+        self.alloc.lock().unwrap().changes.clear();
+        self.db.kv_set("alloc.changes", "[]");
+        self.alloc_save();
+        crate::vault::on_strategy_league(&self.db, now, &text);
+        crate::vault::write_memory(&self.db, now);
+        self.hub.log("ALLOCATOR weekly Strategy league note written".to_string());
+        true
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pts(rets: &[f64]) -> Vec<Point> {
+        rets.iter().enumerate().map(|(i, r)| Point { ts: 1_000 + i as i64, pnl_sol: r * 0.1, ret: *r }).collect()
+    }
+
+    fn cfg() -> AllocatorCfg {
+        AllocatorCfg::default()
+    }
+
+    fn weigh_mode(mode: &str, p: &[Point], prior_mean: f64, prior_trades: u32, now: i64, paused: Option<&str>) -> Weight {
+        let c = cfg();
+        weigh(&Input { mode, points: p, prior_mean, prior_trades, cfg: &c, resamples: 3000, now, paused, seed: seed_of("lane", mode, p) })
+    }
+
+    fn winners(n: usize) -> Vec<f64> {
+        (0..n).map(|i| if i % 5 == 0 { -0.01 } else { 0.03 }).collect()
+    }
+
+    fn losers(n: usize) -> Vec<f64> {
+        (0..n).map(|i| if i % 5 == 0 { 0.01 } else { -0.03 }).collect()
+    }
+
+    #[test]
+    fn thompson_sampling_is_seeded_and_deterministic() {
+        let r = [0.02, -0.01, 0.03, 0.0, 0.04];
+        assert_eq!(thompson_draw(&r, 0.0, 42), thompson_draw(&r, 0.0, 42));
+        assert_ne!(thompson_draw(&r, 0.0, 42), thompson_draw(&r, 0.0, 43));
+        assert_eq!(normal_draw(7), normal_draw(7));
+        // the draws center on the posterior mean: the average of many seeds is close to it
+        let (m, sd) = posterior(&r, 0.0);
+        let avg: f64 = (0..4000u64).map(|s| thompson_draw(&r, 0.0, s)).sum::<f64>() / 4000.0;
+        assert!((avg - m).abs() < sd * 0.1, "{avg} vs {m} (sd {sd})");
+        // more trades narrow the spread
+        let many: Vec<f64> = (0..200).map(|i| if i % 2 == 0 { 0.02 } else { 0.01 }).collect();
+        assert!(posterior(&many, 0.0).1 < sd);
+        // the mean moves toward the data
+        assert!(posterior(&many, 0.0).0 > 0.012 && posterior(&many, 0.0).0 < 0.015);
+        // a weight is always between the floor and 1
+        for s in 0..200u64 {
+            let w = draw_to_weight(thompson_draw(&r, 0.0, s), 0.05);
+            assert!((0.05..=1.0).contains(&w));
+        }
+    }
+
+    #[test]
+    fn a_new_lane_starts_at_the_exploration_floor_and_keeps_it_until_enough_trades() {
+        let w = weigh_mode(ALL, &[], 0.0, 0, 5_000, None);
+        assert_eq!((w.status.as_str(), w.weight), ("exploring", 0.05));
+        assert_eq!(w.reason, "Exploring: 0 of 30 trades");
+        let p = pts(&winners(3));
+        let w = weigh_mode(ALL, &p, 0.0, 0, 5_000, None);
+        assert_eq!(w.weight, 0.05, "under 5 trades with no history: exactly the floor");
+        // the floor is a minimum for an exploring lane at any trade count, however badly it samples
+        for n in 5..30 {
+            let w = weigh_mode(ALL, &pts(&losers(n)), 0.0, 0, 5_000, None);
+            assert!(w.weight >= 0.05 && w.status == "exploring", "{n}: {w:?}");
+            assert_eq!(w.reason, format!("Exploring: {n} of 30 trades"));
+        }
+        // a bigger floor in the settings is respected
+        let mut c = cfg();
+        c.exploration_floor_pct = 20.0;
+        let w = weigh(&Input { mode: ALL, points: &[], prior_mean: 0.0, prior_trades: 0, cfg: &c, resamples: 100, now: 0, paused: None, seed: 1 });
+        assert_eq!(w.weight, 0.2);
+    }
+
+    #[test]
+    fn a_clear_winner_gets_the_full_size_and_a_clear_loser_the_floor() {
+        let w = weigh_mode(ALL, &pts(&winners(40)), 0.0, 0, 9_999, None);
+        assert_eq!((w.status.as_str(), w.weight), ("winning", 1.0));
+        assert!(w.ci_low_pct.unwrap() > 0.0 && w.reason.starts_with("Winning: CI above 0"), "{}", w.reason);
+        let l = weigh_mode(ALL, &pts(&losers(40)), 0.0, 0, 9_999, None);
+        assert_eq!((l.status.as_str(), l.weight), ("losing", 0.05));
+        assert!(l.ci_high_pct.unwrap() < 0.0);
+        // a lane the existing auto-pause stopped is off everywhere
+        let p = weigh_mode(ALL, &pts(&losers(40)), 0.0, 0, 9_999, Some("Paused after 40 trades: the mean return is -2%"));
+        assert_eq!((p.status.as_str(), p.weight), ("paused", 0.0));
+        assert!(p.reason.starts_with("Paused: losing"));
+        // noisy but positive: unclear, sampled between the floor and 1
+        let noisy: Vec<f64> = (0..30).map(|i| if i % 2 == 0 { 0.10 } else { -0.09 }).collect();
+        let u = weigh_mode(ALL, &pts(&noisy), 0.0, 0, 9_999, None);
+        assert_eq!(u.status, "unclear");
+        assert!((0.05..=1.0).contains(&u.weight));
+        assert_eq!(u.reason, "Unclear: CI includes 0, sized by sampling");
+    }
+
+    #[test]
+    fn weights_are_kept_per_market_mode_so_a_lane_can_win_in_one_and_be_paused_in_another() {
+        let now = 1_000 + 40;
+        let hot = weigh_mode("hot", &pts(&winners(40)), 0.01, 80, now, None);
+        let cold = weigh_mode("cold", &pts(&losers(40)), 0.01, 80, now, None);
+        assert_eq!((hot.status.as_str(), hot.weight), ("winning", 1.0));
+        assert_eq!((cold.status.as_str(), cold.weight), ("paused", 0.0));
+        assert!(cold.reason.contains("in cold mode"), "{}", cold.reason);
+        // a day later the paused mode gets one probe trade at the floor
+        let probe = weigh_mode("cold", &pts(&losers(40)), 0.01, 80, now + RETEST_MS + 1, None);
+        assert_eq!((probe.status.as_str(), probe.weight), ("probing", 0.05));
+        // a mode with few trades leans on the lane's overall record: an overall winner is not cut to the floor in a new mode
+        let fresh = weigh_mode("normal", &pts(&[0.04, 0.05, 0.03, 0.04, 0.05, 0.04]), 0.04, 100, now, None);
+        assert_eq!(fresh.status, "exploring");
+        assert!(fresh.weight > 0.5, "{fresh:?}");
+        assert!(fresh.reason.contains("in normal mode"));
+    }
+
+    #[test]
+    fn size_never_goes_above_the_configured_size_and_scales_with_the_weight() {
+        for base in [0.05, 0.1, 0.25] {
+            for w in [0.0, 0.05, 0.3, 0.5, 1.0, 1.7] {
+                let s = sized(base, w, 0.053);
+                assert!(s <= base + 1e-12, "{base} {w} -> {s}");
+                if w > 0.0 {
+                    assert!(s >= 0.053f64.min(base) - 1e-12, "{base} {w} -> {s}");
+                } else {
+                    assert_eq!(s, 0.0);
+                }
+            }
+        }
+        assert_eq!(sized(0.25, 1.0, 0.053), 0.25);
+        assert!((sized(0.25, 0.5, 0.053) - 0.125).abs() < 1e-12);
+        assert!((sized(0.25, 0.05, 0.053) - 0.053).abs() < 1e-12, "the floor never goes below the smallest size that passes the fee gate");
+        assert!((sized(0.1, 0.05, 0.2) - 0.1).abs() < 1e-12, "and never above the configured size");
+        assert_eq!(min_viable_size(0.0005), 0.053);
+    }
+
+    #[test]
+    fn the_weight_also_limits_open_positions() {
+        assert_eq!(open_limit(4, 1.0, false), 4);
+        assert_eq!(open_limit(4, 0.5, false), 2);
+        assert_eq!(open_limit(4, 0.05, false), 1, "a lane that trades keeps one slot");
+        assert_eq!(open_limit(4, 0.05, true), 2, "an exploring lane keeps half its slots");
+        assert_eq!(open_limit(4, 0.0, false), 0, "a paused lane has none");
+        assert_eq!(open_limit(1, 0.05, true), 1);
+        assert_eq!(open_limit(3, 9.0, false), 3, "never more than the normal limit");
+    }
+
+    #[test]
+    fn lanes_that_buy_the_same_coins_share_one_allocation() {
+        let coins = |lane: &str, ids: std::ops::Range<u32>| ids.map(|i| (lane.to_string(), format!("coin{i}"))).collect::<Vec<_>>();
+        let mut e = coins("a", 0..20);
+        e.extend(coins("b", 2..22)); // 18 of 20 shared
+        e.extend(coins("c", 100..120)); // its own coins
+        e.extend(coins("d", 0..5)); // too few coins to judge
+        let g = corr_groups(&e);
+        assert_eq!(g, vec![vec!["a".to_string(), "b".to_string()]]);
+        // equal weights split the allocation; one coin cannot get double exposure
+        let mut w = BTreeMap::new();
+        w.insert("a".to_string(), 1.0);
+        w.insert("b".to_string(), 1.0);
+        w.insert("c".to_string(), 1.0);
+        assert!((shared_weight("a", &w, &g, 0.05) - 0.5).abs() < 1e-12);
+        assert!((shared_weight("b", &w, &g, 0.05) - 0.5).abs() < 1e-12);
+        assert_eq!(shared_weight("c", &w, &g, 0.05), 1.0, "a lane with its own coins keeps its weight");
+        // a winner next to a floor lane keeps nearly all of it; the other never drops under the floor
+        w.insert("b".to_string(), 0.05);
+        assert!(shared_weight("a", &w, &g, 0.05) > 0.94);
+        assert!(shared_weight("b", &w, &g, 0.05) >= 0.047 && shared_weight("b", &w, &g, 0.05) <= 0.05);
+        // a paused lane stays paused
+        w.insert("b".to_string(), 0.0);
+        assert_eq!(shared_weight("b", &w, &g, 0.05), 0.0);
+        assert_eq!(shared_weight("a", &w, &g, 0.05), 1.0);
+        // transitive overlap makes one group
+        let mut t = coins("x", 0..20);
+        t.extend(coins("y", 8..28));
+        t.extend(coins("z", 16..36));
+        assert_eq!(corr_groups(&t), vec![vec!["x".to_string(), "y".to_string(), "z".to_string()]], "x-y and y-z overlap 60%, so all three are one group");
+    }
+
+    #[test]
+    fn the_champion_is_the_lane_with_the_highest_lower_end_of_the_range() {
+        let b = |n: usize, rets: Vec<f64>| leaderboard::board(&pts(&rets[..n.min(rets.len())]), 30, 2000);
+        let cands = vec![
+            ("a".to_string(), "Lane A".to_string(), b(40, winners(40)), 1.0),
+            ("b".to_string(), "Lane B".to_string(), b(40, (0..40).map(|_| 0.05).collect()), 1.0),
+            ("c".to_string(), "Lane C".to_string(), b(40, losers(40)), 0.05),
+            ("d".to_string(), "Lane D".to_string(), b(8, vec![0.5; 8]), 0.05),
+        ];
+        let c = pick_champion(&cands, 30).unwrap();
+        assert_eq!((c.lane.as_str(), c.proven), ("b", true));
+        assert!(c.text.contains("after 40 trades"));
+        // nobody has 30 trades: the best with 10 or more is shown as unproven
+        let few = vec![("a".to_string(), "Lane A".to_string(), b(12, winners(12)), 0.05), ("d".to_string(), "Lane D".to_string(), b(8, vec![0.5; 8]), 0.05)];
+        let c = pick_champion(&few, 30).unwrap();
+        assert_eq!((c.lane.as_str(), c.proven), ("a", false));
+        assert!(c.text.starts_with("Leading so far, not proven"));
+        assert!(pick_champion(&few[1..], 30).is_none());
+    }
+
+    #[test]
+    fn a_weight_change_is_worded_plainly() {
+        let w = |status: &str, weight: f64| Weight { mode: ALL.into(), weight, status: status.into(), reason: "r".into(), trades: 1, mean_ret_pct: 0.0, ci_low_pct: None, ci_high_pct: None, last_ts: 0 };
+        assert!(change_text("a", &w("exploring", 0.05), &w("winning", 1.0)).unwrap().contains("exploring to winning"));
+        assert!(change_text("a", &w("unclear", 0.3), &w("unclear", 0.5)).is_none());
+        assert!(change_text("a", &w("unclear", 0.3), &w("unclear", 0.7)).unwrap().contains("30% to 70%"));
+    }
+}

@@ -549,6 +549,9 @@ pub struct LanesView {
     pub ts: i64,
     pub min_trades: u32,
     pub lanes: Vec<LaneLive>,
+    /// The Strategy allocator: the best strategy right now and the weight of every lane.
+    #[serde(default)]
+    pub allocator: crate::allocator::AllocView,
 }
 
 /// Live paper results of every lane, side by side, from the closed paper trades in SQLite.
@@ -577,7 +580,8 @@ pub fn lanes_view(trader: &crate::trader::Trader, now_ms: i64) -> LanesView {
             opts: if cfg.strategies.styles().iter().any(|s| *s == l.style) { Some(trader.lane_opts(&l.style)) } else { None },
         });
     }
-    LanesView { ts: now_ms, min_trades: min, lanes }
+    let allocator = trader.alloc_view(&lanes);
+    LanesView { ts: now_ms, min_trades: min, lanes, allocator }
 }
 
 // ------------------------------------------------------------------ text for Obsidian
