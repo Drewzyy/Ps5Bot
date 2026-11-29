@@ -1,4 +1,5 @@
 import type { ChangeRow, EngineEvent, JournalRow, LearningSnapshot, PageStatus, UpdateCheck, XMonitorView } from "./types";
+import { demoPositions } from "./chartDemo";
 
 /**
  * Seeded DEMO data for screenshots (open the page with ?demo=1). None of it is real. Every screen that shows it
@@ -186,6 +187,7 @@ export function demoEvents(): EngineEvent[] {
     { name: "Other buyers racing you", why: "In paper your buy does not move the price for anyone else and nobody beats you to a fill." },
   ] });
   ev.push({ type: "learning", ...demoLearning });
+  ev.push({ type: "positions", ts: NOW, positions: demoPositions(NOW) });
   ev.push({ type: "x-monitor", ...demoXmon() });
   ev.push({ type: "status", agent: "x-monitor", color: "green", line: "Checked 34 accounts this hour, 2 rising" });
   ev.push({ type: "status", agent: "thesis-finder", color: "green", line: "1 narrative trending: Same post (3 coins)" });

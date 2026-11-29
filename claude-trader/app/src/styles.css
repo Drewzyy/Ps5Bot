@@ -634,3 +634,19 @@ table.plain td.num { white-space: nowrap; text-align: right; color: var(--muted)
 .lab-progress { display: flex; gap: 8px; align-items: center; font-size: 12px; margin: 6px 0; }
 .lab-progress .bar { flex: 1; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
 .lab-progress .bar > div { height: 100%; background: var(--green); }
+
+/* position chart controls, pinned levels, crosshair */
+.pchart .pcctl { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 2px 2px 8px; }
+.pchart .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.pchart .seg button, .pchart .pcreset { background: var(--surface); color: var(--muted); border: 0; font: inherit; font-size: 12px; padding: 4px 9px; cursor: pointer; min-height: 26px; }
+.pchart .seg button + button { border-left: 1px solid var(--line); }
+.pchart .seg button.on { background: var(--card); color: var(--heading); font-weight: 700; box-shadow: inset 0 -2px 0 var(--green); }
+.pchart .seg button:focus-visible, .pchart .pcreset:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
+.pchart .pcreset { border: 1px solid var(--line); border-radius: 8px; margin-left: auto; }
+.pchart svg.chart { touch-action: none; cursor: crosshair; user-select: none; }
+svg.chart text.lbl.pin { font-size: 10.5px; paint-order: stroke; stroke: var(--card); stroke-width: 3px; }
+svg.chart .xhair line { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+svg.chart .xhair rect { fill: var(--card); stroke: var(--line); }
+svg.chart .xhair text { font-size: 11px; fill: var(--heading); font-variant-numeric: tabular-nums; }
+svg.chart .xhair text.up { fill: var(--green); } svg.chart .xhair text.dn { fill: var(--red); }
+@media (max-width: 560px) { .pchart .pcreset { margin-left: 0; } .pchart .seg button { padding: 4px 7px; } }

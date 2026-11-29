@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { Config, FeeBreakdown, LaneStats, PositionView } from "../types";
 import type { EngineState } from "../useEngine";
+import { PriceChart } from "./PriceChart";
 
 const f4 = (n: number) => `${n.toFixed(4)} SOL`;
 const sgn = (n: number, d = 4) => `${n > 0 ? "+" : ""}${n.toFixed(d)}`;
@@ -50,28 +51,11 @@ export function OpenPositions({ engine, config }: { engine: EngineState; config:
   );
 }
 
-interface Candle { t: number; o: number; h: number; l: number; c: number }
-
-function candles(ticks: [number, number][], step: number): Candle[] {
-  const m = new Map<number, Candle>();
-  for (const [ts, pr] of ticks) {
-    const k = Math.floor(ts / step) * step;
-    const c = m.get(k);
-    if (!c) m.set(k, { t: k, o: pr, h: pr, l: pr, c: pr });
-    else {
-      c.h = Math.max(c.h, pr);
-      c.l = Math.min(c.l, pr);
-      c.c = pr;
-    }
-  }
-  return [...m.values()].sort((a, b) => a.t - b.t);
-}
-
 export function PositionChart({ engine }: { engine: EngineState }) {
   const [pick, setPick] = useState<number | null>(null);
   const list = engine.positions;
   const sel = list.find((p) => p.id === pick) ?? list.find(isOpen) ?? list[0];
-  const body = useMemo(() => (sel ? <Chart p={sel} /> : null), [sel]);
+  const body = useMemo(() => (sel ? <PriceChart p={sel} /> : null), [sel]);
   return (
     <section className="card">
       <h3>
@@ -95,75 +79,6 @@ export function PositionChart({ engine }: { engine: EngineState }) {
         <span><i className="k" />Live price</span>
       </div>
     </section>
-  );
-}
-
-function Chart({ p }: { p: PositionView }) {
-  const W = 900, H = 290, L = 8, R = 92, T = 12, B = 24;
-  const ticks = p.ticks;
-  const last = ticks.length ? ticks[ticks.length - 1][0] : p.entryTs;
-  const endMs = p.state === "CLOSED" ? Math.max(last, ...p.exits.map((e) => e.ts)) + 8000 : Math.max(last, p.entryTs) + 5000;
-  const startMs = Math.min(p.entryTs - 45000, ticks.length ? ticks[0][0] : p.entryTs);
-  const vis = ticks.filter(([t]) => t >= startMs);
-  const step = Math.max(5000, Math.ceil((endMs - startMs) / 40 / 1000) * 1000);
-  const cs = candles(vis, step);
-  const levels = [p.entryPrice, p.hardStop, p.softStop, ...p.takeProfits, p.currentPrice, ...vis.map((v) => v[1])].filter((x) => x > 0);
-  let lo = Math.min(...levels), hi = Math.max(...levels);
-  const pad = (hi - lo) * 0.06 || hi * 0.05;
-  lo -= pad; hi += pad;
-  const x = (t: number) => L + ((t - startMs) / (endMs - startMs)) * (W - L - R);
-  const y = (v: number) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
-  const cw = Math.max(4, ((W - L - R) / Math.max(1, (endMs - startMs) / step)) * 0.7);
-  const hline = (v: number, cls: string, label: string) => (
-    <g key={cls + label}>
-      <line x1={L} x2={W - R} y1={y(v)} y2={y(v)} className={cls} />
-      <text x={W - R + 6} y={y(v) + 4} className={`lbl ${cls}`}>{label}</text>
-    </g>
-  );
-  const done = p.tranchesDone;
-  const ys = Array.from({ length: 4 }, (_, i) => lo + ((hi - lo) * (i + 0.5)) / 4);
-  return (
-    <div className="chartwrap">
-      <svg viewBox={`0 0 ${W} ${H}`} className="chart" role="img" aria-label={`Price chart for ${p.symbol}`}>
-        {ys.map((v, i) => (
-          <g key={i}>
-            <line x1={L} x2={W - R} y1={y(v)} y2={y(v)} className="grid" />
-          </g>
-        ))}
-        {[0, 1, 2, 3, 4].map((i) => {
-          const t = startMs + ((endMs - startMs) * i) / 4;
-          return <text key={i} x={x(t)} y={H - 6} className="tick" textAnchor="middle">{new Date(t).toLocaleTimeString([], { hour12: false, minute: "2-digit", second: "2-digit" })}</text>;
-        })}
-        {cs.map((c) => {
-          const up = c.c >= c.o;
-          const cx = x(c.t + step / 2);
-          return (
-            <g key={c.t} className={up ? "cu" : "cd"}>
-              <line x1={cx} x2={cx} y1={y(c.h)} y2={y(c.l)} />
-              <rect x={cx - cw / 2} y={Math.min(y(c.o), y(c.c))} width={cw} height={Math.max(1.5, Math.abs(y(c.o) - y(c.c)))} />
-            </g>
-          );
-        })}
-        {hline(p.hardStop, "sl", `Stop ${price(p.hardStop)}`)}
-        <line x1={L} x2={W - R} y1={y(p.softStop)} y2={y(p.softStop)} className="sl soft" />
-        {p.takeProfits.map((v, i) => hline(v, `tp${i < done ? " hit" : ""}`, p.state !== "CLOSED" && Math.abs(y(v) - y(p.currentPrice)) < 12 ? "" : `TP${i + 1} ${price(v)}`))}
-        {hline(p.entryPrice, "entryline", `Entry ${price(p.entryPrice)}`)}
-        {p.state !== "CLOSED" && hline(p.currentPrice, "live", `Now ${price(p.currentPrice)}`)}
-        <g className="entrymark">
-          <polygon points={`${x(p.entryTs)},${y(p.entryPrice) - 2} ${x(p.entryTs) - 7},${y(p.entryPrice) + 12} ${x(p.entryTs) + 7},${y(p.entryPrice) + 12}`} />
-          <text x={x(p.entryTs)} y={y(p.entryPrice) + 25} textAnchor="middle">BUY</text>
-        </g>
-        {p.exits.map((e, i) => (
-          <g key={i} className="exitmark">
-            <polygon points={`${x(e.ts)},${y(e.price) + 2} ${x(e.ts) - 7},${y(e.price) - 12} ${x(e.ts) + 7},${y(e.price) - 12}`} />
-            <text x={x(e.ts)} y={y(e.price) - 16} textAnchor="middle">{e.reason.replace("take-profit-", "TP")}</text>
-          </g>
-        ))}
-      </svg>
-      <div className="chartnote">
-        {p.state === "CLOSED" ? `Closed: ${p.exitReason}. Net ${sgn(p.pnlSol)} SOL (${sgn(p.pnlPct, 1)}%).` : `Candles of ${step / 1000} s built from the coin's own trades. Net ${sgn(p.pnlSol)} SOL (${sgn(p.pnlPct, 1)}%) if sold now, after all fees.`}
-      </div>
-    </div>
   );
 }
 
