@@ -4,7 +4,7 @@ import { api } from "../source";
 import type { RecorderStatus } from "../source";
 import { readThemePref, saveThemePref } from "../theme";
 import type { ThemePref } from "../theme";
-import type { BuildInfo, Config, ConnTest, ExtTest, KeyStatus, StartupView, UpdateCheck } from "../types";
+import type { BuildInfo, Config, ConnTest, ExtTest, FeedMode, KeyStatus, StartupView, UpdateCheck } from "../types";
 import type { EngineState } from "../useEngine";
 import { SECTIONS, flatten } from "../settingsMeta";
 import type { Row } from "../settingsMeta";
@@ -257,6 +257,46 @@ function Connections({ engine }: { engine: EngineState }) {
         </div>
         <FeedHealthLine feed={engine.feed} />
       </div>
+      <FeedModeToggle />
+    </div>
+  );
+}
+
+const credits = (n: number) => Math.round(n).toLocaleString("en-US");
+
+/** "Watch all pump.fun trades": one program-wide subscription instead of one per watched coin. */
+function FeedModeToggle() {
+  const [st, setSt] = useState<FeedMode | null>(null);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const load = () => api.feedMode().then(setSt).catch((e) => setMsg({ ok: false, text: String(e instanceof Error ? e.message : e) }));
+  useEffect(() => {
+    load();
+  }, []);
+  const set = async (all: boolean) => {
+    try {
+      const r = await api.setFeedMode(all);
+      if (r !== "saved" && r !== "sent") throw new Error(r);
+      setMsg({ ok: true, text: all ? "Saved. The data connection reconnects and now reads every pump.fun trade." : "Saved. Back to one data line per watched coin." });
+      await load();
+    } catch (e) {
+      setMsg({ ok: false, text: String(e instanceof Error ? e.message : e) });
+    }
+  };
+  return (
+    <div style={{ marginTop: 14 }} data-testid="feed-mode">
+      <Toggle id="feed-all" label="Watch all pump.fun trades" checked={!!st?.allTrades} disabled={!st} onChange={set}>
+        <p><b>What it does.</b> On: one data line carries every buy and sell on pump.fun, so the strategy lanes and the recording see every coin for its whole life. Off: the app opens one data line per coin it is watching, so coins it stopped watching go blind.</p>
+        <p><b>Bandwidth and credits.</b> pump.fun has about 100 transactions a second. That is roughly 300 KB a second, about 25 GB a day. Helius counts this data: 20 credits per MB, so about 500,000 credits a day. The free plan has 1,000,000 credits a month, so it runs out in about 2 days. The public Solana line (no key) is free but drops often.</p>
+        <p><b>A good value.</b> Off on the free Helius plan. On only with a paid plan that has enough credits, or for a short recording session. The line below shows what your connection really uses.</p>
+      </Toggle>
+      {st && (
+        <div className="kvrows">
+          <div><span className="k">Data at the current rate</span><b>{st.mbPerDay ? `${st.mbPerDay.toFixed(0)} MB a day, about ${credits(st.creditsPerDay)} Helius credits a day` : "measuring"}</b></div>
+          <div><span className="k">Helius free plan</span><b>{credits(st.freeCreditsPerMonth)} credits a month</b></div>
+          <div><span className="k">Coins with live buy/sell data</span><b>{st.coinsTracked}</b></div>
+        </div>
+      )}
+      {msg && <div className={`result ${msg.ok ? "ok" : "bad"}`} role="status">{msg.text}</div>}
     </div>
   );
 }

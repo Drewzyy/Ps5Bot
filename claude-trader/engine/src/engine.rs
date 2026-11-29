@@ -207,6 +207,31 @@ pub struct Ctx {
     checking: AtomicU32,
     observing: AtomicU32,
     picked: AtomicU32,
+    /// The coin lifecycle book of the strategy lanes (SPEC 4g): every launched coin, evaluated over its whole life.
+    life: std::sync::Mutex<std::collections::HashMap<String, LifeCoin>>,
+}
+
+/// Scam Shield's verdict for a coin, computed once and cached. `Unchecked` (never reached the chain stage, for example a
+/// backlog) is checked lazily the first time a lane wants the coin.
+#[derive(Clone)]
+enum ShieldVerdict {
+    Unchecked,
+    Pending,
+    Passed(Box<ChainFacts>),
+    Blocked(String),
+}
+
+/// One coin in the lifecycle book: its launch, the cached Scam Shield verdict and what each lane decided so far.
+struct LifeCoin {
+    t: FeedMsg,
+    t0: i64,
+    /// The book lets go of the coin at this time at the latest.
+    until: i64,
+    shield: ShieldVerdict,
+    done: std::collections::HashSet<String>,
+    closest: std::collections::HashMap<String, String>,
+    /// Lifecycle version last evaluated (the coin is evaluated again only when a trade arrived, or at a special moment).
+    seen_version: u64,
 }
 
 impl Ctx {
@@ -265,6 +290,11 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     if opts.clear_halt {
         trader.clear_halts();
     }
+    if opts.replay.is_none() {
+        let all = feed_mode_saved(&db, &opts.config);
+        trader.feed.set_all_trades(all);
+        hub.log(format!("engine: trade feed mode: {}", if all { "every pump.fun trade (program-wide)" } else { "one subscription per watched coin" }));
+    }
     // raw feed recording (SPEC 4f): every trade of a watched coin and every launch, compressed daily files for offline replay
     let recorder = rec_dir.map(|d| crate::recorder::Recorder::new(d, opts.config.recorder.clone()));
     if let Some(r) = &recorder {
@@ -290,6 +320,19 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
             "update-close" => tr.close_for_update(),
             "update-close-cancel" => tr.cancel_update_close(),
             "open-count" => tr.open_count().to_string(),
+            // Settings > Connections: "Watch all pump.fun trades" (`set-feed-mode:all` or `set-feed-mode:curve`) and its status
+            c if c.starts_with("set-feed-mode:") => {
+                let on = match &c["set-feed-mode:".len()..] {
+                    "all" => true,
+                    "curve" => false,
+                    other => return format!("unknown feed mode {other:?} (use all or curve)"),
+                };
+                db2.kv_set(FEED_MODE_KEY, if on { "all" } else { "curve" });
+                tr.feed.set_all_trades(on);
+                hub2.log(format!("engine: trade feed mode: {}", if on { "every pump.fun trade (program-wide)" } else { "one subscription per watched coin" }));
+                "saved".into()
+            }
+            "feed-mode" => feed_mode_json(&tr.feed, now_ms()),
             // the Helius key was saved or removed: switch the RPC and the trade feed to the new endpoint, no restart
             "reload-rpc" => {
                 if pinned || replay {
@@ -402,8 +445,10 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         checking: AtomicU32::new(0),
         observing: AtomicU32::new(0),
         picked: AtomicU32::new(0),
+        life: Default::default(),
     });
 
+    tokio::spawn(life_loop(ctx.clone(), stop.clone()));
     status(&hub, AgentId::TopGainers, StatusColor::Grey, "Not active yet (later version)");
     xmon.tick(now_ms());
     status(&hub, AgentId::TopTraderMonitor, StatusColor::Grey, "Off in version 1");
@@ -456,10 +501,12 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                     }
                     if !fh.warn.is_empty() {
                         status(&hub, AgentId::MemecoinMonitor, StatusColor::Red, "No buy/sell data arriving: every coin scores 0");
+                    } else if fh.all_trades && fh.coins_tracked > 0 {
+                        status(&hub, AgentId::MemecoinMonitor, StatusColor::Green, format!("Live, every pump.fun trade: {} trades/min on {} coins, {created} new coins seen", fh.trades_last_min, fh.coins_tracked));
                     } else if fh.watched == 0 {
                         status(&hub, AgentId::MemecoinMonitor, StatusColor::Green, format!("Live: {created} new coins seen, last message {ago} s ago"));
                     } else {
-                        status(&hub, AgentId::MemecoinMonitor, StatusColor::Green, format!("Live. {} trades/min on {} coins", fh.trades_last_min, fh.watched));
+                        status(&hub, AgentId::MemecoinMonitor, StatusColor::Green, format!("Live. {} trades/min on {} coins", fh.trades_last_min, fh.watched.max(fh.coins_tracked)));
                     }
                 } else if mon.no_buys() {
                     status(&hub, AgentId::MemecoinMonitor, StatusColor::Red, "Feed down for over 5 s: NO BUYS until it reconnects");
@@ -473,7 +520,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 let chk = ctx.checking.load(Ordering::Relaxed);
                 status(&hub, AgentId::ScamShield, if chk > 0 { StatusColor::Green } else { StatusColor::Amber }, format!("Checking {chk} coins. Today: {blocked} blocked, {passed} passed"));
                 let obs = ctx.observing.load(Ordering::Relaxed);
-                status(&hub, AgentId::TokenPicker, if obs > 0 { StatusColor::Green } else { StatusColor::Amber }, format!("Watching {obs} coins for 60 s each. {} picked so far", ctx.picked.load(Ordering::Relaxed)));
+                status(&hub, AgentId::TokenPicker, if obs > 0 { StatusColor::Green } else { StatusColor::Amber }, format!("Watching {obs} coins for 60 s each, {} coins followed by the strategy lanes. {} picked so far", life_count(&ctx), ctx.picked.load(Ordering::Relaxed)));
             }
         }
     }
@@ -481,11 +528,37 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
 }
 
 /// Numbers for the health line. `watched` counts coins we are collecting trades for.
+const FEED_MODE_KEY: &str = "feed_mode";
+
+/// The saved "Watch all pump.fun trades" choice, else the config default.
+fn feed_mode_saved(db: &Db, cfg: &Config) -> bool {
+    match db.kv_get(FEED_MODE_KEY).as_deref() {
+        Some("all") => true,
+        Some("curve") => false,
+        _ => cfg.feed.all_trades,
+    }
+}
+
+/// The feed mode and what the data costs, for Settings > Connections.
+pub fn feed_mode_json(feed: &crate::rpc::TradeFeed, now: i64) -> String {
+    let (mb, credits) = feed.stats.data_rate(now);
+    serde_json::json!({
+        "allTrades": feed.all_trades(),
+        "coinsTracked": feed.store.active(),
+        "mbPerDay": (mb * 10.0).round() / 10.0,
+        "creditsPerDay": credits.round(),
+        "freeCreditsPerMonth": crate::rpc::HELIUS_FREE_CREDITS_PER_MONTH,
+        "programSubscribed": feed.stats.program_sub.load(std::sync::atomic::Ordering::Relaxed),
+    })
+    .to_string()
+}
+
 fn feed_health(ctx: &Ctx, tracker: &mut crate::health::HealthTracker, rug: &crate::shield::net::RugCheck, now: i64) -> FeedHealthView {
     use std::sync::atomic::Ordering::Relaxed;
     let feed = &ctx.trader.feed;
     let st = &feed.stats;
-    let watched = feed.store.active() as u32;
+    let watched = feed.store.held() as u32;
+    let (mb_per_day, credits_per_day) = st.data_rate(now);
     let trades_connected = feed.connected.load(Relaxed);
     let last = st.last_trade_ms.load(Relaxed);
     let warn = tracker.warn(now, watched, trades_connected, last);
@@ -502,6 +575,11 @@ fn feed_health(ctx: &Ctx, tracker: &mut crate::health::HealthTracker, rug: &crat
         warn,
         rug_requests: rug.requests.load(Relaxed),
         rug_failures: rug.failures.load(Relaxed),
+        all_trades: feed.all_trades(),
+        coins_tracked: feed.store.active() as u32,
+        lifecycle_coins: life_count(ctx) as u32,
+        mb_per_day,
+        credits_per_day,
     }
 }
 
@@ -523,6 +601,9 @@ fn funnel_view(ctx: &Ctx, since: i64, now: i64) -> FunnelView {
         bought: f.bought,
         rug_fallback_passed: f.rug_fallback_passed,
         rug_fallback_blocked: f.rug_fallback_blocked,
+        feed_coins: ctx.trader.feed.store.active() as u32,
+        lanes_following: life_count(ctx) as u32,
+        all_trades: ctx.trader.feed.all_trades(),
     }
 }
 
@@ -580,14 +661,24 @@ async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
     }
     ctx.hub.emit(EngineEvent::Token { ts: t0, mint: t.mint.clone(), symbol: t.symbol.clone(), name: t.name.clone(), creator: t.trader_public_key.clone(), mcap_sol: t.market_cap_sol });
     pulse(&ctx, AgentId::MemecoinMonitor, AgentId::ScamShield, format!("New coin {} handed to Scam Shield", t.symbol), &t.mint);
+    // every launched coin enters the lifecycle book of the strategy lanes, whatever Scam Shield says below (it still vetoes any entry)
+    let lanes_on = ctx.cfg.strategies.styles().iter().any(|s| ctx.trader.lane_enabled(s));
+    if lanes_on {
+        life_register(&ctx, &t, t0, ShieldVerdict::Pending, t0 + (ctx.cfg.strategies.watch_max_minutes as i64 + 1) * 60_000);
+    }
     ctx.checking.fetch_add(1, Ordering::Relaxed);
 
     // Stage A: cheap, no network
     let a = decide(ctx.shield.stage_a(&t));
     record(&ctx, &t, "cheap-prefilter", &a);
-    if a.block.is_some() {
+    if let Some(b) = &a.block {
+        life_set_verdict(&ctx, &t.mint, ShieldVerdict::Blocked(b.code.clone()));
         ctx.checking.fetch_sub(1, Ordering::Relaxed);
         return;
+    }
+    // the lifecycle book keeps the coin's trades for its whole life (in per-curve mode this holds its curve subscription)
+    if lanes_on {
+        ctx.trader.hold_feed(&t.mint, &t.bonding_curve_key);
     }
 
     // Start collecting trades right away so the chain checks and the observation share the same data.
@@ -633,6 +724,11 @@ async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
             crate::vault::situation(&ctx.db, now_ms(), "funder-serial-dead", &format!("Serial dead-launcher funder behind {}", t.symbol), &format!("{} {}", t.symbol, f.detail), &t.mint);
         }
     }
+    match &b.block {
+        Some(blk) if blk.code == "BACKLOG" => life_set_verdict(&ctx, &t.mint, ShieldVerdict::Unchecked),
+        Some(blk) => life_set_verdict(&ctx, &t.mint, ShieldVerdict::Blocked(blk.code.clone())),
+        None => life_set_verdict(&ctx, &t.mint, ShieldVerdict::Passed(Box::new(facts.clone()))),
+    }
     if b.block.is_some() {
         ctx.trader.release_feed(&t.mint);
         return;
@@ -649,10 +745,7 @@ async fn process_token(ctx: Arc<Ctx>, t: FeedMsg) {
     if ctx.cfg.sprint.enabled && ctx.trader.lane(&ctx.cfg.sprint.style).is_some() {
         tokio::spawn(sprint_watch(ctx.clone(), t.clone(), t0, facts.clone()));
     }
-    // the slow paper-only strategy lanes (SPEC 6d) watch the same coin for up to `watchMaxMinutes`
-    if ctx.cfg.strategies.styles().iter().any(|s| ctx.trader.lane_enabled(s)) {
-        tokio::spawn(strategy_watch(ctx.clone(), t.clone(), t0, facts.clone()));
-    }
+    // the slow paper-only strategy lanes (SPEC 6d) follow the coin through the lifecycle book (`life_loop`) for up to `watchMaxMinutes`
     observe_and_trade(ctx, t, t0, facts).await;
 }
 
@@ -988,11 +1081,6 @@ async fn sprint_watch_with(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: ChainF
 /// Scam Shield veto: the graded launch-slot check (insiders and the creation block), the pre-buy rules (bundles, wash volume, mayhem
 /// and non-SOL coins), RugCheck or the on-chain fallback, and X Monitor. Each lane enters at most once per coin; every lane that
 /// finishes without entering leaves one decision row (stage `lane:<name>`) with its reason.
-async fn strategy_watch(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, facts: ChainFacts) {
-    let budget = (t0 + (ctx.cfg.strategies.watch_max_minutes as i64 + 1) * 60_000 - now_ms()).max(1000);
-    strategy_watch_with(ctx, t, t0, facts, 1000, budget).await;
-}
-
 fn creator_reputation(ctx: &Ctx, creator: &str) -> Option<String> {
     if let Some(r) = ctx.db.blacklist_reason(creator) {
         return Some(format!("on the blacklist ({r})"));
@@ -1004,85 +1092,200 @@ fn creator_reputation(ctx: &Ctx, creator: &str) -> Option<String> {
     None
 }
 
-async fn strategy_watch_with(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: ChainFacts, tick_ms: u64, budget_ms: i64) {
-    let st = ctx.cfg.strategies.clone();
+fn life_register(ctx: &Ctx, t: &FeedMsg, t0: i64, shield: ShieldVerdict, until: i64) {
+    ctx.life.lock().unwrap().entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX });
+}
+
+fn life_set_verdict(ctx: &Ctx, mint: &str, v: ShieldVerdict) {
+    if let Some(c) = ctx.life.lock().unwrap().get_mut(mint) {
+        c.shield = v;
+    }
+}
+
+/// Coins in the lifecycle book right now.
+fn life_count(ctx: &Ctx) -> usize {
+    ctx.life.lock().unwrap().len()
+}
+
+/// The lifecycle loop: once a second every coin in the book is evaluated by every strategy lane, but only when a new trade arrived
+/// (or at a lane's special moment), exactly like the Strategy Lab replay. Dead or graduated coins are evicted from the trade store.
+async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut n = 0u64;
+    loop {
+        tokio::select! {
+            _ = stop.changed() => { if *stop.borrow() { return; } }
+            _ = tick.tick() => {}
+        }
+        let now = now_ms();
+        let mints: Vec<String> = ctx.life.lock().unwrap().keys().cloned().collect();
+        for m in mints {
+            life_tick(&ctx, &m, now).await;
+        }
+        n += 1;
+        if n % 10 == 0 {
+            ctx.trader.feed.store.evict(now);
+        }
+    }
+}
+
+/// Run the strategy lanes once on one coin of the lifecycle book. Returns false when the coin has left the book.
+async fn life_tick(ctx: &Arc<Ctx>, mint: &str, now: i64) -> bool {
+    let Some(mut c) = ctx.life.lock().unwrap().remove(mint) else { return false };
+    let keep = life_eval(ctx, &mut c, now).await;
+    if keep {
+        ctx.life.lock().unwrap().insert(mint.to_string(), c);
+    } else {
+        // lanes still undecided when the coin leaves the book get their one closing row
+        for style in ctx.cfg.strategies.styles() {
+            if !c.done.contains(&style) && ctx.trader.lane_enabled(&style) && ctx.trader.lane_pause_note(&style).is_none() && !matches!(c.shield, ShieldVerdict::Blocked(_)) {
+                lane_decision(ctx, &c.t, &style, "block", "LANE_WINDOW", &format!("Not entered: the watch ended. Closest: {}", c.closest.get(&style).cloned().unwrap_or_else(|| "nothing recorded".into())));
+            }
+        }
+        ctx.trader.release_feed(&c.t.mint);
+    }
+    keep
+}
+
+/// Scam Shield for a coin the chain stage never judged (a backlog): run the cheap and chain stages now, once, and cache the verdict.
+async fn lazy_shield(ctx: &Ctx, t: &FeedMsg) -> ShieldVerdict {
+    let a = decide(ctx.shield.stage_a(t));
+    record(ctx, t, "cheap-prefilter", &a);
+    if let Some(b) = &a.block {
+        return ShieldVerdict::Blocked(b.code.clone());
+    }
+    let Ok(Ok(_p)) = tokio::time::timeout(Duration::from_secs(8), ctx.chain_slots.acquire()).await else { return ShieldVerdict::Unchecked };
+    let (res, mut facts) = ctx.shield.stage_b(t).await;
+    let d = decide(res);
+    record(ctx, t, "chain", &d);
+    if let Some(b) = &d.block {
+        return ShieldVerdict::Blocked(b.code.clone());
+    }
+    facts.rug = Some(ctx.shield.start_rugcheck(&t.mint));
+    ShieldVerdict::Passed(Box::new(facts))
+}
+
+async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
+    let st = &ctx.cfg.strategies;
     let styles = st.styles();
-    ctx.trader.hold_feed(&t.mint, &t.bonding_curve_key);
+    if ctx.trader.is_killed() || ctx.trader.is_updating() || now >= c.until {
+        return false;
+    }
+    if let ShieldVerdict::Blocked(code) = &c.shield {
+        // blocked once: no lane may ever enter. The coin's state stays in the trade store for the recorder and the counts.
+        let _ = code;
+        return false;
+    }
+    if ctx.mon.no_buys() {
+        return true; // the feed is down: nothing can be judged, and the lanes never enter blind
+    }
+    let life = ctx.trader.feed.store.life(&c.t.mint);
+    if life.as_ref().map(|l| l.graduated).unwrap_or(false) {
+        return false;
+    }
+    let version = life.as_ref().map(|l| l.version).unwrap_or(0);
+    let special = styles.iter().any(|s| crate::strategies::is_special_time(s, st, c.t0, c.t0 + (now - c.t0).div_euclid(1000) * 1000));
+    let idle_check = (now - c.t0) % 15_000 < 1000; // the silence rule needs a look now and then even without trades
+    if version == c.seen_version && !special && !idle_check {
+        return true;
+    }
+    c.seen_version = version;
+    let t = c.t.clone();
+    let t0 = c.t0;
+    let trades = ctx.trader.feed.store.snapshot(&t.mint);
     let launch_price = if t.v_tokens_in_bonding_curve > 0.0 { t.v_sol_in_bonding_curve / t.v_tokens_in_bonding_curve } else { 0.0 };
-    let has_telegram = !facts.links.telegram.is_empty();
-    let started = now_ms();
-    let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut closest: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let bad = creator_reputation(ctx, &t.trader_public_key);
+    let facts0 = match &c.shield {
+        ShieldVerdict::Passed(f) => Some((**f).clone()),
+        _ => None,
+    };
+    let launch_trades = facts0.as_ref().map(|f| f.launch_trades.clone()).unwrap_or_default();
+    let create_slot = facts0.as_ref().and_then(|f| f.create_slot);
+    let has_telegram = facts0.as_ref().map(|f| !f.links.telegram.is_empty()).unwrap_or(false);
+    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref() };
+    let mut veto: Option<Result<f64, String>> = None; // computed once a tick, only when a lane wants in
+    for style in &styles {
+        if c.done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() {
+            continue;
+        }
+        if let Some(why) = crate::strategies::watch_over(style, st, &trades, t0, now) {
+            c.done.insert(style.clone());
+            lane_decision(ctx, &t, style, "block", "LANE_WINDOW", &format!("Not entered: {}. Closest: {}", why, c.closest.get(style).cloned().unwrap_or_else(|| "nothing recorded".into())));
+            continue;
+        }
+        if ctx.trader.lane_open(style) >= st.max_open_for(style) {
+            continue;
+        }
+        match crate::strategies::verdict_for(style, st, &trades, &info, now) {
+            crate::strategies::Verdict::Wait(w) => {
+                c.closest.insert(style.clone(), w);
+            }
+            crate::strategies::Verdict::Reject(r) => {
+                c.done.insert(style.clone());
+                lane_decision(ctx, &t, style, "block", "LANE_RULE", &format!("Not entered: {r}"));
+            }
+            crate::strategies::Verdict::Enter(detail) => {
+                if veto.is_none() {
+                    // Scam Shield runs once per coin before ANY lane enters: the cached verdict, or a lazy check now
+                    if matches!(c.shield, ShieldVerdict::Unchecked) {
+                        c.shield = ShieldVerdict::Pending;
+                        c.shield = lazy_shield(ctx, &t).await;
+                    }
+                    veto = Some(match &mut c.shield {
+                        ShieldVerdict::Passed(f) => shared_veto(ctx, &t, &trades, f).await,
+                        ShieldVerdict::Blocked(code) => Err(format!("Scam Shield: {code}")),
+                        ShieldVerdict::Pending => Err("Scam Shield has not finished its checks yet".into()),
+                        ShieldVerdict::Unchecked => Err("Scam Shield could not check the coin (too busy)".into()),
+                    });
+                }
+                let v = veto.clone().unwrap();
+                if matches!(c.shield, ShieldVerdict::Pending | ShieldVerdict::Unchecked) {
+                    // not judged yet: no entry now, the lane may try again on a later trade
+                    c.closest.insert(style.clone(), "waiting for Scam Shield".into());
+                    continue;
+                }
+                match v {
+                    Err(why) => {
+                        c.done.insert(style.clone());
+                        lane_decision(ctx, &t, style, "block", "LANE_VETO", &format!("The rules said enter ({detail}) but {why}"));
+                    }
+                    Ok(size_factor) => {
+                        c.done.insert(style.clone());
+                        let age_secs = (now - t0) as f64 / 1000.0;
+                        let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
+                        let xe = ctx.xmon.evaluate(&t.mint, now);
+                        let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)) };
+                        let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
+                        lane_decision(ctx, &t, style, "pass", "", &format!("Entry: {detail}"));
+                        ctx.hub.log(format!("TRADE[{style}] {} {detail}", t.symbol));
+                        pulse(ctx, AgentId::TokenPicker, AgentId::Executor, format!("{} pick {} handed to Executor", crate::lab::lane_label(style), t.symbol), &t.mint);
+                        let _ = ctx.trader.try_enter(style, &pick).await;
+                    }
+                }
+            }
+        }
+    }
+    !styles.iter().filter(|s| ctx.trader.lane_enabled(s) && ctx.trader.lane_pause_note(s).is_none()).all(|s| c.done.contains(s))
+}
+
+/// One coin through the lifecycle book on its own clock (tests and the replay): registered with an already known Scam Shield verdict,
+/// then evaluated every `tick_ms` until it leaves the book or `budget_ms` runs out. The same `life_eval` the live loop runs.
+#[cfg(test)]
+async fn strategy_watch_with(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, facts: ChainFacts, tick_ms: u64, budget_ms: i64) {
+    ctx.trader.hold_feed(&t.mint, &t.bonding_curve_key);
+    ctx.life.lock().unwrap().remove(&t.mint);
+    life_register(&ctx, &t, t0, ShieldVerdict::Passed(Box::new(facts)), now_ms() + budget_ms);
+    life_run_one(&ctx, &t.mint, tick_ms).await;
+}
+
+#[cfg(test)]
+async fn life_run_one(ctx: &Arc<Ctx>, mint: &str, tick_ms: u64) {
     loop {
         tokio::time::sleep(Duration::from_millis(tick_ms)).await;
-        let now = now_ms();
-        if ctx.trader.is_killed() || ctx.trader.is_updating() || now - started >= budget_ms {
-            break;
-        }
-        if ctx.mon.no_buys() {
-            continue; // the feed is down: nothing can be judged, and the lanes never enter blind
-        }
-        let trades = ctx.trader.feed.store.snapshot(&t.mint);
-        let bad = creator_reputation(&ctx, &t.trader_public_key);
-        let launch_trades = facts.launch_trades.clone();
-        let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot: facts.create_slot, has_telegram, creator_bad: bad.as_deref() };
-        let mut veto: Option<Result<f64, String>> = None; // computed once a tick, only when a lane wants in
-        for style in &styles {
-            if done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() {
-                continue;
-            }
-            if let Some(why) = crate::strategies::watch_over(style, &st, &trades, t0, now) {
-                done.insert(style.clone());
-                lane_decision(&ctx, &t, style, "block", "LANE_WINDOW", &format!("Not entered: {}. Closest: {}", why, closest.get(style).cloned().unwrap_or_else(|| "nothing recorded".into())));
-                continue;
-            }
-            if ctx.trader.lane_open(style) >= st.max_open_for(style) {
-                continue;
-            }
-            match crate::strategies::verdict_for(style, &st, &trades, &info, now) {
-                crate::strategies::Verdict::Wait(w) => {
-                    closest.insert(style.clone(), w);
-                }
-                crate::strategies::Verdict::Reject(r) => {
-                    done.insert(style.clone());
-                    lane_decision(&ctx, &t, style, "block", "LANE_RULE", &format!("Not entered: {r}"));
-                }
-                crate::strategies::Verdict::Enter(detail) => {
-                    if veto.is_none() {
-                        veto = Some(shared_veto(&ctx, &t, &trades, &mut facts).await);
-                    }
-                    match veto.clone().unwrap() {
-                        Err(why) => {
-                            done.insert(style.clone());
-                            lane_decision(&ctx, &t, style, "block", "LANE_VETO", &format!("The rules said enter ({detail}) but {why}"));
-                        }
-                        Ok(size_factor) => {
-                            done.insert(style.clone());
-                            let age_secs = (now - t0) as f64 / 1000.0;
-                            let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
-                            let xe = ctx.xmon.evaluate(&t.mint, now);
-                            let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)) };
-                            let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
-                            lane_decision(&ctx, &t, style, "pass", "", &format!("Entry: {detail}"));
-                            ctx.hub.log(format!("TRADE[{style}] {} {detail}", t.symbol));
-                            pulse(&ctx, AgentId::TokenPicker, AgentId::Executor, format!("{} pick {} handed to Executor", crate::lab::lane_label(style), t.symbol), &t.mint);
-                            let _ = ctx.trader.try_enter(style, &pick).await;
-                        }
-                    }
-                }
-            }
-        }
-        if styles.iter().all(|s| done.contains(s)) {
+        if !life_tick(ctx, mint, now_ms()).await {
             break;
         }
     }
-    // lanes still undecided when the watch ended get their one closing row
-    for style in &styles {
-        if !done.contains(style) && ctx.trader.lane_enabled(style) && ctx.trader.lane_pause_note(style).is_none() {
-            lane_decision(&ctx, &t, style, "block", "LANE_WINDOW", &format!("Not entered: the watch ended. Closest: {}", closest.get(style).cloned().unwrap_or_else(|| "nothing recorded".into())));
-        }
-    }
-    ctx.trader.release_feed(&t.mint);
 }
 
 fn lane_decision(ctx: &Ctx, t: &FeedMsg, style: &str, outcome: &str, reason: &str, detail: &str) {
@@ -1220,7 +1423,7 @@ mod tests {
         let trader = Trader::new(cfg.clone(), db.clone(), hub.clone(), TradeFeed::offline(), None, 150.0, dir, true);
         let rc = Arc::new(crate::shield::net::RugCheck::scripted(answers, vec![Duration::from_millis(5); 3]));
         let shield = Shield::with_rugcheck(cfg.clone(), db.clone(), rpc, ShieldOpts { relax_egress: false }, rc);
-        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0) })
+        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default() })
     }
 
     fn create() -> FeedMsg {
@@ -1843,6 +2046,104 @@ mod tests {
         assert_eq!(lane_positions(&ctx, "second-wave"), 1, "{:?}", lane_rows(&ctx, &t.mint, "second-wave"));
         let c = ctx.trader.lane_cfg("second-wave");
         assert_eq!((c.exits.tranches.len(), c.exits.tranches[0].at_pct, c.exits.tranches[0].sell_pct, c.exits.trailing_stop_pct, c.exits.hard_stop_pct), (1, 50.0, 50.0, 15.0, -25.0));
+    }
+
+    /// A coin traded live on the program-wide feed (nobody holds it: no per-coin subscription), `age_secs` old now.
+    fn seed_program_wide(ctx: &Ctx, t: &FeedMsg, age_secs: i64, build: impl FnOnce(&mut crate::replay::Sim)) -> i64 {
+        ctx.trader.feed.store.set_all(true);
+        let t0 = now_ms() - age_secs * 1000;
+        let mut sim = crate::replay::Sim::new(&t.mint);
+        build(&mut sim);
+        sim.out.sort_by_key(|e| e.0);
+        for (i, (o, tr)) in sim.out.iter().enumerate() {
+            ctx.trader.feed.store.add(Trade { recv_ms: t0 + o, slot: 1002 + (*o / 400) as u64 + i as u64, signature: format!("pw-{i}"), ..tr.clone() });
+        }
+        t0
+    }
+
+    /// Small buys every 100 s so the coin never goes quiet for the 4 minute idle rule.
+    fn keep_alive(s: &mut crate::replay::Sim, from: f64, to: f64) {
+        let mut x = from;
+        let mut i = 0;
+        while x < to {
+            s.trade(x, &format!("k{i:02}"), true, 0.05);
+            x += 100.0;
+            i += 1;
+        }
+    }
+
+    async fn run_book(ctx: &Arc<Ctx>, mint: &str) {
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if !life_tick(ctx, mint, now_ms()).await {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grad_confirm_and_second_wave_trigger_minutes_after_launch_through_the_lifecycle_book() {
+        // grad-confirm: quiet for 8 minutes, then climbs to 55% and holds it: entered about 11 minutes after launch
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_program_wide(&ctx, &t, 700, |s| {
+            keep_alive(s, 5.0, 480.0);
+            for i in 0..30 {
+                s.trade(500.0 + i as f64 * 3.0, &format!("g{i:02}"), true, 1.6);
+            }
+            for i in 0..14 {
+                s.trade(600.0 + i as f64 * 6.0, &format!("h{i:02}"), true, 0.25);
+            }
+        });
+        assert_eq!(ctx.trader.feed.store.held(), 0, "no per-coin subscription: the program-wide feed carried the trades");
+        let life = ctx.trader.feed.store.life(&t.mint).unwrap();
+        assert!(life.progress_pct() > 55.0 && life.unique_buyers() >= 44, "{}", life.progress_pct());
+        life_register(&ctx, &t, t0, ShieldVerdict::Passed(Box::new(lane_facts(&ctx, &t))), now_ms() + 60_000);
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "grad-confirm"), 1, "{:?}", lane_rows(&ctx, &t.mint, "grad-confirm"));
+
+        // second-wave: ran 2x+ in minute one, gave it back, buyers return at minute 11
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_program_wide(&ctx, &t, 700, |s| {
+            for i in 0..10 {
+                s.trade(5.0 + i as f64 * 3.0, &format!("a{i:02}"), true, 3.0);
+            }
+            for i in 0..10 {
+                s.trade(40.0 + i as f64 * 5.0, &format!("d{i:02}"), false, 2.7);
+            }
+            keep_alive(s, 120.0, 660.0);
+            for i in 0..6 {
+                s.trade(672.0 + i as f64 * 4.0, &format!("n{i:02}"), true, 0.6);
+            }
+        });
+        life_register(&ctx, &t, t0, ShieldVerdict::Passed(Box::new(lane_facts(&ctx, &t))), now_ms() + 60_000);
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "second-wave"), 1, "{:?}", lane_rows(&ctx, &t.mint, "second-wave"));
+    }
+
+    #[tokio::test]
+    async fn a_coin_scam_shield_blocked_or_has_not_judged_yet_is_never_entered_by_the_lifecycle_book() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_program_wide(&ctx, &t, 140, |s| second_wave_market(s, 6));
+        life_register(&ctx, &t, t0, ShieldVerdict::Blocked("MINT_AUTH".into()), now_ms() + 60_000);
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "second-wave"), 0);
+        assert_eq!(life_count(&ctx), 0, "a blocked coin leaves the book at once");
+        assert!(ctx.trader.feed.store.life(&t.mint).is_some(), "its state stays for the recorder and the counts");
+        // still being checked: the lane waits, enters nothing, and keeps the coin
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = seed_program_wide(&ctx, &t, 140, |s| second_wave_market(s, 6));
+        life_register(&ctx, &t, t0, ShieldVerdict::Pending, now_ms() + 60_000);
+        assert!(life_tick(&ctx, &t.mint, now_ms()).await);
+        assert_eq!(lane_positions(&ctx, "second-wave"), 0);
+        // the verdict arrives (cached once): now the lane enters on the next tick
+        life_set_verdict(&ctx, &t.mint, ShieldVerdict::Passed(Box::new(lane_facts(&ctx, &t))));
+        ctx.life.lock().unwrap().get_mut(&t.mint).unwrap().seen_version = u64::MAX;
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "second-wave"), 1, "{:?}", lane_rows(&ctx, &t.mint, "second-wave"));
     }
 
     #[tokio::test]

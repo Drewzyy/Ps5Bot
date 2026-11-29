@@ -548,6 +548,10 @@ pub struct Paper {
 pub struct Feed {
     pub min_market_cap_sol: f64,
     pub launchpads: Vec<String>,
+    /// Watch every pump.fun trade on one program-wide subscription (SPEC 4g) instead of one subscription per watched curve.
+    /// Off by default: Helius meters WebSocket data (20 credits per MB) and the whole program is far over the free plan.
+    #[serde(default)]
+    pub all_trades: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

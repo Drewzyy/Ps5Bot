@@ -1,4 +1,4 @@
-import type { ConnName, ConnStatus, NotifyEvents, BackfillResult, BuildInfo, Config, ConnTest, EngineEvent, KeyStatus, StartupView, ExtTest, XSettings, UpdateCheck, UpdaterInfo, VaultSettings, VaultStatus, VaultTest } from "./types";
+import type { ConnName, ConnStatus, NotifyEvents, BackfillResult, BuildInfo, Config, ConnTest, EngineEvent, KeyStatus, StartupView, ExtTest, FeedMode, XSettings, UpdateCheck, UpdaterInfo, VaultSettings, VaultStatus, VaultTest } from "./types";
 import { demoEvents, demoUpdate } from "./demo";
 import defaultConfig from "../../config.json";
 
@@ -167,6 +167,8 @@ export interface Api {
   vaultBackfill(): Promise<BackfillResult>;
   setPaperFill(values: Record<string, unknown>): Promise<string>;
   recorderStatus(): Promise<RecorderStatus>;
+  feedMode(): Promise<FeedMode>;
+  setFeedMode(all: boolean): Promise<string>;
   setRecorder(values: { enabled?: boolean; retentionDays?: number; maxMegabytes?: number }): Promise<string>;
   learning(cmd: string): Promise<string>;
   extPairStart(): Promise<string>;
@@ -339,6 +341,8 @@ function tauriApi(): Api {
     vaultBackfill: () => call("vault_backfill"),
     setPaperFill: (v) => call("set_paper_fill", { values: JSON.stringify(v) }),
     recorderStatus: async () => JSON.parse(await call<string>("recorder_status")) as RecorderStatus,
+    feedMode: async () => JSON.parse(await call<string>("feed_mode")) as FeedMode,
+    setFeedMode: (all) => call("set_feed_mode", { all }),
     setRecorder: (v) => call("set_recorder", { values: JSON.stringify(v) }),
     learning: (cmd) => call("learning_command", { cmd }),
     extPairStart: () => call("ext_pair_start"),
@@ -496,6 +500,14 @@ function localApi(demo: boolean): Api {
       if (!demo) throw new Error("Saving settings only works in the desktop app.");
       return "saved";
     },
+    feedMode: async () => {
+      needApp();
+      return { allTrades: false, coinsTracked: 40, mbPerDay: 300, creditsPerDay: 6000, freeCreditsPerMonth: 1_000_000, programSubscribed: false };
+    },
+    setFeedMode: async () => {
+      needApp();
+      return "saved";
+    },
     recorderStatus: async () => {
       needApp();
       return { enabled: true, retentionDays: 14, maxMegabytes: 2000, files: 3, bytes: 41_000_000, newest: "2026-11-28", dir: "C:\\Users\\you\\AppData\\Roaming\\claude-trader\\recordings" };
@@ -602,6 +614,8 @@ function wsApi(): Api {
     },
     extOpenPages: async () => await source.command("ext-open-pages"),
     recorderStatus: async () => JSON.parse(await source.command("recorder-status")) as RecorderStatus,
+    feedMode: async () => JSON.parse(await source.command("feed-mode")) as FeedMode,
+    setFeedMode: async (all) => source.command(`set-feed-mode:${all ? "all" : "curve"}`),
     setRecorder: async (v) => (await source.command(`set-recorder:${JSON.stringify(v)}`)),
     learning: async (cmd) => (await source.command(cmd)),
   };

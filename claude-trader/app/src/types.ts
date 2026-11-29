@@ -50,7 +50,7 @@ export type EngineEvent =
     }
   | { type: "shield-summary"; ts: number; checked: number; blocked: number; passed: number; byReason: { reason: string; count: number }[] }
   | { type: "positions"; ts: number; positions: PositionView[] }
-  | { type: "stats"; ts: number; balanceSol: number; bankrollSol: number; solUsd: number; replay: boolean; lanes: LaneStats[] }
+  | { type: "stats"; ts: number; balanceSol: number; bankrollSol: number; solUsd: number; replay: boolean; totalPnlTodaySol?: number; totalPnlSol?: number; tradesTodayAll?: number; openAll?: number; buysTodayAll?: number; sellsTodayAll?: number; unrealizedSol?: number; lanes: LaneStats[] }
   | ({ type: "kill" } & KillState)
   | ({ type: "learning" } & LearningSnapshot)
   | { type: "links"; mint: string; website: string; twitter: string; telegram: string }
@@ -183,11 +183,35 @@ export interface FeedHealth {
   warn: string;
   rugRequests: number;
   rugFailures: number;
+  /** "Watch all pump.fun trades" is on. */
+  allTrades?: boolean;
+  /** Coins with live buy/sell state right now. */
+  coinsTracked?: number;
+  /** Coins the strategy lanes follow over their life right now. */
+  lifecycleCoins?: number;
+  /** Data at the current rate, per day, and its Helius cost in credits per day. */
+  mbPerDay?: number;
+  creditsPerDay?: number;
+}
+
+/** Settings > Connections: the trade feed mode and what its data costs. */
+export interface FeedMode {
+  allTrades: boolean;
+  coinsTracked: number;
+  mbPerDay: number;
+  creditsPerDay: number;
+  freeCreditsPerMonth: number;
+  programSubscribed: boolean;
 }
 
 /** Mirrors engine/src/events.rs FunnelView: where coins dropped off today. */
 export interface Funnel {
   ts: number;
+  /** Coins whose buys and sells reach the app right now. */
+  feedCoins?: number;
+  /** Coins the strategy lanes follow right now. */
+  lanesFollowing?: number;
+  allTrades?: boolean;
   seen: number;
   blocked: number;
   blockedReasons: { reason: string; count: number }[];
@@ -478,7 +502,16 @@ export interface LaneStats {
 }
 
 export interface StatsState {
+  /** Bankroll plus the realized and open P/L of every paper lane (the shadow test lane left out), minus rent locked. */
   balanceSol: number;
+  /** Totals across every paper lane except the shadow test lane. Missing from an older engine: the app falls back to the first lane. */
+  totalPnlTodaySol?: number;
+  totalPnlSol?: number;
+  tradesTodayAll?: number;
+  openAll?: number;
+  buysTodayAll?: number;
+  sellsTodayAll?: number;
+  unrealizedSol?: number;
   bankrollSol: number;
   solUsd: number;
   replay: boolean;
@@ -678,6 +711,8 @@ export interface LabView {
   files: number;
   launches: number;
   coinsWithTrades: number;
+  /** Coins seen and trades decoded per recorded day (coverage). */
+  days?: { day: string; launches: number; coins: number; trades: number }[];
   gaps: number;
   minTrades: number;
   buyFailPct: number;

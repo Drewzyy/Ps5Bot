@@ -109,6 +109,9 @@ pub struct LabView {
     pub files: u32,
     pub launches: u32,
     pub coins_with_trades: u32,
+    /// Coins seen and trades decoded per recorded day (coverage).
+    #[serde(default)]
+    pub days: Vec<crate::recorder::DayCoverage>,
     pub gaps: u32,
     pub min_trades: u32,
     pub buy_fail_pct: f64,
@@ -335,6 +338,7 @@ impl Lab {
             v.files = rec.files as u32;
             v.launches = rec.launches.len() as u32;
             v.coins_with_trades = rec.trades.len() as u32;
+            v.days = crate::recorder::coverage(&rec);
             v.gaps = rec.gaps.len() as u32;
             v.range = match (rec.launches.first(), rec.launches.last()) {
                 (Some(a), Some(b)) => format!("{} to {}", crate::timefmt::date_utc(a.0), crate::timefmt::date_utc(b.0)),

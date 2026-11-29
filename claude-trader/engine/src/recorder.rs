@@ -293,6 +293,32 @@ impl Recording {
     }
 }
 
+/// What one UTC day of recording holds: launches, coins with at least one trade, trades decoded. Shown in the Lab header so
+/// coverage is visible (a per-curve recording holds only the coins that were watched, a program-wide one holds every coin).
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DayCoverage {
+    pub day: String,
+    pub launches: u32,
+    pub coins: u32,
+    pub trades: u32,
+}
+
+pub fn coverage(rec: &Recording) -> Vec<DayCoverage> {
+    let mut by: std::collections::BTreeMap<String, (u32, std::collections::HashSet<&str>, u32)> = Default::default();
+    for (ms, _) in &rec.launches {
+        by.entry(crate::timefmt::date_utc(*ms)).or_default().0 += 1;
+    }
+    for (mint, ts) in &rec.trades {
+        for t in ts {
+            let e = by.entry(crate::timefmt::date_utc(t.recv_ms)).or_default();
+            e.1.insert(mint.as_str());
+            e.2 += 1;
+        }
+    }
+    by.into_iter().map(|(day, (launches, coins, trades))| DayCoverage { day, launches, coins: coins.len() as u32, trades }).collect()
+}
+
 /// Read every recording file in `dir` whose day is within `[from_day, to_day]` (either may be empty = open).
 pub fn read_dir(dir: &Path, from_day: &str, to_day: &str) -> Result<Recording, String> {
     let mut files = list_files(dir);
@@ -429,5 +455,29 @@ mod tests {
         let rec = read_dir(&dir, "", "").unwrap();
         assert!(rec.trades.get("MINT").map(|v| v.len()).unwrap_or(0) <= 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_program_wide_feed_records_every_coin_and_the_coverage_counts_them_per_day() {
+        let dir = tmp("coverage");
+        let r = Recorder::new(dir.clone(), RecorderCfg::default());
+        let store = crate::rpc::TradeStore::default();
+        store.set_recorder(r.clone());
+        let day1 = 1_800_000_000_000i64; // 2027-01-15
+        let mk = |mint: &str, ms: i64, sig: &str| Trade { mint: mint.into(), user: "u".into(), is_buy: true, sol: 0.1, signature: sig.into(), recv_ms: ms, v_sol: 31.0, v_tokens: 1.0e9, ..Default::default() };
+        store.add(mk("UNWATCHED", day1, "a")); // per-curve mode: not recorded
+        store.set_all(true);
+        for (i, m) in ["A", "B", "C"].iter().enumerate() {
+            store.add(mk(m, day1 + i as i64, &format!("s{i}")));
+        }
+        store.add(mk("A", day1 + 86_400_000, "next-day"));
+        r.record_launch(day1, &FeedMsg { mint: "A".into(), ..Default::default() });
+        r.flush();
+        let rec = read_dir(&dir, "", "").unwrap();
+        let c = coverage(&rec);
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].launches, c[0].coins, c[0].trades), (1, 3, 3), "{c:?}");
+        assert_eq!((c[1].coins, c[1].trades), (1, 1));
+        assert!(!rec.trades.contains_key("UNWATCHED"));
     }
 }

@@ -40,6 +40,7 @@ pub mod sprint;
 pub mod strategies;
 pub mod leaderboard;
 pub mod lab;
+pub mod lifecycle;
 pub mod backtest;
 
 pub use config::Config;

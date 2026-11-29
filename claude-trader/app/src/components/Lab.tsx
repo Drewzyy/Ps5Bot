@@ -85,6 +85,7 @@ export function LabCard({ engine, openSettings }: { engine: EngineState; openSet
       {lab && !lab.running && lab.lanes.length > 0 && (
         <>
           <h4>Replay result <span className="hint">{lab.range}, {lab.coinsWithTrades} coins, fills at 1 s and 2.5 s</span></h4>
+          <Coverage lab={lab} />
           <BoardRows rows={labRows(lab.lanes)} />
           <p className="lab-note">{UPPER_BOUND}</p>
         </>
@@ -132,6 +133,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
           <p className="acc-blurb">
             {lab.range}. {lab.files} files, {lab.launches} launches, {lab.coinsWithTrades} coins with trades, {lab.gaps} feed gaps skipped. Buy fail {lab.buyFailPct}%, sell fail {lab.sellFailPct}%. A lane needs {lab.minTrades} trades before it gets a verdict.
           </p>
+          <Coverage lab={lab} />
           <BoardRows rows={labRows(lab.lanes)} />
           <div className="rows">
             {lab.lanes.map((l) => (
@@ -181,6 +183,18 @@ export function LabSettings({ engine }: { engine: EngineState }) {
           <BoardRows rows={live.lanes.map((l) => ({ key: l.lane, name: l.name, b: l.board, extra: laneTag(l) }))} />
         </>
       )}
+    </div>
+  );
+}
+
+/** Coins seen and trades decoded per recorded day, so it is clear how much of pump.fun the replay really covers. */
+function Coverage({ lab }: { lab: LabView }) {
+  if (!lab.days?.length) return null;
+  return (
+    <div className="kvrows" data-testid="lab-coverage">
+      {lab.days.map((d) => (
+        <div key={d.day}><span className="k">{d.day}</span><b>{d.coins} coins seen, {d.trades.toLocaleString("en-US")} trades decoded, {d.launches} launches</b></div>
+      ))}
     </div>
   );
 }

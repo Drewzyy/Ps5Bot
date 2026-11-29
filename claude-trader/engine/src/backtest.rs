@@ -316,6 +316,10 @@ fn decide_strategy(c: &Coin, o: &BtOpts) -> (Verdict, i64) {
         if crate::strategies::watch_over(&o.lane, st, seen, c.t0, t).is_some() {
             return (Verdict::Reject, last_eval);
         }
+        // the same lifecycle end as the live book (engine::life_eval): a graduated coin leaves the curve and is not entered
+        if seen.last().map_or(false, |x| x.real_sol >= crate::curve::GRADUATION_REAL_SOL) {
+            return (Verdict::Reject, t);
+        }
         if n == n_prev && !crate::strategies::is_special_time(&o.lane, st, c.t0, t) {
             continue;
         }

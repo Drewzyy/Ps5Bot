@@ -24,7 +24,10 @@ export function FeedHealthLine({ feed }: { feed: FeedHealth | null }) {
         <div><span className="k">New-coin feed</span><b className={feed.coinsConnected ? "okc" : "badc"}>{feed.coinsConnected ? "connected" : "not connected"}</b></div>
         <div><span className="k">Buy/sell data</span><b className={feed.tradesConnected ? "okc" : "badc"}>{feed.tradesConnected ? "connected" : "not connected"}</b></div>
         <div><span className="k">Trades read, last minute</span><b>{feed.tradesLastMin}</b></div>
-        <div><span className="k">Coins being watched</span><b>{feed.watched} ({feed.subsActive} confirmed by the node)</b></div>
+        <div><span className="k">Data line</span><b>{feed.allTrades ? "every pump.fun trade" : "one per watched coin"}</b></div>
+        <div><span className="k">Coins being watched</span><b>{feed.allTrades ? `${feed.watched} held, ${feed.coinsTracked ?? 0} with live data` : `${feed.watched} (${feed.subsActive} confirmed by the node)`}</b></div>
+        <div><span className="k">Followed by the strategy lanes</span><b>{feed.lifecycleCoins ?? 0} coins</b></div>
+        {(feed.mbPerDay ?? 0) > 0 && <div><span className="k">Data use</span><b>{(feed.mbPerDay ?? 0).toFixed(0)} MB a day, about {Math.round(feed.creditsPerDay ?? 0).toLocaleString("en-US")} Helius credits a day</b></div>}
         <div><span className="k">Last trade seen</span><b>{agoText(now, feed.lastTradeMs)}</b></div>
         <div><span className="k">RugCheck</span><b>{feed.rugRequests === 0 ? "not asked yet" : `${feed.rugRequests - feed.rugFailures} of ${feed.rugRequests} worked`}</b></div>
         {!feed.warn && feed.lastError && <div className="note">Last message from the data connection: {feed.lastError}</div>}
@@ -97,6 +100,9 @@ export function FunnelCard({ engine }: { engine: EngineState }) {
           <div className="fsteps">
             <Step n={1} title="New coins seen" value={f.seen}>
               <p className="fx">Every coin pump.fun launched while the app was running.</p>
+              {f.feedCoins !== undefined && (
+                <p className="fx">Buy/sell data reaches {f.feedCoins} coins right now ({f.allTrades ? "every pump.fun trade" : "only the coins being watched"}). The strategy lanes follow {f.lanesFollowing ?? 0} coins over their life.</p>
+              )}
             </Step>
             <Step n={2} title="Blocked by Scam Shield" value={f.blocked} tone={f.blocked ? "red" : undefined}>
               <p className="fx">These looked unsafe or could not be checked, so the app never buys them. Top reasons:</p>

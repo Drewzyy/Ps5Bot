@@ -118,7 +118,7 @@ export function useEngine(): EngineState {
           } else if (e.type === "positions") {
             next.positions = e.positions;
           } else if (e.type === "stats") {
-            next.stats = { balanceSol: e.balanceSol, bankrollSol: e.bankrollSol, solUsd: e.solUsd, replay: e.replay, lanes: e.lanes };
+            next.stats = { balanceSol: e.balanceSol, bankrollSol: e.bankrollSol, solUsd: e.solUsd, replay: e.replay, totalPnlTodaySol: e.totalPnlTodaySol, totalPnlSol: e.totalPnlSol, tradesTodayAll: e.tradesTodayAll, openAll: e.openAll, buysTodayAll: e.buysTodayAll, sellsTodayAll: e.sellsTodayAll, unrealizedSol: e.unrealizedSol, lanes: e.lanes };
           } else if (e.type === "kill") {
             next.kill = e;
           } else if (e.type === "learning") {

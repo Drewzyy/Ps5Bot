@@ -297,6 +297,18 @@ fn recorder_status(hub: tauri::State<Arc<Hub>>) -> String {
     hub.command("recorder-status")
 }
 
+/// Trade feed mode and its data cost (JSON text).
+#[tauri::command]
+fn feed_mode(hub: tauri::State<Arc<Hub>>) -> String {
+    hub.command("feed-mode")
+}
+
+/// "Watch all pump.fun trades" on (one program-wide subscription) or off (one per watched coin). Takes effect at once.
+#[tauri::command]
+fn set_feed_mode(all: bool, hub: tauri::State<Arc<Hub>>) -> String {
+    hub.command(if all { "set-feed-mode:all" } else { "set-feed-mode:curve" })
+}
+
 /// `{"enabled":true,"retentionDays":14,"maxMegabytes":2000}`. Takes effect at once.
 #[tauri::command]
 fn set_recorder(values: String, hub: tauri::State<Arc<Hub>>) -> String {
@@ -540,6 +552,8 @@ pub fn run() {
             set_paper_fill,
             recorder_status,
             set_recorder,
+            feed_mode,
+            set_feed_mode,
             learning_command,
             ext_pair_start,
             ext_unpair,

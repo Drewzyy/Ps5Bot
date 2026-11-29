@@ -23,10 +23,13 @@ export default function TopBar({ page, go, mode, bankroll, stats, kill, extensio
   const upd = useUpdater();
   const chip = extChip(extension);
   const main = stats?.lanes[0];
-  const buys = main?.buysToday ?? 0;
-  const sells = main?.sellsToday ?? 0;
-  const pnlToday = main?.pnlToday ?? 0;
-  const pnlTotal = main?.totalPnlSol ?? 0;
+  // every paper lane added up (the shadow test lane is left out by the engine); an older engine only sends the first lane
+  const buys = stats?.buysTodayAll ?? main?.buysToday ?? 0;
+  const sells = stats?.sellsTodayAll ?? main?.sellsToday ?? 0;
+  const pnlToday = stats?.totalPnlTodaySol ?? main?.pnlToday ?? 0;
+  const pnlTotal = stats?.totalPnlSol ?? main?.totalPnlSol ?? 0;
+  const tradesToday = stats?.tradesTodayAll ?? main?.tradesToday ?? 0;
+  const perLane = (stats?.lanes ?? []).filter((l) => l.lane !== "shadow" && (l.trades > 0 || l.open > 0 || l.tradesToday > 0));
   const balance = stats?.balanceSol ?? bankroll;
   const solUsd = stats?.solUsd ?? DEMO_SOL_USD;
   const cls = (n: number) => (n < 0 ? "neg" : "pos");
@@ -45,7 +48,7 @@ export default function TopBar({ page, go, mode, bankroll, stats, kill, extensio
       </div>
       <div className="stat hover" tabIndex={0}>
         <span className="k">Trades today</span>
-        <span className="v">{main?.tradesToday ?? 0}</span>
+        <span className="v">{tradesToday}</span>
         <span className="tip" role="tooltip">
           <span className="b">Buys {buys}</span>
           <span className="s">Sells {sells}</span>
@@ -54,7 +57,13 @@ export default function TopBar({ page, go, mode, bankroll, stats, kill, extensio
       <div className="stat hover" tabIndex={0}>
         <span className="k">Balance</span>
         <span className="v">{sol(balance)}<small>{usd(balance * solUsd)}</small></span>
-        <span className="tip" role="tooltip">{stats?.replay ? "REPLAYED market, pretend money. " : "Pretend money. "}USD uses {usd(solUsd)} per SOL.</span>
+        <span className="tip" role="tooltip" data-testid="balance-tip">
+          {stats?.replay ? "REPLAYED market, pretend money. " : "Pretend money. "}All paper lanes together. USD uses {usd(solUsd)} per SOL.
+          {perLane.map((l) => (
+            <span className="b" key={l.lane}>{l.lane}: {sol(l.totalPnlSol, true)}{l.open > 0 ? `, ${l.open} open` : ""}</span>
+          ))}
+          {(stats?.unrealizedSol ?? 0) !== 0 && <span className="s">Open positions now: {sol(stats?.unrealizedSol ?? 0, true)}</span>}
+        </span>
       </div>
       <div className="stat">
         <span className="k">P/L today</span>

@@ -361,10 +361,26 @@ impl GlobalFees {
 
 // ------------------------------------------------------------------ trade store + log feed
 
+/// One coin's trades, their dedup keys and its lifecycle state.
+#[derive(Default)]
+struct Book {
+    trades: Vec<Trade>,
+    seen: HashSet<String>,
+    life: crate::lifecycle::CoinLife,
+    /// Something wants this coin kept (a watch, an open position): never evicted while held.
+    held: bool,
+}
+
+fn dedup_key(t: &Trade) -> String {
+    format!("{}:{}:{}", t.signature, t.user, t.is_buy)
+}
+
 #[derive(Default)]
 pub struct TradeStore {
-    /// mint -> (trades, dedup keys). Only mints that were `start`ed are tracked; everything is freed on `stop`.
-    inner: Mutex<HashMap<String, (Vec<Trade>, HashSet<String>)>>,
+    /// mint -> book. Per-curve mode: only mints that were `start`ed are tracked and `stop` frees them. Program-wide mode
+    /// (`set_all(true)`): every coin the feed shows gets a book, `stop` only lets go of it and `evict` drops dead or graduated coins.
+    inner: Mutex<HashMap<String, Book>>,
+    all: std::sync::atomic::AtomicBool,
     /// Every accepted trade is also appended to the raw feed recording (SPEC 4f) when one is set.
     recorder: Mutex<Option<Arc<crate::recorder::Recorder>>>,
 }
@@ -376,20 +392,37 @@ impl TradeStore {
     pub fn recorder(&self) -> Option<Arc<crate::recorder::Recorder>> {
         self.recorder.lock().unwrap().clone()
     }
+    /// Program-wide mode on or off. Turning it off drops every coin nobody holds.
+    pub fn set_all(&self, on: bool) {
+        self.all.store(on, std::sync::atomic::Ordering::Relaxed);
+        if !on {
+            self.inner.lock().unwrap().retain(|_, b| b.held);
+        }
+    }
+    pub fn all_mode(&self) -> bool {
+        self.all.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn add(&self, t: Trade) {
-        let key = format!("{}:{}:{}", t.signature, t.user, t.is_buy);
+        let key = dedup_key(&t);
+        let all = self.all_mode();
         let accepted = {
             let mut g = self.inner.lock().unwrap();
-            match g.get_mut(&t.mint) {
-                Some((v, seen)) => {
-                    if seen.insert(key) {
-                        v.push(t.clone());
-                        true
-                    } else {
-                        false
+            let book = if all { Some(g.entry(t.mint.clone()).or_default()) } else { g.get_mut(&t.mint) };
+            match book {
+                Some(b) if !b.seen.contains(&key) => {
+                    b.seen.insert(key);
+                    b.life.on_trade(&t);
+                    b.trades.push(t.clone());
+                    if b.trades.len() > crate::lifecycle::MAX_TRADES_PER_COIN {
+                        // drop the oldest tenth in one go (amortised O(1) per trade)
+                        let n = crate::lifecycle::MAX_TRADES_PER_COIN / 10;
+                        for old in b.trades.drain(..n) {
+                            b.seen.remove(&dedup_key(&old));
+                        }
                     }
+                    true
                 }
-                None => false,
+                _ => false,
             }
         };
         if accepted {
@@ -400,23 +433,58 @@ impl TradeStore {
     }
     /// Signatures already stored for a mint (backfill skips these).
     pub fn known_signatures(&self, mint: &str) -> HashSet<String> {
-        self.inner.lock().unwrap().get(mint).map(|e| e.0.iter().map(|t| t.signature.clone()).collect()).unwrap_or_default()
+        self.inner.lock().unwrap().get(mint).map(|e| e.trades.iter().map(|t| t.signature.clone()).collect()).unwrap_or_default()
     }
     /// Newest trade (by slot, then arrival) of a tracked mint.
     pub fn last(&self, mint: &str) -> Option<Trade> {
-        self.inner.lock().unwrap().get(mint).and_then(|e| e.0.iter().max_by_key(|t| (t.slot, t.recv_ms)).cloned())
+        self.inner.lock().unwrap().get(mint).and_then(|e| e.trades.iter().max_by_key(|t| (t.slot, t.recv_ms)).cloned())
     }
     pub fn start(&self, mint: &str) {
-        self.inner.lock().unwrap().entry(mint.to_string()).or_default();
+        self.inner.lock().unwrap().entry(mint.to_string()).or_default().held = true;
     }
     pub fn snapshot(&self, mint: &str) -> Vec<Trade> {
-        self.inner.lock().unwrap().get(mint).map(|e| e.0.clone()).unwrap_or_default()
+        self.inner.lock().unwrap().get(mint).map(|e| e.trades.clone()).unwrap_or_default()
     }
     pub fn stop(&self, mint: &str) {
-        self.inner.lock().unwrap().remove(mint);
+        let mut g = self.inner.lock().unwrap();
+        if self.all_mode() {
+            if let Some(b) = g.get_mut(mint) {
+                b.held = false;
+            }
+        } else {
+            g.remove(mint);
+        }
     }
+    /// Coins with a book right now.
     pub fn active(&self) -> usize {
         self.inner.lock().unwrap().len()
+    }
+    /// Coins that something holds (watches, positions).
+    pub fn held(&self) -> usize {
+        self.inner.lock().unwrap().values().filter(|b| b.held).count()
+    }
+    /// The lifecycle state of a coin.
+    pub fn life(&self, mint: &str) -> Option<crate::lifecycle::CoinLife> {
+        self.inner.lock().unwrap().get(mint).map(|b| b.life.clone())
+    }
+    /// (mint, version) of every coin, for the lifecycle loop to see which coins moved.
+    pub fn versions(&self) -> Vec<(String, u64)> {
+        self.inner.lock().unwrap().iter().map(|(m, b)| (m.clone(), b.life.version)).collect()
+    }
+    /// Drop dead (30 min silent) and graduated coins nobody holds, then the longest-silent ones over `MAX_COINS`. Returns how many went.
+    pub fn evict(&self, now: i64) -> usize {
+        let mut g = self.inner.lock().unwrap();
+        let before = g.len();
+        g.retain(|_, b| b.held || !(b.life.evictable(now) || (b.life.trades == 0 && now - b.life.last_ms > crate::lifecycle::DEAD_MS)));
+        if g.len() > crate::lifecycle::MAX_COINS {
+            let mut by_age: Vec<(i64, String)> = g.iter().filter(|(_, b)| !b.held).map(|(m, b)| (b.life.last_ms, m.clone())).collect();
+            by_age.sort();
+            let extra = g.len() - crate::lifecycle::MAX_COINS;
+            for (_, m) in by_age.into_iter().take(extra) {
+                g.remove(&m);
+            }
+        }
+        before - g.len()
     }
 }
 
@@ -432,6 +500,14 @@ pub struct FeedStats {
     /// Coins we asked to watch.
     pub subs_wanted: std::sync::atomic::AtomicUsize,
     pub last_trade_ms: std::sync::atomic::AtomicI64,
+    /// Bytes of WebSocket text received (Helius meters streams by data volume: 20 credits per MB, verified 2026-11).
+    pub bytes_total: std::sync::atomic::AtomicU64,
+    /// When the first byte was counted (ms), for the data rate.
+    pub bytes_since_ms: std::sync::atomic::AtomicI64,
+    /// Log messages skipped by the cheap pre-check (no pump.fun TradeEvent in them) without JSON parsing.
+    pub skipped_cheap: std::sync::atomic::AtomicU64,
+    /// Program-wide subscription confirmed on the current connection.
+    pub program_sub: std::sync::atomic::AtomicBool,
     recent: Mutex<std::collections::VecDeque<i64>>,
     last_error: Mutex<String>,
 }
@@ -451,6 +527,17 @@ impl FeedStats {
     pub fn trades_within(&self, now: i64, window_ms: i64) -> u32 {
         self.recent.lock().unwrap().iter().filter(|t| now - **t <= window_ms).count() as u32
     }
+    /// Data received per day at the rate seen so far (MB), and what that costs on Helius (20 credits per MB, 2026-11 pricing).
+    pub fn data_rate(&self, now: i64) -> (f64, f64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let since = self.bytes_since_ms.load(Relaxed);
+        let span = (now - since).max(1) as f64;
+        if since == 0 || span < 30_000.0 {
+            return (0.0, 0.0);
+        }
+        let mb_day = self.bytes_total.load(Relaxed) as f64 / 1e6 * 86_400_000.0 / span;
+        (mb_day, mb_day * HELIUS_CREDITS_PER_MB)
+    }
     pub fn set_error(&self, e: &str) {
         self.sub_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *self.last_error.lock().unwrap() = e.to_string();
@@ -463,7 +550,20 @@ impl FeedStats {
 enum FeedCmd {
     Sub { mint: String, curve: String },
     Unsub { mint: String },
+    /// Switch between one program-wide subscription (true) and one subscription per bonding curve (false).
+    Mode(bool),
 }
+
+/// Helius meters every WebSocket stream by uncompressed data: 2 credits per 0.1 MB (20 per MB), 1 credit per connection.
+/// The free plan has 1,000,000 credits a month (helius.dev docs, checked 2026-11-28).
+pub const HELIUS_CREDITS_PER_MB: f64 = 20.0;
+pub const HELIUS_FREE_CREDITS_PER_MONTH: f64 = 1_000_000.0;
+
+/// Request id of the program-wide `logsSubscribe {mentions:[pump program]}`.
+pub const PROGRAM_SUB_ID: u64 = 7;
+/// Base64 of the first 6 bytes of the TradeEvent discriminator: every pump.fun trade data line starts with it. A message without
+/// it holds no trade, so it is skipped before any JSON parsing (most cheap filtering at 100+ messages a second).
+pub const TRADE_B64_PREFIX: &str = "Program data: vdt/007m";
 
 #[derive(Clone)]
 pub struct TradeFeed {
@@ -506,6 +606,16 @@ impl TradeFeed {
         let (url_tx, _) = tokio::sync::watch::channel(String::new());
         TradeFeed { tx, url_tx, store: Arc::new(TradeStore::default()), connected: Arc::new(std::sync::atomic::AtomicBool::new(true)), connected_since_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)), stats: Arc::new(FeedStats::default()) }
     }
+    /// Program-wide mode (every pump.fun trade on one subscription) on or off. Reconnects the feed when it changes.
+    pub fn set_all_trades(&self, on: bool) {
+        if self.store.all_mode() != on {
+            self.store.set_all(on);
+            let _ = self.tx.send(FeedCmd::Mode(on));
+        }
+    }
+    pub fn all_trades(&self) -> bool {
+        self.store.all_mode()
+    }
     pub fn subscribe(&self, mint: &str, curve: &str) {
         self.store.start(mint);
         self.stats.subs_wanted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -534,7 +644,27 @@ pub struct FeedSession {
 /// confirmation, or an error. Everything the feed learns goes through here, so tests drive the real path.
 pub fn on_ws_text(text: &str, now: i64, want: &HashMap<String, String>, store: &TradeStore, stats: &FeedStats, sess: &mut FeedSession, log: &dyn Fn(String)) {
     use std::sync::atomic::Ordering::Relaxed;
+    stats.bytes_total.fetch_add(text.len() as u64, Relaxed);
+    let _ = stats.bytes_since_ms.compare_exchange(0, now, Relaxed, Relaxed);
+    // cheap pre-check: a log message with no pump.fun TradeEvent line is counted and dropped without parsing
+    if !text.contains(TRADE_B64_PREFIX) && text.contains("\"logsNotification\"") {
+        stats.notifications.fetch_add(1, Relaxed);
+        stats.skipped_cheap.fetch_add(1, Relaxed);
+        return;
+    }
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+    if v["id"].as_u64() == Some(PROGRAM_SUB_ID) {
+        if v["result"].is_u64() {
+            stats.program_sub.store(true, Relaxed);
+            stats.sub_acks.fetch_add(1, Relaxed);
+            stats.subs_active.store(1, Relaxed);
+        } else if v["error"].is_object() {
+            let msg = mask(&v["error"].to_string());
+            log(format!("trade feed: the node refused the program-wide subscription ({msg})"));
+            stats.set_error(&format!("program-wide subscription refused: {msg}"));
+        }
+        return;
+    }
     if v["method"] == "slotNotification" {
         sess.slots.on_slot(now);
         return;
@@ -586,6 +716,7 @@ async fn feed_task(
 ) {
     use std::sync::atomic::Ordering;
     let mut want: HashMap<String, String> = HashMap::new(); // mint -> curve
+    let mut all = store.all_mode();
     let mut backoff = 1u64;
     // when the last message arrived on the previous connection (0 = none yet): the start of a gap
     let mut last_msg_ms = 0i64;
@@ -600,7 +731,11 @@ async fn feed_task(
                 backoff = (backoff * 2).min(30);
                 // keep draining commands so the queue does not grow
                 while let Ok(c) = rx.try_recv() {
-                    apply_cmd(&mut want, c);
+                    if let FeedCmd::Mode(m) = c {
+                        all = m;
+                    } else {
+                        apply_cmd(&mut want, c);
+                    }
                 }
                 continue;
             }
@@ -611,6 +746,7 @@ async fn feed_task(
         log("trade feed: connected".into());
         let mut sess = FeedSession { next_id: 100, slots: SlotWatch::started(now_ms()), ..Default::default() };
         stats.subs_active.store(0, Ordering::Relaxed);
+        stats.program_sub.store(false, Ordering::Relaxed);
         let _ = ws.send(Message::Text(json!({"jsonrpc":"2.0","id":SLOT_SUB_ID,"method":"slotSubscribe"}).to_string())).await;
         // what we missed while the socket was down: record the gap and read the missed trades of every watched coin
         if last_msg_ms > 0 && !want.is_empty() {
@@ -622,7 +758,11 @@ async fn feed_task(
                 spawn_backfill(rpc, store.clone(), want.clone(), stats.clone(), log.clone());
             }
         }
-        for (mint, curve) in want.clone() {
+        if all {
+            let _ = ws.send(Message::Text(sub_msg(PROGRAM_SUB_ID, crate::pump::PUMP_PROGRAM))).await;
+            log("trade feed: watching every pump.fun trade on one program-wide subscription".into());
+        }
+        for (mint, curve) in want.clone().into_iter().filter(|_| !all) {
             sess.next_id += 1;
             sess.pending.insert(sess.next_id, (mint, Instant::now(), 0));
             let _ = ws.send(Message::Text(sub_msg(sess.next_id, &curve))).await;
@@ -637,8 +777,10 @@ async fn feed_task(
                 cmd = rx.recv() => {
                     let Some(cmd) = cmd else { return };
                     match cmd {
+                        FeedCmd::Mode(m) => { all = m; swapped = true; break "feed mode changed".into(); }
                         FeedCmd::Sub { mint, curve } => {
                             want.insert(mint.clone(), curve.clone());
+                            if all { continue; }
                             sess.next_id += 1;
                             sess.pending.insert(sess.next_id, (mint, Instant::now(), 0));
                             if ws.send(Message::Text(sub_msg(sess.next_id, &curve))).await.is_err() { break "send failed".into(); }
@@ -689,8 +831,9 @@ async fn feed_task(
         connected.store(false, Ordering::Relaxed);
         since.store(0, Ordering::Relaxed);
         stats.subs_active.store(0, Ordering::Relaxed);
+        stats.program_sub.store(false, Ordering::Relaxed);
         if swapped {
-            log("trade feed: endpoint changed, reconnecting now".into());
+            log(format!("trade feed: {end}, reconnecting now"));
             continue;
         }
         stats.set_error(&format!("connection lost: {end}"));
@@ -732,6 +875,7 @@ fn spawn_backfill(rpc: Arc<Rpc>, store: Arc<TradeStore>, want: HashMap<String, S
 
 fn apply_cmd(want: &mut HashMap<String, String>, c: FeedCmd) {
     match c {
+        FeedCmd::Mode(_) => {}
         FeedCmd::Sub { mint, curve } => {
             want.insert(mint, curve);
         }
@@ -861,6 +1005,153 @@ mod tests {
         let b64 = crate::pump::tests::encode_trade_event(mint, user, is_buy, sol, sol * 1e5, v_sol, v_tokens, real_sol);
         json!({"jsonrpc":"2.0","method":"logsNotification","params":{"subscription":24040,"result":{"context":{"slot":300_000_001u64},"value":{"signature":sig,"err":null,"logs":[
             "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P invoke [1]","Program log: Instruction: Buy", format!("Program data: {b64}"),"Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P success"]}}}}).to_string()
+    }
+
+    const PUMP: &str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+    const ROUTER: &str = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
+
+    /// A router transaction that calls pump.fun: the router prints a look-alike event while it is on top (ignored), pump.fun prints
+    /// the real one.
+    fn router_notification(mint: &str, user: &str, sol: f64, sig: &str) -> String {
+        let real = crate::pump::tests::encode_trade_event(mint, user, true, sol, sol * 1e5, 31.0, 1.0e9, 1.0);
+        let fake = crate::pump::tests::encode_trade_event(mint, user, true, 500.0, 5e7, 31.0, 1.0e9, 1.0);
+        json!({"jsonrpc":"2.0","method":"logsNotification","params":{"subscription":7001,"result":{"context":{"slot":300_000_002u64},"value":{"signature":sig,"err":null,"logs":[
+            format!("Program {ROUTER} invoke [1]"), format!("Program data: {fake}"),
+            format!("Program {PUMP} invoke [2]"), "Program log: Instruction: Buy".to_string(), format!("Program data: {real}"), format!("Program {PUMP} success"),
+            format!("Program {ROUTER} success")]}}}}).to_string()
+    }
+
+    /// A pump.fun transaction with no trade in it (a create or an account set-up): skipped by the cheap pre-check.
+    fn no_trade_notification(sig: &str) -> String {
+        json!({"jsonrpc":"2.0","method":"logsNotification","params":{"subscription":7001,"result":{"context":{"slot":300_000_003u64},"value":{"signature":sig,"err":null,"logs":[
+            format!("Program {PUMP} invoke [1]"), "Program log: Instruction: Create".to_string(), format!("Program {PUMP} success")]}}}}).to_string()
+    }
+
+    #[test]
+    fn the_program_wide_feed_decodes_every_coin_from_mixed_pump_and_router_logs() {
+        let store = TradeStore::default();
+        store.set_all(true);
+        let stats = FeedStats::default();
+        let mut sess = FeedSession::default();
+        let want = HashMap::new(); // nothing subscribed per coin
+        on_ws_text(&json!({"jsonrpc":"2.0","id":PROGRAM_SUB_ID,"result":7001}).to_string(), 1, &want, &store, &stats, &mut sess, &|_| {});
+        assert!(stats.program_sub.load(std::sync::atomic::Ordering::Relaxed));
+        let m1 = bs58::encode([1u8; 32]).into_string();
+        let m2 = bs58::encode([2u8; 32]).into_string();
+        let u = bs58::encode([9u8; 32]).into_string();
+        for (i, text) in [
+            notification(&m1, &u, true, 0.5, 31.0, 1.0e9, 1.0, "p1"),
+            router_notification(&m2, &u, 1.0, "r1"),
+            no_trade_notification("c1"),
+            notification(&m1, &u, false, 0.2, 30.8, 1.01e9, 0.8, "p2"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            on_ws_text(text, 10 + i as i64, &want, &store, &stats, &mut sess, &|_| {});
+        }
+        assert_eq!(store.snapshot(&m1).len(), 2, "a coin nobody subscribed to is tracked on the program-wide feed");
+        let r = store.snapshot(&m2);
+        assert_eq!(r.len(), 1);
+        assert!((r[0].sol - 1.0).abs() < 1e-9, "the router's look-alike 500 SOL event is not counted");
+        assert_eq!(stats.notifications.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(stats.skipped_cheap.load(std::sync::atomic::Ordering::Relaxed), 1, "the no-trade message was never JSON-parsed");
+        assert_eq!(stats.trades_total.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(store.held(), 0);
+        assert!(stats.bytes_total.load(std::sync::atomic::Ordering::Relaxed) > 1000);
+        let l = store.life(&m1).unwrap();
+        assert_eq!((l.buys, l.sells, l.unique_buyers()), (1, 1, 1));
+        // a refused program-wide subscription is a visible error
+        let mut log = vec![];
+        let logger = std::sync::Mutex::new(&mut log);
+        on_ws_text(&json!({"jsonrpc":"2.0","id":PROGRAM_SUB_ID,"error":{"code":-32602,"message":"too many"}}).to_string(), 20, &want, &store, &stats, &mut sess, &|l| logger.lock().unwrap().push(l));
+        assert!(stats.last_error().contains("program-wide subscription refused"));
+    }
+
+    #[test]
+    fn the_per_curve_fallback_tracks_only_watched_coins_and_switching_drops_the_unheld_ones() {
+        let store = TradeStore::default();
+        let t = crate::pump::decode_trade_event(REAL_SELL_B64, 1, "sig1", 5).unwrap();
+        store.add(t.clone());
+        assert!(store.life(&t.mint).is_none(), "per-curve mode: an unwatched coin is ignored");
+        store.set_all(true);
+        store.add(t.clone());
+        assert_eq!(store.snapshot(&t.mint).len(), 1);
+        store.start("HELD");
+        store.set_all(false);
+        assert!(store.life(&t.mint).is_none(), "back to per-curve: coins nobody holds are dropped");
+        assert!(store.life("HELD").is_some());
+        // stop frees a coin at once in per-curve mode, but only lets go of it in program-wide mode
+        store.stop("HELD");
+        assert_eq!(store.active(), 0);
+        store.set_all(true);
+        store.start(&t.mint);
+        store.add(t.clone());
+        store.stop(&t.mint);
+        assert_eq!(store.active(), 1);
+        assert_eq!(sub_msg(PROGRAM_SUB_ID, PUMP), r#"{"id":7,"jsonrpc":"2.0","method":"logsSubscribe","params":[{"mentions":["6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"]},{"commitment":"processed"}]}"#);
+    }
+
+    fn tr_at(mint: &str, ms: i64, real: f64, i: usize) -> Trade {
+        Trade { mint: mint.into(), user: format!("u{i}"), is_buy: true, sol: 0.1, tokens: 1.0, slot: i as u64, signature: format!("{mint}-{i}"), recv_ms: ms, v_sol: 30.0 + real, v_tokens: 1.0e9, real_sol: real, ..Default::default() }
+    }
+
+    #[test]
+    fn dead_and_graduated_coins_are_evicted_unless_held_and_each_book_stays_bounded() {
+        use crate::lifecycle::*;
+        let s = TradeStore::default();
+        s.set_all(true);
+        let now = 100_000_000i64;
+        s.add(tr_at("DEAD", now - DEAD_MS - 1, 1.0, 0));
+        s.add(tr_at("LIVE", now - 60_000, 1.0, 0));
+        s.add(tr_at("GRAD", now - GRADUATED_LINGER_MS - 1, 85.0, 0));
+        s.add(tr_at("HELDDEAD", now - DEAD_MS - 1, 1.0, 0));
+        s.start("HELDDEAD");
+        assert_eq!(s.evict(now), 2);
+        let mut left: Vec<String> = s.versions().into_iter().map(|v| v.0).collect();
+        left.sort();
+        assert_eq!(left, vec!["HELDDEAD", "LIVE"]);
+        for i in 0..(MAX_TRADES_PER_COIN + 50) {
+            s.add(tr_at("BUSY", now + i as i64, 2.0, i));
+        }
+        let n = s.snapshot("BUSY").len();
+        assert!(n <= MAX_TRADES_PER_COIN && n > MAX_TRADES_PER_COIN * 8 / 10, "{n}");
+        let l = s.life("BUSY").unwrap();
+        assert_eq!(l.trades as usize, MAX_TRADES_PER_COIN + 50, "the lifecycle counts every trade even after old ones are dropped");
+        // a dropped old trade arriving again (backfill) is still a duplicate for the newest ones only; the newest stay deduped
+        s.add(tr_at("BUSY", now + 10, 2.0, MAX_TRADES_PER_COIN + 49));
+        assert_eq!(s.snapshot("BUSY").len(), n);
+    }
+
+    /// Synthetic load: 100 pump.fun log messages a second for 10 minutes (60,000 messages, a fifth of them without a trade) over
+    /// 3,000 coins, through the same `on_ws_text` the live feed uses. It must decode fast and keep memory bounded.
+    #[test]
+    fn a_synthetic_100_messages_a_second_load_stays_fast_and_bounded() {
+        let store = TradeStore::default();
+        store.set_all(true);
+        let stats = FeedStats::default();
+        let mut sess = FeedSession::default();
+        let want = HashMap::new();
+        let users: Vec<String> = (0..500u32).map(|i| bs58::encode({ let mut b = [7u8; 32]; b[..4].copy_from_slice(&i.to_le_bytes()); b }).into_string()).collect();
+        let mints: Vec<String> = (0..3000u32).map(|i| bs58::encode({ let mut b = [3u8; 32]; b[..4].copy_from_slice(&i.to_le_bytes()); b }).into_string()).collect();
+        let msgs: Vec<String> = (0..60_000usize)
+            .map(|i| if i % 5 == 4 { no_trade_notification(&format!("n{i}")) } else if i % 7 == 0 { router_notification(&mints[i % 3000], &users[i % 500], 0.3, &format!("r{i}")) } else { notification(&mints[(i * 31) % 3000], &users[i % 500], i % 3 != 0, 0.2, 31.0, 1.0e9, 1.0, &format!("s{i}")) })
+            .collect();
+        let start = Instant::now();
+        let t0 = 1_000_000_000i64;
+        for (i, m) in msgs.iter().enumerate() {
+            on_ws_text(m, t0 + i as i64 * 10, &want, &store, &stats, &mut sess, &|_| {});
+        }
+        let took = start.elapsed();
+        // 600 s of real traffic must take a small part of that, even in an unoptimised test build
+        assert!(took < Duration::from_secs(60), "{took:?}");
+        eprintln!("synthetic load: 60000 messages in {took:?} ({:.0} msgs/s)", 60_000.0 / took.as_secs_f64());
+        assert_eq!(stats.skipped_cheap.load(std::sync::atomic::Ordering::Relaxed), 12_000);
+        let coins = store.active();
+        assert!(coins > 2000 && coins <= 3000, "{coins}");
+        // after the coins went quiet for 30 minutes, everything unheld is gone
+        assert_eq!(store.evict(t0 + 600_000 + crate::lifecycle::DEAD_MS + 1), coins);
+        assert_eq!(store.active(), 0);
     }
 
     /// The Helius path end to end without a network: subscribe confirmation, then logsNotification messages shaped like the

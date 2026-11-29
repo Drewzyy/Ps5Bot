@@ -947,7 +947,7 @@ impl Trader {
         let mut lanes = vec![];
         let mut unrealized = 0.0;
         let mut rent_locked = 0.0;
-        for (i, l) in self.lanes.iter().enumerate() {
+        for l in self.lanes.iter() {
             let closed = self.db.load_closed(&l.style, true);
             let live: Vec<Position> = l.live.lock().unwrap().values().filter(|p| p.state != PosState::Buying).cloned().collect();
             if l.style == SHADOW_LANE && closed.is_empty() && live.is_empty() {
@@ -990,7 +990,8 @@ impl Trader {
                     st.trades_today += 1;
                 }
                 st.sells_today += p.stages.iter().filter(|s| day_of(s.ts) == today).count() as u32;
-                if i == 0 {
+                // the top bar adds up every paper lane except the shadow test (a duplicate of the main lane)
+                if l.style != SHADOW_LANE {
                     unrealized += self.open_pnl(p).0;
                     rent_locked += p.rent_locked();
                 }
@@ -1017,8 +1018,28 @@ impl Trader {
             st.paused = r.regime_paused(now);
             lanes.push(st);
         }
-        let main = lanes.first().map(|l| l.total_pnl_sol).unwrap_or(0.0);
-        EngineEvent::Stats { ts: now, balance_sol: self.cfg.paper.bankroll_sol + main + unrealized - rent_locked, bankroll_sol: self.cfg.paper.bankroll_sol, sol_usd: self.sol_usd, replay: self.replay, lanes }
+        let real: Vec<&LaneStats> = lanes.iter().filter(|l| l.lane != SHADOW_LANE).collect();
+        let total_pnl_sol: f64 = real.iter().map(|l| l.total_pnl_sol).sum();
+        let total_pnl_today_sol: f64 = real.iter().map(|l| l.pnl_today).sum();
+        let trades_today_all: u32 = real.iter().map(|l| l.trades_today).sum();
+        let open_all: u32 = real.iter().map(|l| l.open).sum();
+        let buys_today_all: u32 = real.iter().map(|l| l.buys_today).sum();
+        let sells_today_all: u32 = real.iter().map(|l| l.sells_today).sum();
+        EngineEvent::Stats {
+            ts: now,
+            balance_sol: self.cfg.paper.bankroll_sol + total_pnl_sol + unrealized - rent_locked,
+            bankroll_sol: self.cfg.paper.bankroll_sol,
+            sol_usd: self.sol_usd,
+            replay: self.replay,
+            total_pnl_today_sol,
+            total_pnl_sol,
+            trades_today_all,
+            open_all,
+            buys_today_all,
+            sells_today_all,
+            unrealized_sol: unrealized,
+            lanes,
+        }
     }
 
     /// 1 s publisher: positions every tick, stats every 2nd tick, agent statuses.
@@ -1118,6 +1139,39 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("position did not close");
+    }
+
+    #[test]
+    fn the_top_bar_totals_add_up_every_lane_that_traded_but_not_the_shadow_test() {
+        let dir = std::env::temp_dir().join(format!("ct-totals-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let mut cfg = test_cfg();
+        cfg.strategies.early_crowd.enabled = true;
+        let (t, _hub) = mk(cfg.clone(), db.clone(), &dir);
+        let now = now_ms();
+        let closed = |lane: &str, pnl: f64, mint: &str| {
+            let mut p = Position::new_buying(lane, mint, "S", "C", "CV", 0.1, now - 60_000, 150.0);
+            p.kind = "trade".into();
+            p.state = PosState::Closed;
+            p.exit_ms = Some(now - 1000);
+            p.pnl_sol = pnl;
+            let id = db.insert_position(&p);
+            p.id = id;
+            db.save_position(&p);
+        };
+        closed("early-crowd", 0.3, "A");
+        closed("early-crowd", -0.1, "B");
+        closed("breakout", 0.05, "C");
+        closed(SHADOW_LANE, 5.0, "D");
+        let EngineEvent::Stats { balance_sol, total_pnl_sol, total_pnl_today_sol, trades_today_all, open_all, lanes, bankroll_sol, .. } = t.stats_event() else { panic!() };
+        assert!((total_pnl_sol - 0.25).abs() < 1e-9, "{total_pnl_sol}");
+        assert!((total_pnl_today_sol - 0.25).abs() < 1e-9);
+        assert_eq!((trades_today_all, open_all), (3, 0));
+        assert!((balance_sol - (bankroll_sol + 0.25)).abs() < 1e-9, "the balance moves with every lane, not only the first");
+        // per-lane performance stays as it was
+        let ec = lanes.iter().find(|l| l.lane == "early-crowd").unwrap();
+        assert!((ec.total_pnl_sol - 0.2).abs() < 1e-9 && ec.trades_today == 2);
+        assert_eq!(lanes[0].trades_today, 0, "momentum did not trade");
     }
 
     #[tokio::test]
