@@ -7,7 +7,7 @@
 //! the streamer they were first filed under found no actual rules from him); the attention and scalp lanes are inspired by what
 //! traders said in public, none of whom published exact rules. Every threshold is our own untested starting guess.
 
-use crate::config::{AttentionClean, AttentionEarly, BosFvg, DipReclaim, MontyDip, ProofMomentum, QuickScalp, SetuhDip, Strategies, SweepReclaim};
+use crate::config::{AttentionClean, AttentionEarly, BosFvg, DipReclaim, MetaBeta, MetaRunnerDip, MomentumRef, MontyDip, PresetMomentum, ProofMomentum, QuickScalp, SetuhDip, Strategies, SweepReclaim};
 use crate::curve::GRADUATION_REAL_SOL;
 use crate::position::Plan;
 use crate::pump::{Trade, SUPPLY_TOKENS};
@@ -578,6 +578,138 @@ pub fn monty_dip(m: &MontyDip, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> O
     Ok(Setup { reason: format!("momentum signal, then a {pull:.0}% pullback from the top within {} s", (now_ms - sig) / 1000), plan: None })
 }
 
+
+// ------------------------------------------------------------------ the preset momentum lanes
+
+/// The existing momentum entry (the picker's score and entry gates, with the main lane's own thresholds) in the observation window,
+/// and the trader preset on top of it (checked by `entry_gate`, after this rule says enter).
+pub fn momentum_entry(p: &PresetMomentum, m: &MomentumRef, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    if latest(trades).is_none() {
+        return wait("no trades");
+    }
+    let age = age_secs(c, now_ms);
+    let min_age = m.entry.min_age_seconds as f64;
+    if age < min_age {
+        return wait(format!("{age:.0} s old (the observation needs {min_age:.0} s)"));
+    }
+    if age > min_age + p.decide_within_secs as f64 {
+        return reject("not picked in the observation window");
+    }
+    let obs = crate::picker::observe(trades, c.creator, c.creator_initial_tokens, c.launch_price, 0.0, age, now_ms);
+    let sc = crate::picker::score_parts(&obs, &m.observation, &m.entry, m.min_market_cap_sol, &crate::picker::DEFAULT_WEIGHTS);
+    if !sc.picked {
+        return wait(format!("momentum score {:.0} (needs {:.0}){}", sc.score, m.observation.min_score, if sc.gates.is_empty() { String::new() } else { format!("; gates: {}", sc.gates.join(", ")) }));
+    }
+    Ok(Setup { reason: format!("momentum score {:.0}, {} buyers, buys over sells {:.1}", sc.score, obs.unique_buyers, obs.ratio), plan: None })
+}
+
+// ------------------------------------------------------------------ meta lanes
+
+fn meta_of<'a>(c: &'a CoinInfo) -> Result<&'a crate::meta::MetaCtx, Verdict> {
+    let Some(m) = c.meta.as_ref() else { return Err(Verdict::Wait("no meta known for this coin".into())) };
+    if !m.active {
+        return Err(Verdict::Wait(format!("theme \"{}\" has {} coins but is not an active meta (volume under the line)", m.label, m.coins)));
+    }
+    Ok(m)
+}
+
+/// Beta play (Megga, Monty, Spyzer): a coin of an active meta that is not the runner, at most `maxRunnerMcapPct` of the runner's
+/// market cap, with rising buys. The Scam Shield checks run in the shared veto. Skipped when the runner is already falling (the meta is
+/// dying) and when a better-matching coin of the theme is gaining (the vamp guard).
+pub fn meta_beta(b: &MetaBeta, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    let m = match meta_of(c) {
+        Ok(m) => m,
+        Err(v) => return Err(v),
+    };
+    if m.is_runner {
+        return reject("this coin is the runner of its meta (the beta lane buys the smaller coins)");
+    }
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    if progress_pct(last.real_sol) >= 90.0 {
+        return reject("already at the graduation line");
+    }
+    if m.runner_drop_pct >= b.runner_drop_exit_pct {
+        return reject(format!("the runner {} is already {:.0}% under its peak: the meta is dying", m.runner_symbol, m.runner_drop_pct));
+    }
+    if let Some(v) = &m.vamp_by {
+        return wait(format!("vamp guard: {v} matches the theme \"{}\" better and is gaining", m.label));
+    }
+    let share = if m.runner_mcap_sol > 0.0 { last.mcap_sol() / m.runner_mcap_sol * 100.0 } else { 100.0 };
+    if share > b.max_runner_mcap_pct {
+        return wait(format!("{share:.0}% of the runner's market cap (a beta stays under {:.0}%)", b.max_runner_mcap_pct));
+    }
+    let w = b.window_secs as i64 * 1000;
+    let buyers = buyers_between(trades, c.creator, now_ms - w, now_ms);
+    if buyers < b.min_buyers {
+        return wait(format!("{buyers} buyers in {} s (needs {})", b.window_secs, b.min_buyers));
+    }
+    let buys = |from: i64, to: i64| trades.iter().filter(|t| t.is_buy && t.user != c.creator && t.recv_ms > from && t.recv_ms <= to).count();
+    let (now_buys, before) = (buys(now_ms - w, now_ms), buys(now_ms - 2 * w, now_ms - w));
+    if now_buys <= before {
+        return wait(format!("buys not rising ({now_buys} in the last {} s, {before} in the {} s before)", b.window_secs, b.window_secs));
+    }
+    Ok(Setup { reason: format!("beta of \"{}\": {share:.1}% of the runner {} market cap, {buyers} buyers in {} s, buys rising ({before} to {now_buys})", m.label, m.runner_symbol, b.window_secs), plan: None })
+}
+
+/// The runner of an active meta on a dip (Setuh's dip, applied to the meta leader): a high at least `minAthMult` times the launch
+/// price, then a dip of `minDipPct` to `maxDipPct` from that high.
+pub fn meta_runner_dip(d: &MetaRunnerDip, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    let m = match meta_of(c) {
+        Ok(m) => m,
+        Err(v) => return Err(v),
+    };
+    if !m.is_runner {
+        return wait("not the runner of its meta");
+    }
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    if progress_pct(last.real_sol) >= 90.0 {
+        return reject("already at the graduation line");
+    }
+    if let Some(v) = &m.vamp_by {
+        return wait(format!("vamp guard: {v} matches the theme \"{}\" better and is gaining", m.label));
+    }
+    let _ = now_ms;
+    let ath = trades.iter().map(|t| t.price()).fold(0.0, f64::max);
+    let mult = if c.launch_price > 0.0 { ath / c.launch_price } else { 0.0 };
+    if mult < d.min_ath_mult {
+        return wait(format!("high only {mult:.1}x the launch price (needs {}x)", d.min_ath_mult));
+    }
+    let dip = (1.0 - last.price() / ath) * 100.0;
+    if dip > d.max_dip_pct {
+        return reject(format!("dipped {dip:.0}% from its high (limit {}%): the runner is breaking down", d.max_dip_pct));
+    }
+    if dip < d.min_dip_pct {
+        return wait(format!("dip {dip:.0}% (needs {} to {}%)", d.min_dip_pct, d.max_dip_pct));
+    }
+    Ok(Setup { reason: format!("runner of \"{}\" ({} coins), high {mult:.1}x the launch price, now {dip:.0}% under it", m.label, m.coins), plan: None })
+}
+
+// ------------------------------------------------------------------ options at entry (structure filter and presets)
+
+/// The lane's options after its own rule said enter: the structure filter (Spyzer) and the trader preset. Some(reason) = not now.
+pub fn entry_gate(style: &str, st: &Strategies, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Option<String> {
+    let o = st.opts_for(style);
+    if o.require_structure {
+        let s = crate::structure::analyze(trades, c.t0, st.structure.candle_secs, now_ms);
+        if s.bearish() {
+            return Some(format!("structure filter (Spyzer): {}", s.text));
+        }
+    }
+    if o.preset != "none" {
+        let Some(i) = crate::presets::input_from(&st.presets, trades, c, now_ms) else { return Some("preset: no trades".into()) };
+        if let Err(why) = crate::presets::check(&o.preset, &st.presets, &i) {
+            return Some(why);
+        }
+    }
+    None
+}
+
 // ------------------------------------------------------------------ entry points
 
 /// The rule's answer for one of the added lanes, or None when `style` is not one of them.
@@ -602,6 +734,14 @@ pub fn setup_for(style: &str, st: &Strategies, trades: &[Trade], c: &CoinInfo, n
         monty_dip(&st.monty_dip_entry, trades, c, now_ms)
     } else if style == st.monty_dip_entry_3x.style {
         monty_dip(&st.monty_dip_entry_3x, trades, c, now_ms)
+    } else if style == st.meta_beta.style {
+        meta_beta(&st.meta_beta, trades, c, now_ms)
+    } else if style == st.meta_runner_dip.style {
+        meta_runner_dip(&st.meta_runner_dip, trades, c, now_ms)
+    } else if style == st.setuh_preset_momentum.style {
+        momentum_entry(&st.setuh_preset_momentum, &st.momentum_ref, trades, c, now_ms)
+    } else if style == st.tjr_preset_momentum.style {
+        momentum_entry(&st.tjr_preset_momentum, &st.momentum_ref, trades, c, now_ms)
     } else {
         return None;
     })

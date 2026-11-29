@@ -26,6 +26,7 @@ struct History {
     feed: Option<EngineEvent>,
     funnel: Option<EngineEvent>,
     xmon: Option<EngineEvent>,
+    market: Option<EngineEvent>,
     links: HashMap<String, EngineEvent>,
     events: VecDeque<EngineEvent>,
 }
@@ -100,6 +101,7 @@ impl Hub {
                 EngineEvent::FeedHealth(_) => h.feed = Some(e.clone()),
                 EngineEvent::Funnel(_) => h.funnel = Some(e.clone()),
                 EngineEvent::XMonitor(_) => h.xmon = Some(e.clone()),
+                EngineEvent::Market(_) => h.market = Some(e.clone()),
                 EngineEvent::Links { mint, .. } => {
                     if h.links.len() > 600 {
                         h.links.clear();
@@ -141,6 +143,7 @@ impl Hub {
         out.extend(h.feed.iter().cloned());
         out.extend(h.funnel.iter().cloned());
         out.extend(h.xmon.iter().cloned());
+        out.extend(h.market.iter().cloned());
         out.extend(h.links.values().cloned());
         out
     }

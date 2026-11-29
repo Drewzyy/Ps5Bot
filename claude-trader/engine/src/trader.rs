@@ -61,6 +61,8 @@ pub struct Trader {
     fees: FeeModel,
     pub lanes: Vec<Arc<Lane>>,
     sol_usd: f64,
+    /// The SOL price as last read by the market mode loop (bits of an f64; 0 = not read yet).
+    sol_usd_live: std::sync::atomic::AtomicU64,
     logs_dir: PathBuf,
     pub replay: bool,
     feed_refs: Mutex<HashMap<String, u32>>,
@@ -80,6 +82,26 @@ pub struct Trader {
     testing: Mutex<HashMap<String, bool>>,
     /// Structure levels a lane fixed at its signal, waiting for the entry of that (lane, coin) to pick them up.
     plans: Mutex<HashMap<(String, String), crate::position::Plan>>,
+    /// Narrative and meta clustering (SPEC 6e): written by the engine, read for the runner exit.
+    pub metas: Arc<crate::meta::MetaBook>,
+    /// The market conditions risk dial (SPEC 6e).
+    mode: Mutex<ModeState>,
+    /// Lane options the user set in Settings > Strategy Lab (kv `lane.opts`); they override `strategies.laneOptions`.
+    user_opts: Mutex<std::collections::BTreeMap<String, crate::config::LaneOpts>>,
+    /// Position id -> last re-check time (ms), and positions that already had their re-check sale.
+    recheck_at: Mutex<HashMap<i64, i64>>,
+    /// Position id -> runner mint of the meta a beta position was bought in.
+    meta_runner: Mutex<HashMap<i64, Option<String>>>,
+}
+
+/// The current market mode and the reading behind it.
+#[derive(Debug, Clone, Default)]
+pub struct ModeState {
+    pub mode: crate::market_mode::Mode,
+    pub since_ms: i64,
+    pub points: f64,
+    pub factors: Vec<crate::market_mode::Factor>,
+    pub updated_ms: i64,
 }
 
 fn pf(x: f64) -> String {
@@ -164,6 +186,8 @@ impl Trader {
         let switches: HashMap<String, bool> = db.kv_get("lanes.switch").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         let paused: HashMap<String, String> = styles.iter().filter_map(|s| db.kv_get(&format!("lane.paused:{s}")).filter(|n| !n.is_empty()).map(|n| (s.clone(), n))).collect();
         let fees = FeeModel::from_config(&cfg);
+        let saved_mode = db.kv_get("market.mode").and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()).map(|v| ModeState { mode: crate::market_mode::Mode::parse(v["mode"].as_str().unwrap_or("")), since_ms: v["since"].as_i64().unwrap_or(0), points: v["points"].as_f64().unwrap_or(0.0), factors: serde_json::from_value(v["factors"].clone()).unwrap_or_default(), updated_ms: v["ts"].as_i64().unwrap_or(0) }).unwrap_or_default();
+        let user_opts: std::collections::BTreeMap<String, crate::config::LaneOpts> = db.kv_get("lane.opts").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         let learner = Arc::new(Learner::new(db.clone(), Some(hub.clone()), &cfg));
         Arc::new(Trader {
             learner,
@@ -176,6 +200,7 @@ impl Trader {
             fees,
             lanes,
             sol_usd,
+            sol_usd_live: std::sync::atomic::AtomicU64::new(0),
             logs_dir,
             replay,
             feed_refs: Mutex::new(HashMap::new()),
@@ -188,6 +213,11 @@ impl Trader {
             paused: Mutex::new(paused),
             testing: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
+            metas: Arc::new(crate::meta::MetaBook::default()),
+            mode: Mutex::new(saved_mode),
+            user_opts: Mutex::new(user_opts),
+            recheck_at: Mutex::new(HashMap::new()),
+            meta_runner: Mutex::new(HashMap::new()),
         })
     }
 
@@ -399,7 +429,101 @@ impl Trader {
 
     /// The strategy settings a lane runs on (its applied learning changes included).
     pub fn lane_strategies(&self, style: &str) -> crate::config::Strategies {
-        self.lane(style).map(|l| l.tuned.read().unwrap().cfg.strategies.clone()).unwrap_or_else(|| self.cfg.strategies.clone())
+        let mut st = self.lane(style).map(|l| l.tuned.read().unwrap().cfg.strategies.clone()).unwrap_or_else(|| self.cfg.strategies.clone());
+        for (lane, o) in self.user_opts.lock().unwrap().iter() {
+            st.lane_options.insert(lane.clone(), o.clone());
+        }
+        st
+    }
+
+    // ------------------------------------------------------------ the market mode and lane options (SPEC 6e)
+
+    /// The SOL price in USD: the latest reading of the market mode loop, else the one read at start.
+    pub fn sol_usd(&self) -> f64 {
+        let v = f64::from_bits(self.sol_usd_live.load(std::sync::atomic::Ordering::Relaxed));
+        if v > 0.0 { v } else { self.sol_usd }
+    }
+
+    pub fn set_sol_usd(&self, v: f64) {
+        if v > 0.0 && v.is_finite() {
+            self.sol_usd_live.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn market_mode(&self) -> crate::market_mode::Mode {
+        if !self.cfg.market_mode.enabled {
+            return crate::market_mode::Mode::Normal;
+        }
+        self.mode.lock().unwrap().mode
+    }
+
+    pub fn mode_state(&self) -> ModeState {
+        self.mode.lock().unwrap().clone()
+    }
+
+    /// Set the mode from a new reading. Returns true when the mode changed. Saved, so a restart keeps it until the next reading.
+    pub fn set_market_mode(&self, r: &crate::market_mode::Reading, now: i64) -> bool {
+        let mut g = self.mode.lock().unwrap();
+        let changed = g.mode != r.mode || g.since_ms == 0;
+        if changed {
+            g.since_ms = now;
+        }
+        g.mode = r.mode;
+        g.points = r.points;
+        g.factors = r.factors.clone();
+        g.updated_ms = now;
+        self.db.kv_set("market.mode", &serde_json::json!({"mode": r.mode.name(), "since": g.since_ms, "points": r.points, "factors": r.factors, "ts": now}).to_string());
+        changed
+    }
+
+    /// The normal open-position limit of a lane (before the Cold halving).
+    pub fn normal_max_open(&self, style: &str) -> usize {
+        let base = style.strip_prefix("shadow-").unwrap_or(style);
+        let st = &self.cfg.strategies;
+        if st.styles().iter().any(|s| s == base) {
+            st.max_open_for(base)
+        } else if base == self.cfg.sprint.style {
+            self.cfg.sprint.max_open as usize
+        } else {
+            self.cfg.risk.max_open_positions as usize
+        }
+    }
+
+    /// The open-position limit in the current mode.
+    pub fn max_open_now(&self, style: &str) -> usize {
+        crate::market_mode::max_open(&self.cfg.market_mode, self.market_mode(), self.normal_max_open(style))
+    }
+
+    /// Is this lane paused by the current market mode (Cold pauses the fresh-launch lanes)?
+    pub fn mode_pauses(&self, style: &str) -> bool {
+        crate::market_mode::lane_paused(&self.cfg.market_mode, self.market_mode(), style)
+    }
+
+    /// What the lane runs with now (shipped defaults, config, then the user's choice).
+    pub fn lane_opts(&self, style: &str) -> crate::config::ResolvedOpts {
+        self.lane_strategies(style).opts_for(style)
+    }
+
+    /// Save one option of a lane chosen in Settings > Strategy Lab: `structure`, `recheck` or `preset`.
+    pub fn set_lane_opt(&self, lane: &str, key: &str, value: &str) -> Result<(), String> {
+        if !self.cfg.strategies.styles().iter().any(|s| s == lane) {
+            return Err(format!("{lane} is not a strategy lane"));
+        }
+        let mut g = self.user_opts.lock().unwrap();
+        let o = g.entry(lane.to_string()).or_default();
+        match key {
+            "structure" => o.require_structure = Some(value == "on"),
+            "recheck" => o.recheck = Some(value == "on"),
+            "preset" => {
+                if !["none", "setuh", "tjr"].contains(&value) {
+                    return Err("the preset is none, setuh or tjr".into());
+                }
+                o.preset = Some(value.to_string());
+            }
+            _ => return Err("the option is structure, recheck or preset".into()),
+        }
+        self.db.kv_set("lane.opts", &serde_json::to_string(&*g).unwrap_or_default());
+        Ok(())
     }
 
     /// True while a change is being tested in the shadow lane.
@@ -634,6 +758,16 @@ impl Trader {
             self.block(style, p, "LANE_PAUSED", &note);
             return Err("LANE_PAUSED".into());
         }
+        // the market mode (SPEC 6e): Cold pauses the fresh-launch lanes and halves the open positions of every lane
+        let mode = self.market_mode();
+        if self.mode_pauses(style) {
+            self.block(style, p, "MARKET_COLD_LANE", "The market mode is Cold: this fresh-launch lane is paused.");
+            return Err("MARKET_COLD_LANE".into());
+        }
+        if mode == crate::market_mode::Mode::Cold && self.lane_open(style) >= self.max_open_now(style) {
+            self.block(style, p, "MARKET_COLD_MAX_OPEN", &format!("The market mode is Cold: at most {} open position(s) in this lane.", self.max_open_now(style)));
+            return Err("MARKET_COLD_MAX_OPEN".into());
+        }
         // a "never trade coins with ..." rule the user confirmed from Rules.md (it can only keep coins out)
         if let Some(why) = self.learner.user_rule_block(&p.features) {
             self.block(style, p, "USER_RULE", &why);
@@ -669,7 +803,9 @@ impl Trader {
             self.block(style, p, "NEAR_GRADUATION", &format!("Experiment: progress {:.0}% is at or above the {:.0}% line (skip number {n} for this lane).", curve.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0, ng.at_progress_pct));
             return Err("NEAR_GRADUATION".into());
         }
-        let size = scaled_size(self.cfg.strategies.fixed_size_for(style).unwrap_or_else(|| lane.risk.lock().unwrap().size()), p.size_factor);
+        // Cold halves the size; Hot and Normal are the same size (the factor never goes above 1: the dial can only reduce risk)
+        let mode_mult = crate::market_mode::size_mult(&self.cfg.market_mode, mode);
+        let size = scaled_size(self.cfg.strategies.fixed_size_for(style).unwrap_or_else(|| lane.risk.lock().unwrap().size()), p.size_factor * mode_mult);
         // fill drift (SPEC 6d): what the same buy would have paid at the signal, 1 s later and 2.5 s later, for every lane
         self.log_fill_drift(style, p, size, now);
         let (tokens, quote_price, after) = self.exec.quote_buy(&curve, size);
@@ -725,7 +861,9 @@ impl Trader {
                 pos.entry_ms = now;
                 pos.fill_buy(f.entry_price, f.tokens, mcap_usd, &f.fees, f.slippage_pct)?;
                 self.db.save_position(&pos);
-                self.learner.record_features(pos.id, style, &p.features);
+                let mut feats = p.features.clone();
+                feats.market_mode = mode.name().to_string();
+                self.learner.record_features(pos.id, style, &feats);
                 if self.lane_cfg(style).exits.reserve_stops.is_some() {
                     lane.reserves.lock().unwrap().insert(pos.id, (curve.real_sol, curve.real_sol));
                     self.db.kv_set(&format!("entry_real:{}", pos.id), &curve.real_sol.to_string());
@@ -867,6 +1005,13 @@ impl Trader {
                 None
             };
             let action = exits::evaluate_r(&mut pos, &market, &lane_cfg, reserve);
+            // narrative lanes: the runner of the meta fell from its peak, the meta is dying (SPEC 6e)
+            let action = action.or_else(|| self.meta_exit(&style, &pos));
+            // "would I buy this now" (Spyzer): half out when the lane's own entry check now fails badly (SPEC 6e)
+            let action = match action {
+                None if !self.replay && pos.state == PosState::Open => self.recheck_action(&lane, &pos, &trades, now),
+                a => a,
+            };
             // kill switch: sell everything that is left, whatever the exit rules say. A failed sell leaves the
             // position OPEN and this loop tries again every tick with the escalated fee (SPEC 11b #17).
             let action = if self.is_killed() && pos.tokens_remaining > 0.0 {
@@ -888,17 +1033,142 @@ impl Trader {
         }
     }
 
+    /// A meta beta position leaves when the runner of its meta is `runnerDropExitPct` under its peak.
+    fn meta_exit(&self, style: &str, pos: &Position) -> Option<ExitAction> {
+        let st = &self.cfg.strategies;
+        if !st.is_meta_lane(style) || pos.tokens_remaining <= 0.0 {
+            return None;
+        }
+        let runner = {
+            let mut g = self.meta_runner.lock().unwrap();
+            g.entry(pos.id).or_insert_with(|| self.db.kv_get(&format!("meta-runner:{style}:{}", pos.mint))).clone()
+        }?;
+        if runner == pos.mint {
+            return None;
+        }
+        let drop = self.feed.store.drop_from_peak_pct(&runner)?;
+        if style.strip_prefix("shadow-").unwrap_or(style) == st.meta_beta.style && drop >= st.meta_beta.runner_drop_exit_pct {
+            self.hub.log(format!("TRADE[{style}] {}: the runner is {drop:.0}% under its peak, the meta is dying: selling", pos.symbol));
+            return Some(ExitAction::all("meta-dying"));
+        }
+        None
+    }
+
+    /// The coin as a lane's entry rules see it, rebuilt from what the trade store holds (for the re-check).
+    fn recheck_info<'a>(&self, pos: &'a Position, trades: &[Trade]) -> crate::strategies::CoinInfo<'a> {
+        let first = trades.iter().min_by_key(|t| (t.recv_ms, t.slot));
+        crate::strategies::CoinInfo { t0: first.map(|t| t.recv_ms).unwrap_or(pos.entry_ms), creator: &pos.creator, launch_price: first.map(|t| t.price()).unwrap_or(0.0), sol_usd: self.sol_usd(), fee_pct: self.cfg.fees.model_pump_fun_pct_per_side, meta: self.metas.ctx_for(&pos.mint), ..Default::default() }
+    }
+
+    /// Re-run the lane's own entry measurements every `recheck.everySecs` while holding. A bad result sells part of the position, once.
+    fn recheck_action(&self, lane: &Arc<Lane>, pos: &Position, trades: &[Trade], now: i64) -> Option<ExitAction> {
+        if pos.tokens_remaining <= 0.0 {
+            return None;
+        }
+        let st = self.lane_strategies(&lane.style);
+        if !st.opts_for(&lane.style).recheck {
+            return None;
+        }
+        {
+            let mut g = self.recheck_at.lock().unwrap();
+            let last = g.entry(pos.id).or_insert(pos.entry_ms);
+            if now - *last < st.recheck.every_secs as i64 * 1000 {
+                return None;
+            }
+            *last = now;
+        }
+        let done_key = format!("recheck-done:{}", pos.id);
+        if self.db.kv_get(&done_key).is_some() {
+            return None;
+        }
+        let info = self.recheck_info(pos, trades);
+        let chk = crate::recheck::evaluate(&self.cfg, &st, &lane.style, trades, &info, now);
+        let why = chk.fails(st.recheck.below_pct_of_threshold)?;
+        self.db.kv_set(&done_key, &now.to_string());
+        self.hub.log(format!("TRADE[{}] RECHECK {}: would not buy now ({why}); selling {:.0}% of what is left", lane.style, pos.symbol, st.recheck.sell_fraction * 100.0));
+        self.db.insert_decision(&DecisionRow { ts: now, mint: pos.mint.clone(), symbol: pos.symbol.clone(), stage: "recheck".into(), outcome: "sell".into(), reason: "RECHECK_FAILED".into(), detail: format!("[{}] {why}", lane.style), verdict: String::new() });
+        self.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::HoldTimer, text: format!("[{}] Re-check of {}: would not buy it now ({why}), selling half", lane.style, pos.symbol), mint: Some(pos.mint.clone()), source_url: None });
+        Some(ExitAction { reason: "recheck".into(), sell_all: false, fraction: st.recheck.sell_fraction, of_remaining: true, tranche: None, taper: false })
+    }
+
+    /// Wait the few seconds between pieces of a split sell, and then, for up to `waitForBuySecs`, for a buy trade on the coin ("sell into buys").
+    async fn wait_between_pieces(&self, mint: &str) {
+        let c = &self.cfg.slicing;
+        if cfg!(test) || self.replay {
+            return;
+        }
+        let gap = if c.gap_secs_max > c.gap_secs_min { c.gap_secs_min + (now_ms() as u64 % (c.gap_secs_max - c.gap_secs_min + 1) as u64) as u32 } else { c.gap_secs_min };
+        tokio::time::sleep(Duration::from_secs(gap as u64)).await;
+        let from = now_ms();
+        let until = from + c.wait_for_buy_secs as i64 * 1000;
+        while now_ms() < until && self.feed.store.last_buy_ms(mint) <= from && !self.is_killed() && !self.is_updating() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     async fn do_sell(self: &Arc<Self>, lane: &Arc<Lane>, id: i64, a: ExitAction) {
-        let Some(mut pos) = lane.live.lock().unwrap().get(&id).cloned() else { return };
+        // selling in pieces (SPEC 6e): a sell that would move the curve price by more than the trigger goes out in small pieces
+        let Some(pos) = lane.live.lock().unwrap().get(&id).cloned() else { return };
+        let rem = pos.tokens_remaining;
+        let mut qty = if a.sell_all { rem } else if a.of_remaining { rem * a.fraction } else { (pos.tokens_initial * a.fraction).min(rem) };
+        if rem - qty < pos.tokens_initial * 1e-6 {
+            qty = rem;
+        }
+        let sc = &self.cfg.slicing;
+        let curve = self.current_curve(&pos.mint);
+        let pieces: Vec<f64> = match (&curve, sc.enabled && !crate::slicer::is_urgent(&a.reason) && !self.is_killed() && !self.is_updating()) {
+            (Some(c), true) => crate::slicer::plan_chunks(c, qty, sc.trigger_impact_pct, sc.chunk_impact_pct, sc.max_chunks),
+            _ => vec![qty],
+        };
+        if pieces.len() < 2 {
+            self.sell_piece(lane, id, &a, qty, true).await;
+            return;
+        }
+        let c0 = curve.expect("pieces need a curve");
+        let whole_impact = crate::slicer::impact_pct(&c0, qty);
+        let saved = crate::slicer::slippage_saved_sol(&c0, &pieces);
+        self.hub.log(format!("TRADE[{}] SLICE {}: selling {:.0} tokens would move the price {whole_impact:.1}%; selling in {} pieces of about {:.1}% instead (reason {})", lane.style, pos.symbol, qty, pieces.len(), crate::slicer::impact_pct(&c0, pieces[0]), a.reason));
+        let mut sold_pieces = 0usize;
+        for (k, q) in pieces.iter().enumerate() {
+            if k > 0 {
+                self.wait_between_pieces(&pos.mint).await;
+                if self.is_killed() || self.is_updating() {
+                    // something urgent came up: the rest goes at once
+                    self.sell_piece(lane, id, &ExitAction::all(if self.is_killed() { "kill-switch" } else { "update" }), 0.0, true).await;
+                    break;
+                }
+            }
+            let last = k + 1 == pieces.len();
+            match self.sell_piece(lane, id, &a, *q, last).await {
+                Some(closed) => {
+                    sold_pieces += 1;
+                    if closed {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        if sold_pieces > 0 {
+            let total = self.db.kv_get("slice-saved-sol").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) + saved;
+            self.db.kv_set("slice-saved-sol", &total.to_string());
+            self.hub.log(format!("TRADE[{}] SLICE {}: {sold_pieces} of {} pieces sold, about {saved:.6} SOL of slippage saved against one clip ({total:.6} SOL in total)", lane.style, pos.symbol, pieces.len()));
+            self.db.insert_decision(&DecisionRow { ts: now_ms(), mint: pos.mint.clone(), symbol: pos.symbol.clone(), stage: "slice".into(), outcome: "pass".into(), reason: "SOLD_IN_PIECES".into(), detail: format!("[{}] {} pieces, one clip would have moved the price {whole_impact:.1}%, slippage saved about {saved:.6} SOL", lane.style, pieces.len()), verdict: String::new() });
+        }
+    }
+
+    /// One sell: `qty` tokens (0 or `a.sell_all` = everything left). Returns None when it failed or the position is gone, else Some(closed).
+    async fn sell_piece(self: &Arc<Self>, lane: &Arc<Lane>, id: i64, a: &ExitAction, qty_in: f64, last: bool) -> Option<bool> {
+        let Some(mut pos) = lane.live.lock().unwrap().get(&id).cloned() else { return None };
         if let Err(e) = pos.begin_sell() {
             self.hub.log(format!("TRADE[{}] {} {e}", lane.style, pos.symbol));
-            return;
+            return None;
         }
         lane.live.lock().unwrap().insert(id, pos.clone());
         self.db.save_position(&pos);
         let rem = pos.tokens_remaining;
-        let mut qty = if a.sell_all { rem } else if a.of_remaining { rem * a.fraction } else { (pos.tokens_initial * a.fraction).min(rem) };
-        if rem - qty < pos.tokens_initial * 1e-6 {
+        let mut qty = if a.sell_all || qty_in <= 0.0 { rem } else { qty_in.min(rem) };
+        if rem - qty < pos.tokens_initial * 1e-6 || (last && a.sell_all) {
             qty = rem;
         }
         let mint = pos.mint.clone();
@@ -906,6 +1176,7 @@ impl Trader {
         let now = now_ms();
         let full = out.fill.as_ref().map(|(s, _)| s.tokens >= qty * 0.999).unwrap_or(false);
         let attempts: Vec<String> = out.attempts.iter().map(|x| format!("#{} prio={} qty={:.0} {}", x.attempt, x.priority_sol, x.tokens, x.result)).collect();
+        let filled = out.fill.is_some();
         match &out.fill {
             Some((s, f)) => self.hub.log(format!(
                 "TRADE[{}] FILL SELL {} reason={} tokens={:.2} avgPrice={} gross={} net={} SOL fees={} SOL attempts=[{}]",
@@ -915,9 +1186,10 @@ impl Trader {
         }
         if let Err(e) = pos.end_sell(out.fill, &out.failed_fees, now, &a.reason) {
             self.hub.log(format!("TRADE[{}] internal: {e}", lane.style));
-            return;
+            return None;
         }
-        if full {
+        // the tranche and taper marks belong to the whole sale: set once its last piece went out in full
+        if full && last {
             if let Some(t) = a.tranche {
                 pos.tranches_done = t as u32 + 1;
             }
@@ -927,9 +1199,11 @@ impl Trader {
         }
         self.db.save_position(&pos);
         lane.live.lock().unwrap().insert(id, pos.clone());
-        if pos.state == PosState::Closed {
+        let closed = pos.state == PosState::Closed;
+        if closed {
             self.finalize_close(lane, pos);
         }
+        if filled { Some(closed) } else { None }
     }
 
     fn finalize_close(&self, lane: &Arc<Lane>, pos: Position) {

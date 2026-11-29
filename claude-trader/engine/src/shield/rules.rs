@@ -333,6 +333,8 @@ pub struct SocialLinks {
     pub website: String,
     pub twitter: String,
     pub telegram: String,
+    /// The coin's own description from its metadata (plain text, cut to 300 characters). Used by the meta clustering only.
+    pub description: String,
 }
 
 fn clean_link(raw: &str, host_prefix: &str) -> String {
@@ -363,7 +365,7 @@ fn clean_link(raw: &str, host_prefix: &str) -> String {
 
 pub fn parse_social_links(v: &Value) -> SocialLinks {
     let g = |k: &str| v[k].as_str().unwrap_or("");
-    SocialLinks { website: clean_link(g("website"), ""), twitter: clean_link(g("twitter"), "https://x.com/"), telegram: clean_link(g("telegram"), "https://t.me/") }
+    SocialLinks { website: clean_link(g("website"), ""), twitter: clean_link(g("twitter"), "https://x.com/"), telegram: clean_link(g("telegram"), "https://t.me/"), description: g("description").chars().filter(|c| !c.is_control()).take(300).collect() }
 }
 
 impl SocialLinks {

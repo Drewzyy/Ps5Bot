@@ -46,6 +46,12 @@ pub mod leaderboard;
 pub mod lab;
 pub mod lifecycle;
 pub mod backtest;
+pub mod structure;
+pub mod slicer;
+pub mod presets;
+pub mod meta;
+pub mod market_mode;
+pub mod recheck;
 
 pub use config::Config;
 pub use events::{AgentId, AgentStatus, EngineEvent, StatusColor};

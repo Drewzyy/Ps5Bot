@@ -187,11 +187,22 @@ pub fn fees_paid(c: &SignalCfg, i: &SignalInput) -> Signal {
     Signal { name: "fees_paid", value: fees, measured: true, flag: low, block: low && required, text: format!("about {fees:.2} SOL of fees paid so far (volume {vol:.1} SOL times {}%); at least {} SOL is required at {:.0}% progress and above", i.fee_pct_per_side, c.fees_min_sol, c.fees_required_progress_pct) }
 }
 
+/// Spyzer: "an uptrend is higher highs and higher lows; it is fine to be a little late; do not catch a falling knife". The structure of
+/// the 15 s candles is logged on every coin (+1 bullish, -1 bearish, 0 range or unreadable). It never blocks by itself: a lane that wants
+/// it asks for "structure not bearish" at entry (SPEC 6e).
+pub fn market_structure(c: &SignalCfg, i: &SignalInput) -> Signal {
+    let s = crate::structure::analyze(i.trades, i.t0, c.structure_candle_secs, i.now_ms);
+    if s.candles < 5 {
+        return not_measured("market_structure", &format!("only {} finished {} s candles (needs 5)", s.candles, c.structure_candle_secs));
+    }
+    Signal { name: "market_structure", value: s.score(), measured: true, flag: s.bearish(), block: false, text: format!("{} (Spyzer: higher highs and higher lows is an uptrend; do not catch a falling knife)", s.text) }
+}
+
 pub fn evaluate(c: &SignalCfg, i: &SignalInput) -> Vec<Signal> {
     if !c.enabled {
         return vec![];
     }
-    vec![volume_vs_mcap(c, i), holder_similarity(c, i), funding_cluster(c, i), one_way_launch(c, i), botted_chart(c, i), concentration(c, i), fees_paid(c, i)]
+    vec![volume_vs_mcap(c, i), holder_similarity(c, i), funding_cluster(c, i), one_way_launch(c, i), botted_chart(c, i), concentration(c, i), fees_paid(c, i), market_structure(c, i)]
 }
 
 /// The first blocking signal, as a short code and plain text.
@@ -389,7 +400,7 @@ mod tests {
         let t: Vec<Trade> = vec![];
         let i = input(&t);
         let v = evaluate(&cfg(), &i);
-        assert_eq!(v.iter().map(|s| s.name).collect::<Vec<_>>(), ["volume_vs_mcap", "holder_similarity", "funding_cluster", "one_way_launch", "botted_chart", "concentration", "fees_paid"]);
+        assert_eq!(v.iter().map(|s| s.name).collect::<Vec<_>>(), ["volume_vs_mcap", "holder_similarity", "funding_cluster", "one_way_launch", "botted_chart", "concentration", "fees_paid", "market_structure"]);
         assert_eq!(first_block(&v), None, "nothing blocks an empty coin by default");
         let v2 = evaluate(&SignalCfg { block_volume: true, ..cfg() }, &i);
         assert_eq!(first_block(&v2).map(|b| b.0), Some("SIGNAL_VOLUME_VS_MCAP".into()));

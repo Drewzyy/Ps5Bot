@@ -26,6 +26,12 @@ pub struct Config {
     /// The extra paper-only strategy lanes (SPEC 6d) and the Strategy Lab. Evidence is thin for every one of them: they exist to be measured.
     #[serde(default)]
     pub strategies: Strategies,
+    /// The market conditions risk dial (SPEC 6e): Hot, Normal or Cold every 10 minutes from the SOL price, the trench and our own lanes.
+    #[serde(default)]
+    pub market_mode: MarketModeCfg,
+    /// Selling in pieces when one sell would move the curve price (SPEC 6e).
+    #[serde(default)]
+    pub slicing: SliceCfg,
 }
 
 /// The raw feed recorder. Files live in the app data folder under `recordings/`.
@@ -612,6 +618,23 @@ pub struct Strategies {
     pub setuh_dip: SetuhDip,
     pub monty_dip_entry: MontyDip,
     pub monty_dip_entry_3x: MontyDip,
+    /// Narrative and meta lanes (SPEC 6e): beta plays under an active meta's runner, and the runner's own dip.
+    pub meta_beta: MetaBeta,
+    pub meta_runner_dip: MetaRunnerDip,
+    /// The existing momentum entry plus a trader preset, so the Lab can compare the presets.
+    pub setuh_preset_momentum: PresetMomentum,
+    pub tjr_preset_momentum: PresetMomentum,
+    /// Meta detection (themes, active metas, the vamp guard).
+    pub meta: MetaCfg,
+    /// The Axiom preset numbers the traders state.
+    pub presets: PresetsCfg,
+    pub structure: StructureCfg,
+    pub recheck: RecheckCfg,
+    /// Per-lane overrides of the structure filter, the re-check and the preset (see `opts_for` for the shipped defaults).
+    pub lane_options: std::collections::BTreeMap<String, LaneOpts>,
+    /// The main lane's entry thresholds, copied from `observation` and `entry` when the config is loaded (not a setting).
+    #[serde(skip)]
+    pub momentum_ref: MomentumRef,
     /// The four adapted lanes (sweep-reclaim, bos-fvg, proof-momentum, dip-reclaim) reject a setup whose round-trip cost is more than
     /// this share of R (the distance to the stop). 0 turns the rule off.
     pub max_cost_pct_of_r: f64,
@@ -626,7 +649,391 @@ pub struct Strategies {
 
 impl Default for Strategies {
     fn default() -> Self {
-        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), setuh_dip: SetuhDip::default(), monty_dip_entry: MontyDip::default(), monty_dip_entry_3x: MontyDip::arm_3x(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), lab: LabCfg::default() }
+        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), setuh_dip: SetuhDip::default(), monty_dip_entry: MontyDip::default(), monty_dip_entry_3x: MontyDip::arm_3x(), meta_beta: MetaBeta::default(), meta_runner_dip: MetaRunnerDip::default(), setuh_preset_momentum: PresetMomentum::setuh(), tjr_preset_momentum: PresetMomentum::tjr(), meta: MetaCfg::default(), presets: PresetsCfg::default(), structure: StructureCfg::default(), recheck: RecheckCfg::default(), lane_options: Default::default(), momentum_ref: MomentumRef::default(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), lab: LabCfg::default() }
+    }
+}
+
+
+// ---------------------------------------------------------------- narrative and meta lanes, presets, structure, re-check (SPEC 6e)
+
+/// Meta detection. A "meta" is at least `minCoins` live coins on one theme within `windowMins` minutes whose combined volume is above
+/// `minVolumeSol`. The runner is the theme's coin with the highest market cap. Every number is our own starting guess; the idea of a
+/// runner with betas is Megga's, Monty's, Insentos's and Spyzer's (stated, not verified).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct MetaCfg {
+    pub enabled: bool,
+    pub window_mins: u32,
+    pub min_coins: u32,
+    /// Combined trade volume (SOL) of the theme's coins in the window.
+    pub min_volume_sol: f64,
+    /// Shortest keyword that can name a theme.
+    pub min_theme_len: u32,
+    /// Vamp guard (Spyzer: "is it the right coin yet"): skip a coin when another coin of the same theme matches the theme's name or link better and is gaining.
+    pub vamp_guard: bool,
+    /// A metas older than this since its last trade of the runner is dropped from the list (minutes).
+    pub keep_mins: u32,
+}
+
+impl Default for MetaCfg {
+    fn default() -> Self {
+        MetaCfg { enabled: true, window_mins: 60, min_coins: 3, min_volume_sol: 30.0, min_theme_len: 3, vamp_guard: true, keep_mins: 30 }
+    }
+}
+
+/// Beta play under a meta's runner (Megga: "one main runner and betas"; Monty: "a well-made beta play for a clean 2-3x"; Spyzer: "a beta
+/// reaches at most about 10% of the runner's market cap"). Exits as asked: half off at +100%, trail 25%, -30% stop, and out when the
+/// runner has fallen 40% from its peak (the meta is dying).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct MetaBeta {
+    pub enabled: bool,
+    pub style: String,
+    /// The beta's market cap must be at most this share of the runner's.
+    pub max_runner_mcap_pct: f64,
+    /// Rising buys: distinct buyers in the last `windowSecs` at least this many, and more buys than in the window before it.
+    pub min_buyers: u32,
+    pub window_secs: u32,
+    pub tp1_pct: f64,
+    pub tp1_sell_pct: f64,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    /// Sell everything when the runner is this far under its peak.
+    pub runner_drop_exit_pct: f64,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for MetaBeta {
+    fn default() -> Self {
+        MetaBeta { enabled: true, style: "meta-beta".into(), max_runner_mcap_pct: 10.0, min_buyers: 6, window_secs: 60, tp1_pct: 100.0, tp1_sell_pct: 50.0, trail_pct: 25.0, stop_pct: -30.0, runner_drop_exit_pct: 40.0, size_sol: 0.1, max_hold_seconds: 1800, max_open: 3 }
+    }
+}
+
+/// The meta leader on a dip (Setuh's dip rule applied to the runner of an active meta).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct MetaRunnerDip {
+    pub enabled: bool,
+    pub style: String,
+    pub min_dip_pct: f64,
+    pub max_dip_pct: f64,
+    /// The runner must have made a high at least this many times its launch price (Setuh: 2x).
+    pub min_ath_mult: f64,
+    pub tp1_pct: f64,
+    pub tp1_sell_pct: f64,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for MetaRunnerDip {
+    fn default() -> Self {
+        MetaRunnerDip { enabled: true, style: "meta-runner-dip".into(), min_dip_pct: 40.0, max_dip_pct: 50.0, min_ath_mult: 2.0, tp1_pct: 40.0, tp1_sell_pct: 50.0, trail_pct: 15.0, stop_pct: -6.5, size_sol: 0.1, max_hold_seconds: 1800, max_open: 2 }
+    }
+}
+
+/// The existing momentum entry (score at the observation, the entry gates) plus a trader preset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct PresetMomentum {
+    pub enabled: bool,
+    pub style: String,
+    /// setuh or tjr
+    pub preset: String,
+    /// The momentum entry is decided in the observation window; this lane keeps looking for this many seconds after the minimum age.
+    pub decide_within_secs: u32,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl PresetMomentum {
+    pub fn setuh() -> Self {
+        PresetMomentum { enabled: true, style: "setuh-preset-momentum".into(), preset: "setuh".into(), decide_within_secs: 60, size_sol: 0.1, max_hold_seconds: 300, max_open: 3 }
+    }
+    pub fn tjr() -> Self {
+        PresetMomentum { enabled: true, style: "tjr-preset-momentum".into(), preset: "tjr".into(), decide_within_secs: 60, size_sol: 0.1, max_hold_seconds: 300, max_open: 3 }
+    }
+}
+
+impl Default for PresetMomentum {
+    fn default() -> Self {
+        PresetMomentum::setuh()
+    }
+}
+
+/// The main lane's entry thresholds as the preset lanes need them (copied from `observation` and `entry` at load, so the preset lanes
+/// run the same momentum entry as the baseline).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MomentumRef {
+    pub observation: Observation,
+    pub entry: Entry,
+    pub min_market_cap_sol: f64,
+}
+
+impl Default for MomentumRef {
+    fn default() -> Self {
+        MomentumRef {
+            observation: Observation { min_score: 80.0, min_unique_buyers: 5, min_buy_sell_ratio: 2.0, min_price_change_pct: 5.0 },
+            entry: Entry {
+                style: "momentum".into(),
+                min_buy_sell_ratio: 2.0,
+                min_unique_buyers30s: 5,
+                require_rising_volume_slope: true,
+                curve_sol_min: 4.0,
+                curve_sol_max: 40.0,
+                min_holders: 15,
+                max_creator_sold_pct_of_supply: 1.0,
+                max_creator_sold_pct_of_holding: 25.0,
+                min_age_seconds: 60,
+                paper_variant: PaperVariant { style: "dip-40pct".into(), min_dip_pct: 40.0, max_dip_pct: 50.0, confirm_volume_expanding: true },
+            },
+            min_market_cap_sol: 0.0,
+        }
+    }
+}
+
+/// Setuh's Axiom preset (stated in "How I Turned $50 into $500,000").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SetuhPreset {
+    pub new_pairs_min_mcap_usd: f64,
+    pub final_stretch_max_age_mins: f64,
+    pub final_stretch_max_dev_pct: f64,
+    pub final_stretch_max_insiders_pct: f64,
+    pub final_stretch_min_pro_traders: u32,
+    pub final_stretch_min_mcap_usd: f64,
+    /// A wallet with this many trades or more on the coin does not count as a real trader (our stand-in for "pro traders").
+    pub pro_trader_bot_trade_count: u32,
+}
+
+impl Default for SetuhPreset {
+    fn default() -> Self {
+        SetuhPreset { new_pairs_min_mcap_usd: 7000.0, final_stretch_max_age_mins: 40.0, final_stretch_max_dev_pct: 5.0, final_stretch_max_insiders_pct: 20.0, final_stretch_min_pro_traders: 10, final_stretch_min_mcap_usd: 8000.0, pro_trader_bot_trade_count: 25 }
+    }
+}
+
+/// TJR and Insentos's Axiom preset (stated in their videos).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct TjrPreset {
+    pub new_pairs_min_volume_usd: f64,
+    pub final_stretch_min_mcap_usd: f64,
+    pub migrated_min_liquidity_usd: f64,
+    pub migrated_min_mcap_usd: f64,
+    pub min_global_fees_sol: f64,
+}
+
+impl Default for TjrPreset {
+    fn default() -> Self {
+        TjrPreset { new_pairs_min_volume_usd: 50.0, final_stretch_min_mcap_usd: 15000.0, migrated_min_liquidity_usd: 1000.0, migrated_min_mcap_usd: 35000.0, min_global_fees_sol: 1.5 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct PresetsCfg {
+    pub setuh: SetuhPreset,
+    pub tjr: TjrPreset,
+    /// A coin at or above this curve progress counts as "final stretch" for the presets (our reading; below it is "new pairs").
+    pub final_stretch_from_pct: f64,
+}
+
+impl Default for PresetsCfg {
+    fn default() -> Self {
+        PresetsCfg { setuh: SetuhPreset::default(), tjr: TjrPreset::default(), final_stretch_from_pct: 40.0 }
+    }
+}
+
+/// Market structure (Spyzer): candle width the structure is read on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct StructureCfg {
+    pub candle_secs: u32,
+}
+
+impl Default for StructureCfg {
+    fn default() -> Self {
+        StructureCfg { candle_secs: 15 }
+    }
+}
+
+/// "Would I buy this now" re-check while holding (Spyzer: "the difference between what you would buy now and what you hold is what you sell").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct RecheckCfg {
+    pub every_secs: u32,
+    /// Sell part when the lane's entry score at the current price is under this share of its entry threshold.
+    pub below_pct_of_threshold: f64,
+    /// Share of what is left to sell (half).
+    pub sell_fraction: f64,
+}
+
+impl Default for RecheckCfg {
+    fn default() -> Self {
+        RecheckCfg { every_secs: 30, below_pct_of_threshold: 50.0, sell_fraction: 0.5 }
+    }
+}
+
+/// Per-lane options. A missing value means the shipped default of `Strategies::opts_for`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct LaneOpts {
+    /// Buy only when the 15 s structure is not bearish.
+    pub require_structure: Option<bool>,
+    /// Re-run the lane's entry check every 30 s while holding and sell half if it now fails badly.
+    pub recheck: Option<bool>,
+    /// none, setuh or tjr.
+    pub preset: Option<String>,
+}
+
+/// What a lane really runs with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedOpts {
+    pub require_structure: bool,
+    pub recheck: bool,
+    pub preset: String,
+}
+
+/// The market conditions risk dial (Spyzer: "read the conditions", "slow market, do less"; Monty and Insentos: "bear market, fewer runners").
+/// Every threshold is our own starting guess.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct MarketModeCfg {
+    pub enabled: bool,
+    pub interval_secs: u32,
+    /// Cold: multiply the trade size by this.
+    pub cold_size_mult: f64,
+    /// Cold: each lane may hold at most this share of its normal open positions (at least 1).
+    pub cold_open_mult: f64,
+    /// Cold: these lanes pause (the riskiest, the fresh-launch lanes).
+    pub cold_paused_lanes: Vec<String>,
+    /// Points needed: Hot at or above, Cold at or below (the negative of it).
+    pub hot_points: f64,
+    pub cold_points: f64,
+    pub sol_24h_down_pct: f64,
+    pub sol_24h_up_pct: f64,
+    pub sol_7d_down_pct: f64,
+    pub sol_7d_up_pct: f64,
+    /// Recent value divided by the 7 day baseline: under the cold ratio is -1 point, over the hot ratio is +1 point.
+    pub launches_cold_ratio: f64,
+    pub launches_hot_ratio: f64,
+    pub reach_cold_ratio: f64,
+    pub reach_hot_ratio: f64,
+    pub mcap_cold_ratio: f64,
+    pub mcap_hot_ratio: f64,
+    pub win_rate_cold_pct: f64,
+    pub win_rate_hot_pct: f64,
+    pub win_rate_min_trades: u32,
+    pub win_rate_hours: u32,
+    pub recent_hours: u32,
+    pub baseline_days: u32,
+    /// A baseline needs at least this many coins, or the trench factors count 0 and say so.
+    pub min_baseline_coins: u32,
+}
+
+impl Default for MarketModeCfg {
+    fn default() -> Self {
+        MarketModeCfg {
+            enabled: true,
+            interval_secs: 600,
+            cold_size_mult: 0.5,
+            cold_open_mult: 0.5,
+            cold_paused_lanes: ["early-crowd", "attention-early", "attention-early-clean", "quick-scalp", "sweep-reclaim", "bos-fvg", "meta-beta"].iter().map(|s| s.to_string()).collect(),
+            hot_points: 2.0,
+            cold_points: 2.0,
+            sol_24h_down_pct: -5.0,
+            sol_24h_up_pct: 5.0,
+            sol_7d_down_pct: -10.0,
+            sol_7d_up_pct: 10.0,
+            launches_cold_ratio: 0.7,
+            launches_hot_ratio: 1.3,
+            reach_cold_ratio: 0.6,
+            reach_hot_ratio: 1.4,
+            mcap_cold_ratio: 0.8,
+            mcap_hot_ratio: 1.25,
+            win_rate_cold_pct: 30.0,
+            win_rate_hot_pct: 45.0,
+            win_rate_min_trades: 20,
+            win_rate_hours: 24,
+            recent_hours: 6,
+            baseline_days: 7,
+            min_baseline_coins: 200,
+        }
+    }
+}
+
+/// Selling in pieces (Megga: "never clip 50% at once, sell into buys"; Spyzer).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SliceCfg {
+    pub enabled: bool,
+    /// A sell that would move the curve price by more than this is split.
+    pub trigger_impact_pct: f64,
+    /// Each piece moves the price by at most this.
+    pub chunk_impact_pct: f64,
+    pub max_chunks: u32,
+    /// Seconds between pieces (a random value in the range).
+    pub gap_secs_min: u32,
+    pub gap_secs_max: u32,
+    /// After the pause, wait up to this long for a buy trade on the coin before the next piece goes out ("sell into buys").
+    pub wait_for_buy_secs: u32,
+}
+
+impl Default for SliceCfg {
+    fn default() -> Self {
+        SliceCfg { enabled: true, trigger_impact_pct: 3.0, chunk_impact_pct: 1.0, max_chunks: 12, gap_secs_min: 3, gap_secs_max: 6, wait_for_buy_secs: 4 }
+    }
+}
+
+impl Strategies {
+    /// The lanes that have a "dip" entry: the structure filter is on by default for them.
+    fn dip_style(&self, style: &str) -> bool {
+        [&self.setuh_dip.style, &self.monty_dip_entry.style, &self.monty_dip_entry_3x.style, &self.dip_reclaim.style, &self.meta_runner_dip.style].iter().any(|s| s.as_str() == style)
+    }
+
+    /// The structure filter, the re-check and the preset a lane runs with: the shipped defaults, then `laneOptions`.
+    /// Structure on by default for the dip lanes (Spyzer: only buy dips where the last higher low holds); re-check on by default for the
+    /// slow lanes (graduation confirm, deep sprint, the meta lanes). A test lane (`shadow-x`) uses its lane's options.
+    pub fn opts_for(&self, style: &str) -> ResolvedOpts {
+        let base = style.strip_prefix("shadow-").unwrap_or(style);
+        let slow = base == self.grad_confirm.style || base == "deep-sprint" || base == self.meta_beta.style || base == self.meta_runner_dip.style;
+        let preset = if base == self.setuh_preset_momentum.style {
+            self.setuh_preset_momentum.preset.clone()
+        } else if base == self.tjr_preset_momentum.style {
+            self.tjr_preset_momentum.preset.clone()
+        } else {
+            "none".to_string()
+        };
+        let mut r = ResolvedOpts { require_structure: self.dip_style(base), recheck: slow, preset };
+        if let Some(o) = self.lane_options.get(base) {
+            if let Some(v) = o.require_structure {
+                r.require_structure = v;
+            }
+            if let Some(v) = o.recheck {
+                r.recheck = v;
+            }
+            if let Some(v) = &o.preset {
+                r.preset = v.clone();
+            }
+        }
+        r
+    }
+
+    /// Copy the main lane's entry thresholds for the preset lanes.
+    pub fn sync_momentum(&mut self, observation: &Observation, entry: &Entry, min_market_cap_sol: f64) {
+        self.momentum_ref = MomentumRef { observation: observation.clone(), entry: entry.clone(), min_market_cap_sol };
+    }
+
+    /// The lanes that live off a meta.
+    pub fn is_meta_lane(&self, style: &str) -> bool {
+        let base = style.strip_prefix("shadow-").unwrap_or(style);
+        base == self.meta_beta.style || base == self.meta_runner_dip.style
     }
 }
 
@@ -664,6 +1071,10 @@ impl Strategies {
             x(&self.setuh_dip.style, self.setuh_dip.enabled, self.setuh_dip.max_hold_seconds, self.setuh_dip.max_open, self.setuh_dip.size_sol),
             x(&self.monty_dip_entry.style, self.monty_dip_entry.enabled, self.monty_dip_entry.max_hold_seconds, self.monty_dip_entry.max_open, self.monty_dip_entry.size_sol),
             x(&self.monty_dip_entry_3x.style, self.monty_dip_entry_3x.enabled, self.monty_dip_entry_3x.max_hold_seconds, self.monty_dip_entry_3x.max_open, self.monty_dip_entry_3x.size_sol),
+            x(&self.meta_beta.style, self.meta_beta.enabled, self.meta_beta.max_hold_seconds, self.meta_beta.max_open, self.meta_beta.size_sol),
+            x(&self.meta_runner_dip.style, self.meta_runner_dip.enabled, self.meta_runner_dip.max_hold_seconds, self.meta_runner_dip.max_open, self.meta_runner_dip.size_sol),
+            x(&self.setuh_preset_momentum.style, self.setuh_preset_momentum.enabled, self.setuh_preset_momentum.max_hold_seconds, self.setuh_preset_momentum.max_open, self.setuh_preset_momentum.size_sol),
+            x(&self.tjr_preset_momentum.style, self.tjr_preset_momentum.enabled, self.tjr_preset_momentum.max_hold_seconds, self.tjr_preset_momentum.max_open, self.tjr_preset_momentum.size_sol),
         ]
     }
 
@@ -792,6 +1203,15 @@ impl Strategies {
         } else if style == self.quick_scalp.style {
             let p = &self.quick_scalp;
             percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp_pct, 100.0, 100.0, p.time_stop_secs, p.time_stop_min_pct);
+        } else if style == self.meta_beta.style {
+            let p = &self.meta_beta;
+            percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, 1_000_000, 0.0);
+        } else if style == self.meta_runner_dip.style {
+            let p = &self.meta_runner_dip;
+            percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, 1_000_000, 0.0);
+        } else if style == self.setuh_preset_momentum.style || style == self.tjr_preset_momentum.style {
+            // the existing momentum exits, untouched: only the entry is behind a preset
+            return Some(base.clone());
         } else {
             return None;
         }
@@ -841,6 +1261,31 @@ impl Strategies {
         }
         if self.max_cost_pct_of_r < 0.0 || !(0.0..=100.0).contains(&self.skip_near_graduation.at_progress_pct) || self.x_bar.min_samples == 0 || self.x_bar.window < self.x_bar.min_samples {
             return Err("strategies: maxCostPctOfR cannot be negative, the near-graduation line is 0 to 100, and the X bar needs a window of at least minSamples".into());
+        }
+        let (mb, mr) = (&self.meta_beta, &self.meta_runner_dip);
+        if mb.max_runner_mcap_pct <= 0.0 || mb.max_runner_mcap_pct > 100.0 || mb.stop_pct >= 0.0 || mb.trail_pct <= 0.0 || mb.trail_pct >= 100.0 || mb.size_sol <= 0.0 || mb.max_open == 0 || mb.runner_drop_exit_pct <= 0.0 || mb.runner_drop_exit_pct >= 100.0 {
+            return Err("strategies.metaBeta: the runner share is between 0 and 100, a negative stop, a trail and a runner drop between 0 and 100".into());
+        }
+        if mr.min_dip_pct <= 0.0 || mr.max_dip_pct <= mr.min_dip_pct || mr.stop_pct >= 0.0 || mr.trail_pct <= 0.0 || mr.trail_pct >= 100.0 || mr.size_sol <= 0.0 || mr.max_open == 0 {
+            return Err("strategies.metaRunnerDip: the dip range must be ascending and above 0, a negative stop, a trail between 0 and 100".into());
+        }
+        if self.meta.min_coins < 2 || self.meta.window_mins == 0 || self.meta.min_volume_sol < 0.0 || self.meta.min_theme_len < 2 {
+            return Err("strategies.meta: at least 2 coins, a window above 0, a volume of at least 0".into());
+        }
+        for p in [&self.setuh_preset_momentum, &self.tjr_preset_momentum] {
+            if p.size_sol <= 0.0 || p.max_open == 0 || p.max_hold_seconds == 0 || !["setuh", "tjr"].contains(&p.preset.as_str()) {
+                return Err("strategies presetMomentum: the preset is setuh or tjr, a positive size and at least 1 position".into());
+            }
+        }
+        if !(0.0..=100.0).contains(&self.presets.final_stretch_from_pct) || self.structure.candle_secs == 0 || self.recheck.every_secs == 0 || !(0.0..=100.0).contains(&self.recheck.below_pct_of_threshold) || !(0.0..=1.0).contains(&self.recheck.sell_fraction) {
+            return Err("strategies: presets.finalStretchFromPct 0 to 100, structure.candleSecs above 0, recheck.everySecs above 0, belowPctOfThreshold 0 to 100, sellFraction 0 to 1".into());
+        }
+        for (lane, o) in &self.lane_options {
+            if let Some(p) = &o.preset {
+                if !["none", "setuh", "tjr"].contains(&p.as_str()) {
+                    return Err(format!("strategies.laneOptions.{lane}.preset must be none, setuh or tjr"));
+                }
+            }
         }
         let reserved = ["momentum", "dip-40pct", "deep-sprint", "shadow"];
         let mine = self.styles();
@@ -1074,11 +1519,13 @@ pub struct SignalCfg {
     pub fees_required_progress_pct: f64,
     /// The holder balance and funding checks need extra node calls per holder (up to 3 per holder, cached). They run only for a coin that reaches a lane's decision point, at most 2 calls at once.
     pub holder_rpc_checks: bool,
+    /// Spyzer: the market structure signal is read on candles of this many seconds (SPEC 6e).
+    pub structure_candle_secs: u32,
 }
 
 impl Default for SignalCfg {
     fn default() -> Self {
-        SignalCfg { enabled: true, volume_min_ratio: 0.5, volume_max_age_mins: 60, block_volume: false, similarity_cv: 0.15, similarity_top: 5, similarity_block_of: 4, funding_window_mins: 60, funding_block_of: 4, oneway_mult: 2.0, oneway_secs: 20, botted_size_cv: 0.08, top1_flag_pct: 3.5, top1_block_pct: 8.0, top10_flag_pct: 20.0, top10_block_pct: 35.0, fees_min_sol: 1.5, fees_required_progress_pct: 80.0, holder_rpc_checks: true }
+        SignalCfg { enabled: true, volume_min_ratio: 0.5, volume_max_age_mins: 60, block_volume: false, similarity_cv: 0.15, similarity_top: 5, similarity_block_of: 4, funding_window_mins: 60, funding_block_of: 4, oneway_mult: 2.0, oneway_secs: 20, botted_size_cv: 0.08, top1_flag_pct: 3.5, top1_block_pct: 8.0, top10_flag_pct: 20.0, top10_block_pct: 35.0, fees_min_sol: 1.5, fees_required_progress_pct: 80.0, holder_rpc_checks: true, structure_candle_secs: 15 }
     }
 }
 
@@ -1298,7 +1745,8 @@ pub struct Risk {
 
 impl Config {
     pub fn from_json(s: &str) -> Result<Config, String> {
-        let c: Config = serde_json::from_str(s).map_err(|e| format!("config.json is not valid: {e}"))?;
+        let mut c: Config = serde_json::from_str(s).map_err(|e| format!("config.json is not valid: {e}"))?;
+        c.strategies.sync_momentum(&c.observation, &c.entry, c.feed.min_market_cap_sol);
         c.validate()?;
         Ok(c)
     }
@@ -1313,6 +1761,14 @@ impl Config {
     pub fn validate(&self) -> Result<(), String> {
         if self.paper.bankroll_sol <= 0.0 {
             return Err("paper.bankrollSol must be above 0".into());
+        }
+        let m = &self.market_mode;
+        if m.interval_secs < 30 || !(0.0..=1.0).contains(&m.cold_size_mult) || m.cold_size_mult <= 0.0 || !(0.0..=1.0).contains(&m.cold_open_mult) || m.cold_open_mult <= 0.0 || m.hot_points <= 0.0 || m.cold_points <= 0.0 || m.recent_hours == 0 || m.baseline_days == 0 || m.win_rate_hours == 0 {
+            return Err("marketMode: the interval is at least 30 s, the Cold size and open multipliers are above 0 and at most 1 (it can only reduce risk), the point lines are above 0, the windows above 0".into());
+        }
+        let s = &self.slicing;
+        if s.trigger_impact_pct <= 0.0 || s.chunk_impact_pct <= 0.0 || s.chunk_impact_pct > s.trigger_impact_pct || s.max_chunks < 2 || s.gap_secs_min > s.gap_secs_max {
+            return Err("slicing: the piece impact must be above 0 and not above the trigger, at least 2 pieces, the gap range ascending".into());
         }
         if self.fees.pump_fun_creator_pct_per_side < 0.0 || self.fees.pump_fun_creator_pct_per_side > self.fees.model_pump_fun_pct_per_side {
             return Err("fees.pumpFunCreatorPctPerSide must be between 0 and fees.modelPumpFunPctPerSide".into());

@@ -33,6 +33,8 @@ pub struct CoinLife {
     pub last_price: f64,
     pub peak_price: f64,
     pub real_sol: f64,
+    /// The most SOL the curve ever held (how far the coin got).
+    pub peak_real_sol: f64,
     pub graduated: bool,
     /// (ms, price), one point per second at most, oldest first.
     pub prices: VecDeque<(i64, f64)>,
@@ -75,6 +77,7 @@ impl CoinLife {
             }
         }
         self.real_sol = t.real_sol;
+        self.peak_real_sol = self.peak_real_sol.max(t.real_sol);
         if t.real_sol >= GRADUATION_REAL_SOL {
             self.graduated = true;
         }

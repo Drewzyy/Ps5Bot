@@ -377,6 +377,9 @@ pub fn render_coin(mint: &str, symbol: &str, name: &str, creator: &str, seen_ms:
 
 pub struct DayData {
     pub date: String,
+    /// The market mode changes of the day and what each trade of the day did per mode (SPEC 6e).
+    pub modes: Vec<crate::market_mode::ModeLogRow>,
+    pub lane_modes: Vec<crate::market_mode::LaneMode>,
     pub trades: Vec<Position>,
     pub seen: u32,
     pub blocked: u32,
@@ -401,7 +404,20 @@ pub fn render_day(d: &DayData) -> String {
     }
     s.push_str("\n## Funnel (counts from the database)\n\n| Step | Coins |\n|---|---|\n");
     s.push_str(&format!("| Seen | {} |\n| Blocked by Scam Shield | {} |\n| Scored after the 60 s watch | {} |\n| Picked | {} |\n| Bought | {} |\n| Skipped: mayhem-mode coins (MAYHEM_MODE) | {} |\n| Skipped: paired with a token other than SOL (NON_SOL_QUOTE) | {} |\n\n", d.seen, d.blocked, d.scored, d.picked, d.bought, d.mayhem, d.non_sol));
-    s.push_str("## Trades\n\n");
+    s.push_str("## Market mode\n\n");
+    if d.modes.is_empty() {
+        s.push_str("No market mode change was logged this day.\n\n");
+    }
+    for m in &d.modes {
+        s.push_str(&format!("- {}: {} ({:+.0} points). {}\n", iso_local(m.ts), m.mode.name(), m.points, if m.reasons.is_empty() { "No factor moved it.".to_string() } else { cell(&m.reasons) }));
+    }
+    if !d.lane_modes.is_empty() {
+        s.push_str("\nLanes per market mode (trades closed this day):\n\n| Lane | Mode | Trades | Wins | Net P&L (SOL) |\n|---|---|---|---|---|\n");
+        for l in &d.lane_modes {
+            s.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&l.lane), l.mode, l.trades, l.wins, sol(l.pnl_sol)));
+        }
+    }
+    s.push_str("\n## Trades\n\n");
     if d.trades.is_empty() {
         s.push_str("No trades closed this day.\n");
     }
@@ -620,11 +636,28 @@ fn day_window(date: &str, any_ms_in_day: i64) -> (i64, i64) {
 fn write_day(db: &Db, root: &Path, date: &str) {
     let trades: Vec<Position> = db.closed_trades_all().into_iter().filter(|p| day_of(p.exit_ms.unwrap_or(p.entry_ms)) == date).collect();
     let Some(first) = trades.first() else { return };
-    let (from, to) = day_window(date, first.exit_ms.unwrap_or(first.entry_ms));
+    write_day_at(db, root, date, trades.clone(), first.exit_ms.unwrap_or(first.entry_ms));
+}
+
+/// The Days note of `date` (a moment inside it is `any_ms`), with or without trades.
+fn write_day_at(db: &Db, root: &Path, date: &str, trades: Vec<Position>, any_ms: i64) {
+    let (from, to) = day_window(date, any_ms);
+    let modes = crate::market_mode::mode_log_between(db, from, to);
+    let ids: std::collections::HashMap<i64, String> = crate::market_mode::trade_modes(db);
+    let lane_modes = crate::market_mode::by_mode(&trades.iter().filter(|p| !p.lane.starts_with("shadow")).map(|p| (p.lane.clone(), ids.get(&p.id).cloned().unwrap_or_default(), p.pnl_sol)).collect::<Vec<_>>());
     let (seen, blocked, scored, picked, bought) = db.day_counts(from, to);
     let mayhem = db.reason_count(from, to, "MAYHEM_MODE");
     let non_sol = db.reason_count(from, to, "NON_SOL_QUOTE");
-    put(db, root, &format!("Days/{date}.md"), &render_day(&DayData { date: date.into(), trades, seen, blocked, scored, picked, bought, mayhem, non_sol }));
+    put(db, root, &format!("Days/{date}.md"), &render_day(&DayData { date: date.into(), modes, lane_modes, trades, seen, blocked, scored, picked, bought, mayhem, non_sol }));
+}
+
+/// Called when the market mode changes: today's Days note gets the new line (with or without trades). Does nothing when disconnected.
+pub fn on_market_mode(db: &Db, now_ms: i64) {
+    let Some((root, st)) = root_if_on(db) else { return };
+    let _ = st;
+    let date = day_of(now_ms);
+    let trades: Vec<Position> = db.closed_trades_all().into_iter().filter(|p| day_of(p.exit_ms.unwrap_or(p.entry_ms)) == date).collect();
+    write_day_at(db, &root, &date, trades, now_ms);
 }
 
 fn write_lessons(db: &Db, root: &Path) {

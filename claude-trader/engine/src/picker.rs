@@ -113,9 +113,12 @@ pub fn score(o: &Observation, cfg: &Config) -> Scored {
 /// Same scoring with explicit weights [ratio, buyers, price change, volume slope, wallets]. The result is scaled so a
 /// perfect coin is always 100, whatever the weights add up to.
 pub fn score_with(o: &Observation, cfg: &Config, w: &[f64; 5]) -> Scored {
-    let ob = &cfg.observation;
+    score_parts(o, &cfg.observation, &cfg.entry, cfg.feed.min_market_cap_sol, w)
+}
+
+/// The same scoring from the pieces of the config it reads (the preset momentum lanes hold copies of them).
+pub fn score_parts(o: &Observation, ob: &crate::config::Observation, en: &crate::config::Entry, min_market_cap_sol: f64, w: &[f64; 5]) -> Scored {
     let scale = { let t: f64 = w.iter().sum(); if t > 0.0 { 100.0 / t } else { 1.0 } };
-    let en = &cfg.entry;
     let slope_ratio = if o.buys_first_half == 0 { if o.buys_second_half > 0 { 1.0 } else { 0.0 } } else { o.buys_second_half as f64 / o.buys_first_half as f64 };
     let parts = vec![
         ("buy/sell ratio", w[0] * scale * frac(o.ratio, ob.min_buy_sell_ratio)),
@@ -141,8 +144,8 @@ pub fn score_with(o: &Observation, cfg: &Config, w: &[f64; 5]) -> Scored {
     if en.require_rising_volume_slope && o.buys_second_half <= o.buys_first_half {
         gates.push("volume not rising".into());
     }
-    if o.mcap_sol < cfg.feed.min_market_cap_sol {
-        gates.push(format!("market cap {:.1} SOL below {:.1} SOL", o.mcap_sol, cfg.feed.min_market_cap_sol));
+    if o.mcap_sol < min_market_cap_sol {
+        gates.push(format!("market cap {:.1} SOL below {:.1} SOL", o.mcap_sol, min_market_cap_sol));
     }
     // Tiered: small creator sales are tolerated (SPEC 6). Allowed when sold <= 1% of supply AND < 25% of their own holding.
     if o.dev_sold_pct > en.max_creator_sold_pct_of_supply || o.dev_sold_pct_of_holding >= en.max_creator_sold_pct_of_holding {

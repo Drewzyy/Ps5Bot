@@ -238,6 +238,8 @@ struct LifeCoin {
     seen_version: u64,
     /// This coin's X score has been added to the running record.
     x_recorded: bool,
+    /// The coin's description has been given to the meta clustering.
+    desc_set: bool,
 }
 
 impl Ctx {
@@ -263,6 +265,22 @@ async fn fetch_sol_usd() -> Option<f64> {
         .await
         .ok()?;
     v.as_array()?.iter().filter_map(|p| p["priceUsd"].as_str()?.parse::<f64>().ok()).next()
+}
+
+/// SOL in USD and its 24 h change in percent, from the same price feed as `fetch_sol_usd`.
+async fn fetch_sol_price() -> Option<(f64, Option<f64>)> {
+    let c = crate::net::http_client();
+    let v: serde_json::Value = c
+        .get("https://api.dexscreener.com/tokens/v1/solana/So11111111111111111111111111111111111111112")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let p = v.as_array()?.iter().find_map(|p| Some((p["priceUsd"].as_str()?.parse::<f64>().ok()?, p["priceChange"]["h24"].as_f64())))?;
+    Some(p)
 }
 
 pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -> Result<(), String> {
@@ -413,6 +431,18 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                     _ => "use on or off".into(),
                 }
             }
+            // Settings > Strategy Lab > Trader presets and lane options: `lane-opt:<lane>:structure|recheck:on|off`, `lane-opt:<lane>:preset:none|setuh|tjr`
+            c if c.starts_with("lane-opt:") => {
+                let mut it = c["lane-opt:".len()..].splitn(3, ':');
+                let (lane, key, val) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+                match tr.set_lane_opt(lane, key, val) {
+                    Ok(()) => {
+                        hub2.emit(EngineEvent::Lanes(Box::new(crate::lab::lanes_view(&tr, now_ms()))));
+                        format!("{lane}: {key} is now {val}")
+                    }
+                    Err(e) => e,
+                }
+            }
             c if c.starts_with("lane-resume:") => {
                 let lane = &c["lane-resume:".len()..];
                 let was = tr.resume_lane(lane);
@@ -474,6 +504,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     });
 
     tokio::spawn(life_loop(ctx.clone(), stop.clone()));
+    tokio::spawn(market_loop(ctx.clone(), stop.clone()));
     status(&hub, AgentId::TopGainers, StatusColor::Grey, "Not active yet (later version)");
     xmon.tick(now_ms());
     status(&hub, AgentId::TopTraderMonitor, StatusColor::Grey, "Off in version 1");
@@ -991,7 +1022,7 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
         v
     };
     ctx.db.insert_score(now, &t.mint, &t.symbol, sc.score, picked, &gate_labels, trades.len() as u32, obs.unique_buyers);
-    let features = EntryFeatures { score: sc.score, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)) };
+    let features = EntryFeatures { score: sc.score, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)), ..Default::default() };
     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: sc.score, features, size_factor };
     // A coin that scored high and was still not bought is a "missed coin": watch what it did for 5 minutes.
     if sc.score >= MISSED_MIN_SCORE && !picked {
@@ -1103,7 +1134,7 @@ async fn sprint_watch_with(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: ChainF
         }
         let age_secs = (now - t0) as f64 / 1000.0;
         let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
-        let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)) };
+        let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)), ..Default::default() };
         let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
         let detail = format!("Sprint entry: {:.1} SOL in the curve, {} slots old, {} buyer wallets. {}", last.real_sol, age_slots.unwrap_or(0), inputs.buyers, exposure.summary());
         ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "sprint".into(), outcome: "pass".into(), reason: String::new(), detail: detail.clone(), verdict: String::new() });
@@ -1137,7 +1168,8 @@ fn creator_reputation(ctx: &Ctx, creator: &str) -> Option<String> {
 }
 
 fn life_register(ctx: &Ctx, t: &FeedMsg, t0: i64, shield: ShieldVerdict, until: i64) {
-    ctx.life.lock().unwrap().entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false });
+    ctx.trader.metas.register(&t.mint, &t.symbol, &t.name, t0);
+    ctx.life.lock().unwrap().entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false, desc_set: false });
 }
 
 fn life_set_verdict(ctx: &Ctx, mint: &str, v: ShieldVerdict) {
@@ -1169,9 +1201,137 @@ async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
         n += 1;
         if n % 10 == 0 {
             near_miss_tick(&ctx, now);
-            ctx.trader.feed.store.evict(now);
+            let (_, gone) = ctx.trader.feed.store.evict_collect(now);
+            if !gone.is_empty() && !ctx.trader.replay {
+                // what each dropped coin reached: the trench history behind the market mode
+                crate::market_mode::trench_put(&ctx.db, &gone, now);
+            }
         }
     }
+}
+
+
+// ------------------------------------------------------------------ market mode and metas (SPEC 6e)
+
+/// Every 10 s: cluster the live coins into themes and metas. Every `marketMode.intervalSecs` (10 minutes): read the market and set the mode.
+async fn market_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let started = now_ms();
+    let (mut last_meta, mut last_mode) = (0i64, 0i64);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => { if *stop.borrow() { return; } }
+            _ = tick.tick() => {}
+        }
+        let now = now_ms();
+        if now - last_meta >= 10_000 {
+            last_meta = now;
+            meta_tick(&ctx, now);
+        }
+        let every = ctx.cfg.market_mode.interval_secs as i64 * 1000;
+        if ctx.cfg.market_mode.enabled && ((last_mode == 0 && now - started >= 15_000) || (last_mode > 0 && now - last_mode >= every)) {
+            last_mode = now;
+            market_tick(&ctx, now).await;
+        }
+    }
+}
+
+fn meta_tick(ctx: &Ctx, now: i64) {
+    let cfg = &ctx.cfg.strategies.meta;
+    if !cfg.enabled {
+        return;
+    }
+    let window = cfg.window_mins as i64 * 60_000;
+    ctx.trader.metas.prune(now - window - 5 * 60_000);
+    let stats: std::collections::HashMap<String, crate::meta::CoinEntry> = ctx.trader.feed.store.meta_stats(now, now - window).into_iter().collect();
+    let view = ctx.xmon.view(now);
+    let xk: std::collections::HashMap<String, String> = view.stories.iter().filter(|s| !s.cluster.is_empty()).map(|s| (s.mint.clone(), s.cluster.clone())).collect();
+    let labels: std::collections::HashMap<String, String> = view.narratives.iter().map(|n| (n.key.clone(), n.label.clone())).collect();
+    let mut entries = vec![];
+    for (mint, symbol, name, desc, t0) in ctx.trader.metas.registered() {
+        let Some(st) = stats.get(&mint) else { continue };
+        let mut e = st.clone();
+        e.symbol = symbol;
+        e.name = name;
+        e.desc = desc;
+        e.t0 = t0;
+        e.x_key = xk.get(&mint).cloned();
+        entries.push(e);
+    }
+    let d = crate::meta::detect(cfg, &entries, now, &labels);
+    let n = d.metas.iter().filter(|m| m.active).count();
+    ctx.trader.metas.store(d, now);
+    ctx.hub.emit(EngineEvent::Market(Box::new(market_view(ctx, now))));
+    let _ = n;
+}
+
+fn market_view(ctx: &Ctx, now: i64) -> crate::market_mode::MarketView {
+    let m = ctx.trader.mode_state();
+    let c = &ctx.cfg.market_mode;
+    let mode = ctx.trader.market_mode();
+    crate::market_mode::MarketView {
+        ts: now,
+        enabled: c.enabled,
+        mode,
+        since_ms: m.since_ms,
+        updated_ms: m.updated_ms,
+        points: m.points,
+        factors: m.factors,
+        size_mult: crate::market_mode::size_mult(c, mode),
+        open_mult: if mode == crate::market_mode::Mode::Cold { c.cold_open_mult } else { 1.0 },
+        paused_lanes: if mode == crate::market_mode::Mode::Cold { c.cold_paused_lanes.clone() } else { vec![] },
+        sol_usd: ctx.trader.sol_usd(),
+        metas: ctx.trader.metas.views(),
+        demo: false,
+    }
+}
+
+async fn market_tick(ctx: &Arc<Ctx>, now: i64) {
+    let c = &ctx.cfg.market_mode;
+    let mut inp = crate::market_mode::Inputs::default();
+    // 1. the SOL price: the same feed as the USD numbers, sampled every reading, kept for 8 days
+    let mut h24: Option<f64> = None;
+    if !ctx.trader.replay {
+        if let Some((price, ch)) = fetch_sol_price().await {
+            ctx.trader.set_sol_usd(price);
+            crate::market_mode::push_sample(&ctx.db, now, price);
+            h24 = ch;
+        }
+    }
+    let samples = crate::market_mode::load_samples(&ctx.db);
+    inp.sol_24h_pct = h24.or_else(|| crate::market_mode::change_from_samples(&samples, now, 24));
+    inp.sol_7d_pct = crate::market_mode::change_from_samples(&samples, now, 168);
+    // 2 to 4. the trench: launches per hour, how far coins got, median peak market cap (from the coins the book let go of)
+    crate::market_mode::trench_inputs(&ctx.db, c, now, &mut inp);
+    // 5. our own lanes: win rate of the real lanes over the last day
+    let from = now - c.win_rate_hours as i64 * 3_600_000;
+    let recent: Vec<f64> = crate::market_mode::closed_with_modes(&ctx.db).into_iter().filter(|r| r.3 >= from).map(|r| r.2).collect();
+    if !recent.is_empty() {
+        inp.win_trades = recent.len() as u32;
+        inp.win_rate_pct = Some(recent.iter().filter(|p| **p > 0.0).count() as f64 / recent.len() as f64 * 100.0);
+    }
+    let r = crate::market_mode::evaluate(c, &inp);
+    let changed = ctx.trader.set_market_mode(&r, now);
+    let reasons = r.factors.iter().filter(|f| f.points != 0.0).map(|f| f.text.clone()).collect::<Vec<_>>().join("; ");
+    ctx.hub.log(format!("market mode: {} ({:+.0} points){}", r.mode.name(), r.points, if reasons.is_empty() { String::new() } else { format!(": {reasons}") }));
+    if changed {
+        // logged in the journal and in the Obsidian Days note, and counted for the learning loop
+        crate::market_mode::mode_log_put(&ctx.db, now, &r);
+        let text = format!("Market mode is now {} ({:+.0} points). {}", r.mode.name(), r.points, if reasons.is_empty() { "No factor moved it.".to_string() } else { reasons.clone() });
+        ctx.trader.learner.add_note(now, "market-mode", &text, "", "");
+        ctx.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::TokenPicker, text: text.clone(), mint: None, source_url: None });
+        crate::vault::on_market_mode(&ctx.db, now);
+    }
+    // the learning loop's per-mode numbers: every lane against the mode it was entered in (replaces the earlier lines)
+    let rows: Vec<(String, String, f64)> = crate::market_mode::closed_with_modes(&ctx.db).into_iter().map(|r| (r.0, r.1, r.2)).collect();
+    let lines = crate::market_mode::mode_lines(&crate::market_mode::by_mode(&rows));
+    ctx.db.with_conn(|cx| {
+        let _ = cx.execute("DELETE FROM learning_notes WHERE kind='market-mode-lanes'", []);
+        for l in &lines {
+            let _ = cx.execute("INSERT INTO learning_notes(ts,kind,text,source_url,mint) VALUES(?,?,?,?,?)", rusqlite::params![now, "market-mode-lanes", l, "", ""]);
+        }
+    });
+    ctx.hub.emit(EngineEvent::Market(Box::new(market_view(ctx, now))));
 }
 
 /// Run the strategy lanes once on one coin of the lifecycle book. Returns false when the coin has left the book.
@@ -1244,6 +1404,12 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         ShieldVerdict::Passed(f) => Some((**f).clone()),
         _ => None,
     };
+    if !c.desc_set {
+        if let Some(f) = &facts0 {
+            c.desc_set = true;
+            ctx.trader.metas.set_description(&t.mint, &f.links.description);
+        }
+    }
     let launch_trades = facts0.as_ref().map(|f| f.launch_trades.clone()).unwrap_or_default();
     let create_slot = facts0.as_ref().and_then(|f| f.create_slot);
     let has_telegram = facts0.as_ref().map(|f| !f.links.telegram.is_empty()).unwrap_or(false);
@@ -1276,10 +1442,10 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         Some(f.holders.iter().filter(|h| !f.excluded.contains(&h.owner)).map(|h| h.pct).fold(0.0, f64::max))
     });
     let insiders_pct = facts0.as_ref().and_then(|f| if f.holders.is_empty() { None } else { Some(f.holders.iter().filter(|h| h.insider).map(|h| h.pct).sum::<f64>()) });
-    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref(), creator_initial_tokens: t.initial_buy, x_score, x_bar, top_holder_pct, x_community, ca_confirmed, insiders_pct };
+    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref(), creator_initial_tokens: t.initial_buy, x_score, x_bar, top_holder_pct, x_community, ca_confirmed, insiders_pct, sol_usd: ctx.trader.sol_usd(), fee_pct: ctx.cfg.fees.model_pump_fun_pct_per_side, meta: ctx.trader.metas.ctx_for(&t.mint) };
     let mut veto: Option<Result<f64, String>> = None; // computed once a tick, only when a lane wants in
     for style in &styles {
-        if c.done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() {
+        if c.done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() || ctx.trader.mode_pauses(style) {
             continue;
         }
         let lst = ctx.trader.lane_strategies(style); // the lane's own settings, learned changes included
@@ -1289,7 +1455,7 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
             lane_decision(ctx, &t, style, "block", "LANE_WINDOW", &format!("Not entered: {}. Closest: {}", why, c.closest.get(style).cloned().unwrap_or_else(|| "nothing recorded".into())));
             continue;
         }
-        if ctx.trader.lane_open(style) >= st.max_open_for(style) {
+        if ctx.trader.lane_open(style) >= ctx.trader.max_open_now(style) {
             continue;
         }
         match crate::strategies::verdict_for(style, &lst, &trades, &info, now) {
@@ -1331,7 +1497,7 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                         let age_secs = (now - t0) as f64 / 1000.0;
                         let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
                         let xe = ctx.xmon.evaluate(&t.mint, now);
-                        let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)) };
+                        let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)), ..Default::default() };
                         let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
                         lane_decision(ctx, &t, style, "pass", "", &format!("Entry: {detail}"));
                         ctx.hub.log(format!("TRADE[{style}] {} {detail}", t.symbol));
@@ -1339,6 +1505,12 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                         if let Some(Ok(sp)) = crate::setups::setup_for(style, &lst, &trades, &info, now) {
                             if let Some(pl) = sp.plan {
                                 ctx.trader.set_plan(style, &t.mint, pl);
+                            }
+                        }
+                        if lst.is_meta_lane(style) {
+                            if let Some(m) = &info.meta {
+                                // the exit rule "the runner dropped 40% from its peak" needs to know whose runner it was
+                                ctx.db.kv_set(&format!("meta-runner:{style}:{}", t.mint), &m.runner_mint);
                             }
                         }
                         let _ = ctx.trader.try_enter(style, &pick).await;
@@ -1375,11 +1547,16 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                 if let Ok(size_factor) = v {
                     let age_secs = (now - t0) as f64 / 1000.0;
                     let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
-                    let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: None };
+                    let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: None, ..Default::default() };
                     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
                     if let Some(Ok(sp)) = crate::setups::setup_for(style, &sst, &trades, &info, now) {
                         if let Some(pl) = sp.plan {
                             ctx.trader.set_plan(&sh, &t.mint, pl);
+                        }
+                    }
+                    if sst.is_meta_lane(style) {
+                        if let Some(m) = &info.meta {
+                            ctx.db.kv_set(&format!("meta-runner:{sh}:{}", t.mint), &m.runner_mint);
                         }
                     }
                     let _ = ctx.trader.try_enter(&sh, &pick).await;
@@ -2272,7 +2449,7 @@ mod tests {
         let trades = ctx.trader.feed.store.snapshot(&t.mint);
         let sigs = coin_signals(&ctx, &t, &trades, &ChainFacts::default(), t0, now_ms());
         let names: Vec<&str> = sigs.iter().map(|s| s.name).collect();
-        assert_eq!(names.len(), 7, "every signal is measured on every coin: {names:?}");
+        assert_eq!(names.len(), 8, "every signal is measured on every coin: {names:?}");
         let one_way = sigs.iter().find(|s| s.name == "one_way_launch").unwrap();
         assert!(one_way.flag && one_way.block, "{one_way:?}");
         assert!(crate::signals::first_block(&sigs).unwrap().0 == "SIGNAL_ONE_WAY_LAUNCH");
@@ -2505,7 +2682,7 @@ mod tests {
         let db = Arc::new(Db::open(":memory:").unwrap());
         let t = Trader::new(cfg.clone(), db, Hub::new(), TradeFeed::offline(), None, 150.0, std::env::temp_dir(), true);
         assert_eq!(t.exec.name(), "paper");
-        for l in ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp", "setuh-dip", "monty-dip-entry", "monty-dip-entry-3x"] {
+        for l in ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp", "setuh-dip", "monty-dip-entry", "monty-dip-entry-3x", "meta-beta", "meta-runner-dip", "setuh-preset-momentum", "tjr-preset-momentum"] {
             assert!(t.lane(l).is_some(), "{l}");
         }
         // the new lanes never reach a live path: no `live` module exists, and the files the lanes live in hold none of the gate's patterns

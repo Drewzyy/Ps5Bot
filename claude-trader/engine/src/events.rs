@@ -182,6 +182,8 @@ pub enum EngineEvent {
     },
     /// X Monitor and Thesis Finder: status, rising accounts, latest checks, stories and narratives. Sent about every 2 s.
     XMonitor(Box<crate::xmon::XMonitorView>),
+    /// The market conditions risk dial and the active metas (SPEC 6e). Sent about every 10 s and when the mode changes.
+    Market(Box<crate::market_mode::MarketView>),
 }
 
 /// One line of the "pages the bot needs" checklist, reported by the extension. Display data only.

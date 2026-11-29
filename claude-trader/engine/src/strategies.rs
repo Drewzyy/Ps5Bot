@@ -53,6 +53,11 @@ pub struct CoinInfo<'a> {
     pub ca_confirmed: Option<bool>,
     /// Share of the supply held by launch-group insiders (None = not measured).
     pub insiders_pct: Option<f64>,
+    /// The SOL price in USD the app holds (0 = unknown: 150 is used) and the fee rate per side in percent (0 = 1.25).
+    pub sol_usd: f64,
+    pub fee_pct: f64,
+    /// The coin's place in a narrative (None = no meta known: the meta lanes wait).
+    pub meta: Option<crate::meta::MetaCtx>,
 }
 
 fn progress_pct(real_sol: f64) -> f64 {
@@ -286,6 +291,17 @@ pub fn second_wave(w: &SecondWave, trades: &[Trade], c: &CoinInfo, now_ms: i64) 
 /// The lane's verdict for a coin. `trades` must be the trades known at `now_ms` (nothing newer): the live watcher passes its
 /// snapshot, the backtester a slice cut at `now_ms`.
 pub fn verdict_for(style: &str, st: &crate::config::Strategies, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Verdict {
+    let v = verdict_core(style, st, trades, c, now_ms);
+    if let Verdict::Enter(_) = &v {
+        // the lane's options: the structure filter and the trader preset must pass too (SPEC 6e)
+        if let Some(why) = crate::setups::entry_gate(style, st, trades, c, now_ms) {
+            return Verdict::Wait(why);
+        }
+    }
+    v
+}
+
+fn verdict_core(style: &str, st: &crate::config::Strategies, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Verdict {
     if style == st.grad_confirm.style {
         grad_confirm(&st.grad_confirm, trades, c, now_ms)
     } else if style == st.early_crowd.style {

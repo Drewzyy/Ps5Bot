@@ -479,8 +479,19 @@ impl TradeStore {
     }
     /// Drop dead (30 min silent) and graduated coins nobody holds, then the longest-silent ones over `MAX_COINS`. Returns how many went.
     pub fn evict(&self, now: i64) -> usize {
+        self.evict_collect(now).0
+    }
+
+    /// Like `evict`, and also returns what each dropped coin was (when it launched, how far it got), for the market mode's trench history.
+    pub fn evict_collect(&self, now: i64) -> (usize, Vec<crate::market_mode::TrenchCoin>) {
         let mut g = self.inner.lock().unwrap();
         let before = g.len();
+        let mut gone: Vec<crate::market_mode::TrenchCoin> = vec![];
+        for (m, b) in g.iter() {
+            if !b.held && (b.life.evictable(now) || (b.life.trades == 0 && now - b.life.last_ms > crate::lifecycle::DEAD_MS)) && b.life.trades > 0 {
+                gone.push(crate::market_mode::TrenchCoin { mint: m.clone(), created_ms: b.life.first_ms, peak_real_sol: b.life.peak_real_sol, peak_mcap_sol: b.life.peak_price * crate::pump::SUPPLY_TOKENS });
+            }
+        }
         g.retain(|_, b| b.held || !(b.life.evictable(now) || (b.life.trades == 0 && now - b.life.last_ms > crate::lifecycle::DEAD_MS)));
         if g.len() > crate::lifecycle::MAX_COINS {
             let mut by_age: Vec<(i64, String)> = g.iter().filter(|(_, b)| !b.held).map(|(m, b)| (b.life.last_ms, m.clone())).collect();
@@ -490,7 +501,50 @@ impl TradeStore {
                 g.remove(&m);
             }
         }
-        before - g.len()
+        (before - g.len(), gone)
+    }
+
+    /// How far a coin is under its peak price now (percent), without copying its trades. None when the coin is unknown.
+    pub fn drop_from_peak_pct(&self, mint: &str) -> Option<f64> {
+        let g = self.inner.lock().unwrap();
+        let l = &g.get(mint)?.life;
+        if l.peak_price > 0.0 && l.last_price > 0.0 { Some(((1.0 - l.last_price / l.peak_price) * 100.0).max(0.0)) } else { None }
+    }
+
+    /// Arrival time of the newest buy of a coin (0 when none).
+    pub fn last_buy_ms(&self, mint: &str) -> i64 {
+        let g = self.inner.lock().unwrap();
+        g.get(mint).map(|b| b.trades.iter().rev().filter(|t| t.is_buy).map(|t| t.recv_ms).max().unwrap_or(0)).unwrap_or(0)
+    }
+
+    /// Light per-coin numbers for the meta clustering, for every coin that launched at or after `since_ms` (one pass under the lock).
+    pub fn meta_stats(&self, now: i64, since_ms: i64) -> Vec<(String, crate::meta::CoinEntry)> {
+        let g = self.inner.lock().unwrap();
+        let mut out = vec![];
+        for (m, b) in g.iter() {
+            let l = &b.life;
+            if l.trades == 0 || l.first_ms < since_ms {
+                continue;
+            }
+            let (mut vol, mut recent, mut before) = (0.0, 0u32, 0u32);
+            for t in b.trades.iter() {
+                vol += t.sol;
+                if t.is_buy {
+                    let age = now - t.recv_ms;
+                    if age <= 120_000 {
+                        recent += 1;
+                    } else if age <= 240_000 {
+                        before += 1;
+                    }
+                }
+            }
+            let ago = l.prices.iter().rev().find(|p| now - p.0 >= 120_000).map(|p| p.1).unwrap_or(0.0);
+            out.push((
+                m.clone(),
+                crate::meta::CoinEntry { mint: m.clone(), t0: l.first_ms, mcap_sol: l.last_price * crate::pump::SUPPLY_TOKENS, peak_mcap_sol: l.peak_price * crate::pump::SUPPLY_TOKENS, volume_sol: vol, buys_recent: recent, buys_before: before, price_now: l.last_price, price_2m_ago: ago, ..Default::default() },
+            ));
+        }
+        out
     }
 }
 

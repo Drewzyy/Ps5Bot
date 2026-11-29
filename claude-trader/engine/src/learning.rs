@@ -174,6 +174,23 @@ fn redo_qs(t: &mut Tuned) { let s = t.cfg.strategies.quick_scalp.style.clone(); 
 fn redo_sd(t: &mut Tuned) { let s = t.cfg.strategies.setuh_dip.style.clone(); redo_added(t, s) }
 fn redo_md(t: &mut Tuned) { let s = t.cfg.strategies.monty_dip_entry.style.clone(); redo_added(t, s) }
 fn redo_md3(t: &mut Tuned) { let s = t.cfg.strategies.monty_dip_entry_3x.style.clone(); redo_added(t, s) }
+fn redo_mb(t: &mut Tuned) { let s = t.cfg.strategies.meta_beta.style.clone(); redo_added(t, s) }
+fn redo_mr(t: &mut Tuned) { let s = t.cfg.strategies.meta_runner_dip.style.clone(); redo_added(t, s) }
+fn redo_sp(t: &mut Tuned) { let s = t.cfg.strategies.setuh_preset_momentum.style.clone(); redo_added(t, s) }
+fn redo_tp(t: &mut Tuned) { let s = t.cfg.strategies.tjr_preset_momentum.style.clone(); redo_added(t, s) }
+pub const SETUH_PRESET_PARAMS: &[Param] = &[lane_param!("setuhPresetMomentum.decideWithinSecs", "Seconds after the minimum age it keeps looking", int Kind::Entry(true), setuh_preset_momentum.decide_within_secs, redo_sp)];
+pub const TJR_PRESET_PARAMS: &[Param] = &[lane_param!("tjrPresetMomentum.decideWithinSecs", "Seconds after the minimum age it keeps looking", int Kind::Entry(true), tjr_preset_momentum.decide_within_secs, redo_tp)];
+pub const META_BETA_PARAMS: &[Param] = &[
+    lane_param!("metaBeta.minBuyers", "Buyers needed in the window", int Kind::Entry(true), meta_beta.min_buyers, redo_mb),
+    lane_param!("metaBeta.maxRunnerMcapPct", "Largest share of the runner's market cap (%)", Kind::Entry(false), meta_beta.max_runner_mcap_pct, redo_mb),
+    lane_param!("metaBeta.trailPct", "Trailing stop (%)", Kind::Exit, meta_beta.trail_pct, redo_mb),
+    lane_param!("metaBeta.stopPct", "Stop loss (%)", Kind::Exit, meta_beta.stop_pct, redo_mb),
+];
+pub const META_RUNNER_DIP_PARAMS: &[Param] = &[
+    lane_param!("metaRunnerDip.minDipPct", "Smallest dip from the high (%)", Kind::Entry(true), meta_runner_dip.min_dip_pct, redo_mr),
+    lane_param!("metaRunnerDip.trailPct", "Trailing stop (%)", Kind::Exit, meta_runner_dip.trail_pct, redo_mr),
+    lane_param!("metaRunnerDip.tp1Pct", "First sale at gain (%)", Kind::Exit, meta_runner_dip.tp1_pct, redo_mr),
+];
 pub const SETUH_DIP_PARAMS: &[Param] = &[
     lane_param!("setuhDip.minDipPct", "Smallest dip from the high (%)", Kind::Entry(true), setuh_dip.min_dip_pct, redo_sd),
     lane_param!("setuhDip.minTraders", "Real traders needed", int Kind::Entry(true), setuh_dip.min_traders, redo_sd),
@@ -284,6 +301,14 @@ fn family(cfg: &Config, lane: &str) -> &'static str {
         "monty-dip-entry"
     } else if lane == st.monty_dip_entry_3x.style {
         "monty-dip-entry-3x"
+    } else if lane == st.meta_beta.style {
+        "meta-beta"
+    } else if lane == st.meta_runner_dip.style {
+        "meta-runner-dip"
+    } else if lane == st.setuh_preset_momentum.style {
+        "setuh-preset-momentum"
+    } else if lane == st.tjr_preset_momentum.style {
+        "tjr-preset-momentum"
     } else {
         ""
     }
@@ -309,6 +334,10 @@ pub fn lane_params(cfg: &Config, lane: &str) -> &'static [Param] {
         "setuh-dip" => SETUH_DIP_PARAMS,
         "monty-dip-entry" => MONTY_DIP_PARAMS,
         "monty-dip-entry-3x" => MONTY_DIP_3X_PARAMS,
+        "setuh-preset-momentum" => SETUH_PRESET_PARAMS,
+        "tjr-preset-momentum" => TJR_PRESET_PARAMS,
+        "meta-beta" => META_BETA_PARAMS,
+        "meta-runner-dip" => META_RUNNER_DIP_PARAMS,
         _ => &[],
     }
 }
@@ -322,7 +351,7 @@ pub fn lane_baseline(cfg: &Config, lane: &str) -> Tuned {
     let t0 = Tuned::from_config(cfg);
     match family(cfg, lane) {
         "sprint" => Tuned { cfg: cfg.sprint.lane_config(cfg), weights: t0.weights },
-        "early-crowd" | "breakout" | "grad-confirm" | "second-wave" | "sweep-reclaim" | "bos-fvg" | "proof-momentum" | "dip-reclaim" | "attention-early" | "attention-early-clean" | "quick-scalp" | "setuh-dip" | "monty-dip-entry" | "monty-dip-entry-3x" => Tuned { cfg: cfg.strategies.lane_config(lane, cfg).unwrap_or_else(|| cfg.clone()), weights: t0.weights },
+        "early-crowd" | "breakout" | "grad-confirm" | "second-wave" | "sweep-reclaim" | "bos-fvg" | "proof-momentum" | "dip-reclaim" | "attention-early" | "attention-early-clean" | "quick-scalp" | "setuh-dip" | "monty-dip-entry" | "monty-dip-entry-3x" | "meta-beta" | "meta-runner-dip" | "setuh-preset-momentum" | "tjr-preset-momentum" => Tuned { cfg: cfg.strategies.lane_config(lane, cfg).unwrap_or_else(|| cfg.clone()), weights: t0.weights },
         _ => t0,
     }
 }
@@ -484,6 +513,9 @@ pub struct EntryFeatures {
     /// Every part of the X Monitor score for this coin (None before X Monitor existed).
     #[serde(default)]
     pub x_community: Option<crate::xmon::XLog>,
+    /// The market mode (hot, normal or cold) when the trade was entered (SPEC 6e). Empty before the mode existed.
+    #[serde(default)]
+    pub market_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
