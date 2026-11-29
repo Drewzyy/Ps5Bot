@@ -307,6 +307,52 @@ Strategy Lab (dashboard widget plus Settings > Strategy Lab): "Run on recorded d
 
 Scored-coin features: second-wave, breakout and smart-wallet features are logged on every scored coin, with the five score parts.
 
+### 6d-2. The second batch of paper lanes (added 2026-11-29), PAPER ONLY
+
+**Read this first.** None of these lanes has a proven edge. The two lanes taken from TJR Trades (sweep-reclaim, bos-fvg) are ADAPTATIONS of forex and futures ideas (liquidity sweep, break of structure, fair value gap) that have no proven edge on bonding curves. The research on the streamer first filed under proof-momentum (Megga) found NO actual rules from him, so proof-momentum and dip-reclaim are generic heuristics, not his method. The attention and scalp lanes are inspired by what Orangie and Insentos say in public; neither published exact rules. Every threshold below is an untested starting point of ours, except the rules marked "stated by", which are what the trader said in a video transcript (a sourced claim, not a verified result). Each lane has its own entry, exits, stats, journal tag (`lane/<name>`), config under `strategies` with an i text, an on/off switch, a per-lane learning whitelist (its own thresholds, within 20% of the shipped value), a test lane, auto-pause, fill drift, and a row in the Strategy Lab and the live leaderboard. All share the Scam Shield veto. Fixed size 0.1 SOL (`sizeSol`).
+
+| Lane | Entry | Exits | Source |
+|---|---|---|---|
+| sweep-reclaim | 5 s candles. Swing low = lowest low of the last 12. A candle low breaks it by 0.5% or more, and price closes back above it within 3 candles. The sweep-to-reclaim candles need buy SOL >= 2x sell SOL, >= 3 unique buyers, and curve SOL above its level 60 s earlier. Skip if the stop is > 15% away or age < 60 s | stop = sweep low - 0.5%, target 2R, 10 min time stop | TJR Trades, adapted |
+| bos-fvg | 15 s candles. Break of structure = a close above the high of the last 8 candles. Fair value gap = candle 1 high under candle 3 low, candle 2 body >= 2x the average body. Enter when price comes back to the gap midpoint within 3 min with net buy flow >= 0 and more distinct buyers than just before | stop = gap low - 0.5%; half at 2R, the rest at 3R or when price falls under the lowest low of the last 4 finished candles (the trail only moves up) | TJR Trades, adapted |
+| proof-momentum | curve progress 35 to 60%, >= 40 unique buyers, buys/sells over 5 min >= 1.5, creator holds <= 5% | 50% at +100%, trail the rest 30% from the peak, -30% stop, close at 15 min if under +15% | generic heuristic |
+| dip-reclaim | progress reached >= 70%, then pulled back 20 to 35% from the peak, then a 1 minute candle closes above the previous candle's high with buys/sells >= 1.3 and more unique buyers than the candle before | as proof-momentum, stop below the pullback low (-0.5%) or -30%, whichever is closer | generic heuristic |
+| attention-early | progress 8 to 30%, >= 25 unique buyers in 60 s, buy/sell count ratio >= 2.0 over 60 s, and an X community score above the running median plus one standard deviation. No X score, or fewer than 20 scores seen so far: skip (unknown never passes) | 50% at +100%, trail 25% off the high, -30% stop, 5 min time stop if under +20% | Orangie, inspired by (no exact rules) |
+| attention-early-clean | attention-early plus creator <= 5%, biggest non-curve holder <= 8%, <= 3 buys by other wallets in the creation slot (unknown never passes). Exists to compare against attention-early | same | Orangie, inspired by |
+| quick-scalp | progress < 60%, >= 25 unique buyers in 60 s, buys/sells over 1 min >= 1.5, creator < 10%. At most 2 open positions (a concentration test) | take profit +25% (all), 3 min time stop if under +5%, -15% stop | Insentos, inspired by (no exact rules) |
+| setuh-dip | stated by Setuh ("How I Turned $50 into $500,000"): only X community coins (a community link, and the X Monitor ties the bio or recent posts to the coin; unknown X data skips), age <= 40 min, creator <= 5%, insiders <= 20% (launch-group holders; not measured skips), >= 10 real traders (wallets with 25 or more trades on the coin count as bots), market cap >= 55 SOL (the $8k line at about $150 per SOL, kept in SOL so it does not move), an all-time high >= 2x the launch price, then buy the 40 to 50% dip from that high | sell 50% at +40%, trail 15%, sell everything at once when the price is under the entry by more than the fees plus 2% (stop -6.5%) | Setuh, stated rule |
+| monty-dip-entry and monty-dip-entry-3x | stated by Monty ("Full Memecoin Trading Course"), also Insentos and TJR: after a momentum signal (>= 25 distinct buyers in 60 s, buys/sells >= 2) do not buy the spike; wait for a 10 to 20% pullback from the top within 3 min, then buy. A vertical move (4x in one go, 5k to 20k) with no pullback is skipped | 50% (initials) at +100% (TJR and Insentos: cover initials at 2x) in `monty-dip-entry`, at +200% in the `-3x` arm (Monty: initials at 3 to 5x); trail the rest 25%; -30% stop | Monty, Insentos, TJR, stated rules |
+
+Our sizes are fixed at 0.1 SOL in every lane so lanes compare; Setuh and Monty size 10 to 20% of a small port, which our risk limits (largest trade 0.25 SOL) cap.
+
+**Structure plans.** sweep-reclaim, bos-fvg and dip-reclaim fix their levels at the signal (a `Plan` saved with the position, so a restart keeps them): an absolute stop price, R = entry minus stop, targets as multiples of R. The exit engine checks the plan after the insider exits and before the percent stops. Prices are the executable prices of the remaining tokens, like every other exit.
+
+**Cost versus R (the four adapted lanes: sweep-reclaim, bos-fvg, proof-momentum, dip-reclaim).** R is the distance to the stop, in percent of the entry (the structural stop, or the lane's percent stop when that is closer). The cost is the round-trip break-even move: both sides' percent fees, both fixed fees, the token-account rent, and the price impact in and out. A setup is rejected (`COST_VS_R`, logged with the numbers) when the cost is more than `strategies.maxCostPctOfR` (20) percent of R. **With today's fees the cost is about 8% of the price, so R must be about 40% for a setup to pass: sweep-reclaim (stop at most 15% away) can essentially never trade, and proof-momentum (R = 30%) is rejected by default.** The rule is implemented as asked and measured in the replay (`costRejected` in the Lab row); raise `maxCostPctOfR` or set it to 0 to see the lanes trade. The other lanes are not subject to the rule.
+
+**Attention lanes and X.** The bar is the median plus `xBar.sdMult` standard deviations of the last `xBar.window` X community scores the app has seen (one per coin), and exists only after `xBar.minSamples` scores. A replay has no X data, so these lanes (and setuh-dip) never trade in the Lab: they show 0 trades there, which is not a result.
+
+**Experiment: skip near graduation** (`strategies.skipNearGraduation`, off by default; Insentos' idea that coins get too expensive near the top). Momentum-type lanes (everything except graduation confirm, which sells at 90% by design, and the deep sprint) skip a coin whose progress is at or above `atProgressPct` (85). Every skip is counted per lane (kv `near-grad:<lane>`, a `NEAR_GRADUATION` decision row, and `near_grad_skips` in the replay).
+
+**Exit comparison (Strategy Lab, Settings > Strategy Lab > Exit comparison).** For one lane, the Lab replays the same entries three times: (i) 50% at 2x then a 25% trail, (ii) 25% each at 2x, 3x, 5x and 10x, (iii) no partials and a 25% trail. All three carry a -30% stop so only the way out differs (the comparison of exits was suggested by Alex Choi's public talk; he published no exact rules, so these sets are ours). It shows trades, win rate, expectancy (mean net SOL per trade), the 95% range of the mean return, and tail capture (on trades whose price reached 3x, the share of the best gain the exit kept). Command `lab-compare:{"lane":"breakout","days":7}`. Same limits as the Lab: an upper bound.
+
+### 7d. Graded Scam Shield signals from traders' rules (added 2026-11-29)
+
+`signals.rs`, `filters.signals`. Measured on EVERY coin that reaches the end of the watch and logged as one `signals` decision row (JSON with each value, flag and block); a lane's entry re-checks them in the shared veto. They are the traders' stated rules (sourced claims, not verified results); every threshold is in config with an i text crediting the source.
+
+| Signal | Rule | Source | Blocks |
+|---|---|---|---|
+| volume_vs_mcap | cumulative volume / market cap; flagged under 0.5 on a coin under 1 h old | Spyzer | only when `blockVolume` is on. **Off by default**: a curve's market cap is virtual (about 30 SOL at launch), so nearly every coin in its first minutes has less than half of it traded and blocking would stop almost every coin. The ratio is logged for every coin |
+| holder_similarity | top 5 non-curve holders: wallet SOL balances alike (coefficient of variation < 0.15), or identical token amounts | Setuh | >= 4 of 5 match. Needs about 2 node calls per holder, so it is "not measured" (and never blocks) unless `holderRpcChecks` is on; **the node calls are not built into the engine yet, so today it is always not measured** |
+| funding_cluster | >= 4 of the top 5 holders first funded within 60 min | Setuh | blocks; same status as holder_similarity |
+| one_way_launch | >= 2x the launch price within the first 20 s with zero sells (a bundle) | Setuh | blocks unless the funder and holder checks are clean (unknown holders count as not clean) |
+| botted_chart | near-identical trade sizes (spread < 0.08), or a staircase of equal jumps with flat stretches | Spyzer | when both show |
+| concentration | biggest non-curve holder > 3.5% flag, > 8% block; top 10 together > 20% flag, > 35% block | Spyzer | yes |
+| fees_paid | trade volume x fee rate < 1.5 SOL | TJR and Insentos (Axiom filter) | only at progress >= 80% (near or after migration) |
+
+The learning loop and the Lab can count each signal's missed winners and dodged losers from the logged rows; per-signal counters in the Lab screen are not built yet.
+
+No copy trading and no tracked-wallet entries were added (Megga, Insentos and Spyzer all say never copy trade). "Tracked wallets in coin" is not logged because we have no wallet list.
+
 ## 7. Scam Shield
 
 - Check order: cheap no-RPC checks first, chain checks just before buying. Each check has a 2 s budget and a `required` flag; a required check that times out or is undecided blocks the token.
@@ -355,6 +401,7 @@ Theme: white background, white cards, green accents (#16a34a primary, #14532d te
 - First-run walkthrough with real download/signup links (Helius signup, Telegram @BotFather, etc.) and a green check per completed step.
 - Wallet (M4 only): generated in-app, address + funding screen, plain warning to never use a main wallet.
 - Start-with-Windows toggle (Settings > Startup and browser, section 4d) and tray icon.
+- Install updates by themselves (Settings > About and updates, default ON): when the check (at start and every 6 hours) finds a signed update, the app waits until no position is open, then installs it and restarts. It never sells a position to make room, in paper or live mode. A failed install is retried at the next check, never in a loop. After the restart a toast and an activity entry say "Updated to vX by itself" (the extension reloads by itself).
 
 ## 11. Safety (enforced in code and config)
 

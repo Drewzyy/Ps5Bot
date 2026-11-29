@@ -692,6 +692,8 @@ export interface LabLane {
   skippedGap: number;
   skippedOther: number;
   failedBuys: number;
+  costRejected?: number;
+  nearGradSkips?: number;
   driftSignals: number;
   drift1sPct: number;
   drift25sPct: number;
@@ -715,6 +717,26 @@ export interface ScoreCheck {
   coinsWith5Buyers: number;
 }
 
+export interface ExitRow {
+  label: string;
+  trades: number;
+  winRatePct: number;
+  meanRetPct: number;
+  expectancySol: number;
+  totalPnlSol: number;
+  ciLowPct: number | null;
+  ciHighPct: number | null;
+  bigWinners: number;
+  tailCapturePct: number | null;
+}
+
+export interface ExitCompare {
+  lane: string;
+  name: string;
+  rows: ExitRow[];
+  note: string;
+}
+
 export interface LabView {
   running: boolean;
   cancelled: boolean;
@@ -736,6 +758,7 @@ export interface LabView {
   sellFailPct: number;
   lanes: LabLane[];
   scoreCheck: ScoreCheck | null;
+  exitCompare?: ExitCompare | null;
   limits: string;
 }
 

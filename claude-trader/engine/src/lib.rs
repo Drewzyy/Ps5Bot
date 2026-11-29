@@ -10,6 +10,7 @@ pub mod timefmt;
 pub mod paper;
 pub mod exits;
 pub mod setups;
+pub mod signals;
 pub mod position;
 pub mod demo;
 pub mod db;

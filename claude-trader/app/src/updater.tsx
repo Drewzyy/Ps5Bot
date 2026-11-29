@@ -3,8 +3,9 @@ import type { ReactNode } from "react";
 import { api } from "./source";
 import { updateErrorMessage } from "./updaterText";
 import type { UpdateErrorKind } from "./updaterText";
+import { AUTO_DONE_KEY, AUTO_KEY, autoInstallDecision, doneText, readAutoInstall } from "./autoUpdate";
 
-export type UpdPhase = "idle" | "checking" | "uptodate" | "ready" | "confirm" | "closing" | "downloading" | "installing" | "error";
+export type UpdPhase = "idle" | "checking" | "uptodate" | "ready" | "confirm" | "closing" | "downloading" | "installing" | "error" | "autodone";
 
 export interface UpdState {
   phase: UpdPhase;
@@ -33,9 +34,20 @@ export interface Updater {
   cancel: () => void;
   dismiss: () => void;
   openPositions: number;
+  /** "Install updates by themselves": on by default. */
+  autoInstall: boolean;
+  setAutoInstall: (on: boolean) => void;
 }
 
 const SIX_HOURS = 6 * 60 * 60 * 1000;
+
+function safeStore(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 const clean = (e: unknown) => String(e instanceof Error ? e.message : e);
 
@@ -45,6 +57,11 @@ export const useUpdater = () => useContext(Ctx)!;
 export function UpdaterProvider({ openPositions, children }: { openPositions: number; children: ReactNode }) {
   const [state, setState] = useState<UpdState>({ phase: "idle", current: "", version: "", progress: null, message: "", fallback: false, kind: "" });
   const busy = useRef(false);
+  const [autoInstall, setAuto] = useState(() => readAutoInstall(safeStore()));
+  const checkCount = useRef(0);
+  const failedAt = useRef<number | null>(null);
+  const auto = useRef(false);
+  const [checks, setChecks] = useState(0);
   const posRef = useRef(openPositions);
   posRef.current = openPositions;
   const set = useCallback((p: Partial<UpdState>) => setState((s) => ({ ...s, ...p })), []);
@@ -81,6 +98,8 @@ export function UpdaterProvider({ openPositions, children }: { openPositions: nu
         return false;
       } finally {
         busy.current = false;
+        checkCount.current += 1;
+        setChecks(checkCount.current);
       }
     },
     [currentVersion, set],
@@ -92,6 +111,13 @@ export function UpdaterProvider({ openPositions, children }: { openPositions: nu
     try {
       await api.updaterInstall((stage, progress) => set({ phase: stage, progress }));
     } catch (e) {
+      if (auto.current) failedAt.current = checkCount.current;
+      auto.current = false;
+      try {
+        safeStore()?.removeItem(AUTO_DONE_KEY);
+      } catch {
+        /* ignore */
+      }
       set({ phase: "error", message: `The update did not install: ${clean(e)}. Trading carries on. You can use the download page instead.`, fallback: true, kind: "other", progress: null });
     }
   }, [set]);
@@ -130,6 +156,48 @@ export function UpdaterProvider({ openPositions, children }: { openPositions: nu
     };
   }, [doCheck]);
 
+  // install by itself: when a signed update is ready and no position is open (it never sells anything to make room)
+  useEffect(() => {
+    const d = autoInstallDecision({ enabled: autoInstall, phase: state.phase, version: state.version, openPositions, checkCount: checks, failedAtCheck: failedAt.current });
+    if (d !== "install" || busy.current) return;
+    auto.current = true;
+    try {
+      safeStore()?.setItem(AUTO_DONE_KEY, state.version);
+    } catch {
+      /* ignore */
+    }
+    void run();
+  }, [autoInstall, state.phase, state.version, openPositions, checks, run]);
+
+  // after the relaunch: say so once, in a toast and in the activity feed
+  useEffect(() => {
+    void (async () => {
+      let want = "";
+      try {
+        want = safeStore()?.getItem(AUTO_DONE_KEY) ?? "";
+      } catch {
+        want = "";
+      }
+      if (!want) return;
+      const cur = await currentVersion();
+      if (cur && cur === want) {
+        try {
+          safeStore()?.removeItem(AUTO_DONE_KEY);
+        } catch {
+          /* ignore */
+        }
+        set({ phase: "autodone", current: cur, version: cur, message: doneText(cur) });
+        void api.learning(`activity-note:${doneText(cur)}`).catch(() => {});
+      }
+    })();
+  }, [currentVersion, set]);
+
+  useEffect(() => {
+    if (state.phase !== "autodone") return;
+    const t = setTimeout(() => setState((s) => (s.phase === "autodone" ? { ...s, phase: "idle" } : s)), 8000);
+    return () => clearTimeout(t);
+  }, [state.phase]);
+
   // "Up to date" is a brief toast
   useEffect(() => {
     if (state.phase !== "uptodate") return;
@@ -146,6 +214,15 @@ export function UpdaterProvider({ openPositions, children }: { openPositions: nu
     cancel,
     dismiss: () => set({ phase: "idle", message: "", kind: "" }),
     openPositions,
+    autoInstall,
+    setAutoInstall: (on: boolean) => {
+      try {
+        safeStore()?.setItem(AUTO_KEY, on ? "on" : "off");
+      } catch {
+        /* ignore */
+      }
+      setAuto(on);
+    },
   };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

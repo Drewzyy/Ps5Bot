@@ -116,7 +116,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
   return (
     <div data-testid="lab-settings">
       <p className="acc-blurb">
-        Run on recorded data replays every coin the recorder saved through every lane (Momentum, Dip variant, Deep sprint, Graduation confirm, Early crowd, Breakout, Second wave), filled 1 s and 2.5 s after the signal, with fees and the paper fail rates. It runs in the background. Everything here is paper: no lane can trade real money.
+        Run on recorded data replays every coin the recorder saved through every lane (Momentum, Dip variant, Deep sprint, Graduation confirm, Early crowd, Breakout, Second wave, Sweep and reclaim, Break and gap, Momentum after proof, Dip reclaim, Attention early, Attention early clean, Quick scalp), filled 1 s and 2.5 s after the signal, with fees and the paper fail rates. It runs in the background. Everything here is paper: no lane can trade real money.
       </p>
       <div className="btns">
         <label>Days to replay (0 = everything recorded){" "}
@@ -140,7 +140,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
               <div className="row" key={l.lane}>
                 <span className="l">{l.name}</span>
                 <span className="r">
-                  {l.coins} coins looked at, {l.rejected} rejected by its rules, {l.failedBuys} failed buys. Price moved {pct(l.drift1sPct)} after 1 s and {pct(l.drift25sPct)} after 2.5 s ({l.driftSignals} signals). Newest 30%: {l.holdoutNote}
+                  {l.coins} coins looked at, {l.rejected} rejected by its rules, {l.failedBuys} failed buys{l.costRejected ? `, ${l.costRejected} setups turned away because the round-trip cost was too high` : ""}{l.nearGradSkips ? `, ${l.nearGradSkips} skipped near graduation` : ""}. Price moved {pct(l.drift1sPct)} after 1 s and {pct(l.drift25sPct)} after 2.5 s ({l.driftSignals} signals). Newest 30%: {l.holdoutNote}
                 </span>
               </div>
             ))}
@@ -148,6 +148,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
           <p className="lab-note">{lab.limits || UPPER_BOUND}</p>
         </>
       )}
+      <ExitCompareBox lab={lab} engine={engine} send={send} days={days} />
       {sc && (
         <>
           <h4>Why the momentum score sits low</h4>
@@ -195,6 +196,47 @@ function Coverage({ lab }: { lab: LabView }) {
       {lab.days.map((d) => (
         <div key={d.day}><span className="k">{d.day}</span><b>{d.coins} coins seen, {d.trades.toLocaleString("en-US")} trades decoded, {d.launches} launches</b></div>
       ))}
+    </div>
+  );
+}
+
+/** Pick a lane, replay its entries with three exit sets, and read them side by side. */
+function ExitCompareBox({ lab, engine, send, days }: { lab: LabView | null | undefined; engine: EngineState; send: (c: string) => void; days: number }) {
+  const lanes = (engine.lanes?.lanes ?? []).filter((l) => l.switchable);
+  const [lane, setLane] = useState("");
+  const chosen = lane || lanes[0]?.lane || "breakout";
+  const c = lab?.exitCompare;
+  const fmt = (x: number | null | undefined, d = 1) => (x == null ? "n/a" : x.toFixed(d));
+  return (
+    <div data-testid="exit-compare">
+      <h4>Exit comparison</h4>
+      <p className="acc-blurb">
+        Pick a lane. The Lab replays the same entries three times with different ways out, all with a -30% stop, and shows what each way out earned per trade (expectancy) and how much of the big moves it kept (tail capture, on trades that reached 3x). The idea of comparing exits came from a trader's public talk; he published no exact rules, so these three sets are our own.
+      </p>
+      <div className="btns">
+        <label>Lane{" "}
+          <select value={chosen} onChange={(e) => setLane(e.target.value)}>
+            {(lanes.length ? lanes : [{ lane: "breakout", name: "Breakout" }]).map((l) => <option key={l.lane} value={l.lane}>{l.name}</option>)}
+          </select>
+        </label>
+        <button className="btn small" disabled={!!lab?.running} onClick={() => send(`lab-compare:${JSON.stringify({ lane: chosen, days })}`)}>Compare exits</button>
+      </div>
+      {c && c.rows.length > 0 && (
+        <>
+          <p className="acc-blurb">{c.name}</p>
+          <div className="rows">
+            {c.rows.map((r) => (
+              <div className="row" key={r.label}>
+                <span className="l">{r.label}</span>
+                <span className="r">
+                  {r.trades} trades, win rate {fmt(r.winRatePct, 0)}%, expectancy {fmt(r.expectancySol, 4)} SOL per trade ({fmt(r.meanRetPct)}%, 95% range {fmt(r.ciLowPct)} to {fmt(r.ciHighPct)}%), total {fmt(r.totalPnlSol, 3)} SOL. {r.bigWinners} trades reached 3x; tail capture {r.tailCapturePct == null ? "n/a" : `${fmt(r.tailCapturePct, 0)}%`}.
+                </span>
+              </div>
+            ))}
+          </div>
+          <p className="lab-note">{c.note}</p>
+        </>
+      )}
     </div>
   );
 }

@@ -48,6 +48,11 @@ pub struct CoinInfo<'a> {
     pub x_bar: Option<f64>,
     /// Share of the supply held by the biggest holder that is not the curve. None = not measured.
     pub top_holder_pct: Option<f64>,
+    /// X Monitor: the coin links an X community, and the bio or recent posts tie it to the coin. None = unknown, which never passes.
+    pub x_community: Option<bool>,
+    pub ca_confirmed: Option<bool>,
+    /// Share of the supply held by launch-group insiders (None = not measured).
+    pub insiders_pct: Option<f64>,
 }
 
 fn progress_pct(real_sol: f64) -> f64 {

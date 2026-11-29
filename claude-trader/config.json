@@ -15,6 +15,7 @@
     "requireRugcheck": false,
     "requireCommunityChecks": { "minSocialLinks": 1, "requireImage": true },
     "graded": { "enabled": true, "maxLaunchSlotPullSol": 16, "maxSingleWalletPullSol": 11, "maxLaunchGroupSupplyPct": 40 },
+    "signals": { "enabled": true, "volumeMinRatio": 0.5, "volumeMaxAgeMins": 60, "blockVolume": false, "similarityCv": 0.15, "similarityTop": 5, "similarityBlockOf": 4, "fundingWindowMins": 60, "fundingBlockOf": 4, "onewayMult": 2, "onewaySecs": 20, "bottedSizeCv": 0.08, "top1FlagPct": 3.5, "top1BlockPct": 8, "top10FlagPct": 20, "top10BlockPct": 35, "feesMinSol": 1.5, "feesRequiredProgressPct": 80, "holderRpcChecks": false },
     "funder": { "enabled": true, "minLaunches": 2, "deadShare": 0.8, "minBadCreators": 2, "hubCreators": 25, "freshHours": 48, "budgetMs": 4000 }
   },
   "observation": {
@@ -108,6 +109,9 @@
     "attentionEarly": { "enabled": true, "style": "attention-early", "minProgressPct": 8, "maxProgressPct": 30, "minBuyers": 25, "windowSecs": 60, "minBuySellRatio": 2, "tp1Pct": 100, "tp1SellPct": 50, "trailPct": 25, "stopPct": -30, "timeStopSecs": 300, "timeStopMinPct": 20, "sizeSol": 0.1, "maxHoldSeconds": 900, "maxOpen": 3 },
     "attentionEarlyClean": { "enabled": true, "style": "attention-early-clean", "maxCreatorPct": 5, "maxTopHolderPct": 8, "maxCreationSlotBuys": 3, "sizeSol": 0.1, "maxOpen": 3 },
     "quickScalp": { "enabled": true, "style": "quick-scalp", "maxProgressPct": 60, "minBuyers": 25, "windowSecs": 60, "minBuySellRatio": 1.5, "maxCreatorPct": 10, "tpPct": 25, "stopPct": -15, "timeStopSecs": 180, "timeStopMinPct": 5, "sizeSol": 0.1, "maxHoldSeconds": 600, "maxOpen": 2 },
+    "setuhDip": { "enabled": true, "style": "setuh-dip", "maxAgeMins": 40, "maxCreatorPct": 5, "maxInsidersPct": 20, "minTraders": 10, "botTradeCount": 25, "minMcapSol": 55, "minAthMult": 2, "minDipPct": 40, "maxDipPct": 50, "tp1Pct": 40, "tp1SellPct": 50, "trailPct": 15, "stopPct": -6.5, "sizeSol": 0.1, "maxHoldSeconds": 1800, "maxOpen": 3 },
+    "montyDipEntry": { "enabled": true, "style": "monty-dip-entry", "signalBuyers": 25, "signalWindowSecs": 60, "signalRatio": 2, "minPullbackPct": 10, "maxPullbackPct": 20, "windowSecs": 180, "verticalMult": 4, "tp1Pct": 100, "tp1SellPct": 50, "trailPct": 25, "stopPct": -30, "sizeSol": 0.1, "maxHoldSeconds": 900, "maxOpen": 3 },
+    "montyDipEntry3x": { "enabled": true, "style": "monty-dip-entry-3x", "signalBuyers": 25, "signalWindowSecs": 60, "signalRatio": 2, "minPullbackPct": 10, "maxPullbackPct": 20, "windowSecs": 180, "verticalMult": 4, "tp1Pct": 200, "tp1SellPct": 50, "trailPct": 25, "stopPct": -30, "sizeSol": 0.1, "maxHoldSeconds": 900, "maxOpen": 3 },
     "maxCostPctOfR": 20,
     "skipNearGraduation": { "enabled": false, "atProgressPct": 85 },
     "xBar": { "minSamples": 20, "sdMult": 1, "window": 200 },

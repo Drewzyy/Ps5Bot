@@ -75,6 +75,9 @@ export default function UpdateOverlay() {
       </div>
     );
   }
+  if (phase === "autodone") {
+    return <div className="toast" role="status" data-testid="auto-updated">{message}</div>;
+  }
   if (phase === "uptodate") {
     return <div className="toast" role="status">{message}</div>;
   }

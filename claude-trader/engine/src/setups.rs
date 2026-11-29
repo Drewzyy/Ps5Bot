@@ -7,7 +7,7 @@
 //! the streamer they were first filed under found no actual rules from him); the attention and scalp lanes are inspired by what
 //! traders said in public, none of whom published exact rules. Every threshold is our own untested starting guess.
 
-use crate::config::{AttentionClean, AttentionEarly, BosFvg, DipReclaim, ProofMomentum, QuickScalp, Strategies, SweepReclaim};
+use crate::config::{AttentionClean, AttentionEarly, BosFvg, DipReclaim, MontyDip, ProofMomentum, QuickScalp, SetuhDip, Strategies, SweepReclaim};
 use crate::curve::GRADUATION_REAL_SOL;
 use crate::position::Plan;
 use crate::pump::{Trade, SUPPLY_TOKENS};
@@ -471,6 +471,113 @@ pub fn quick_scalp(q: &QuickScalp, trades: &[Trade], c: &CoinInfo, now_ms: i64) 
     Ok(Setup { reason: format!("progress {prog:.0}%, {buyers} buyers in {} s, buys over sells {ratio:.2}, creator holds {held:.1}%", q.window_secs), plan: None })
 }
 
+
+// ------------------------------------------------------------------ setuh-dip (Setuh's stated method)
+
+/// Setuh, "How I Turned $50 into $500,000": community coins only, age, dev, insiders, real traders and market cap filters, then the
+/// 40-50% dip after an all-time high of at least 2x the launch price. Unknown X data is a skip, never a pass.
+pub fn setuh_dip(d: &SetuhDip, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    if age_secs(c, now_ms) > d.max_age_mins as f64 * 60.0 {
+        return reject(format!("older than {} minutes", d.max_age_mins));
+    }
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    match c.x_community {
+        None => return wait("X data unknown: skipped (unknown never passes)"),
+        Some(false) => return wait("no X community link"),
+        Some(true) => {}
+    }
+    match c.ca_confirmed {
+        None => return wait("X Monitor could not confirm the coin in the community bio or posts (unknown never passes)"),
+        Some(false) => return wait("the community bio and posts do not mention the coin"),
+        Some(true) => {}
+    }
+    let held = creator_pct(trades, c);
+    if held > d.max_creator_pct {
+        return reject(format!("the creator holds {held:.1}% (limit {}%)", d.max_creator_pct));
+    }
+    match c.insiders_pct {
+        None => return wait("insiders not measured (unknown never passes)"),
+        Some(p) if p > d.max_insiders_pct => return reject(format!("insiders hold {p:.0}% (limit {}%)", d.max_insiders_pct)),
+        Some(_) => {}
+    }
+    let mut counts: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    for t in trades.iter().filter(|t| t.user != c.creator) {
+        *counts.entry(t.user.as_str()).or_default() += 1;
+    }
+    let real = counts.values().filter(|n| **n < d.bot_trade_count).count() as u32;
+    if real < d.min_traders {
+        return wait(format!("{real} real traders (needs {})", d.min_traders));
+    }
+    let mcap = last.mcap_sol();
+    if mcap < d.min_mcap_sol {
+        return wait(format!("market cap {mcap:.0} SOL (needs {})", d.min_mcap_sol));
+    }
+    let ath = trades.iter().map(|t| t.price()).fold(0.0, f64::max);
+    let mult = if c.launch_price > 0.0 { ath / c.launch_price } else { 0.0 };
+    if mult < d.min_ath_mult {
+        return wait(format!("all-time high only {mult:.1}x the launch price (needs {}x)", d.min_ath_mult));
+    }
+    let dip = (1.0 - last.price() / ath) * 100.0;
+    if dip > d.max_dip_pct {
+        return reject(format!("dipped {dip:.0}% from the all-time high (limit {}%)", d.max_dip_pct));
+    }
+    if dip < d.min_dip_pct {
+        return wait(format!("dip {dip:.0}% (needs {} to {}%)", d.min_dip_pct, d.max_dip_pct));
+    }
+    Ok(Setup { reason: format!("community coin, {real} real traders, all-time high {mult:.1}x, now {dip:.0}% under it"), plan: None })
+}
+
+// ------------------------------------------------------------------ monty-dip-entry (and the 3x arm)
+
+/// Buy the pullback, not the spike (Monty; the same idea from Insentos and TJR): after a momentum signal (distinct buyers and a buy to
+/// sell ratio in a window), wait for a pullback of `minPullbackPct` to `maxPullbackPct` from the top within `windowSecs`. A move of
+/// `verticalMult` times in one go with no pullback is skipped.
+pub fn monty_dip(m: &MontyDip, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let Some(last) = latest(trades) else { return wait("no trades") };
+    if creator_sold(trades, c.creator) {
+        return reject("the creator has sold");
+    }
+    if progress_pct(last.real_sol) >= 90.0 {
+        return reject("already at the graduation line");
+    }
+    // when did the signal first hold? Look back over the window plus the signal window, in 5 s steps.
+    let span = (m.window_secs + m.signal_window_secs) as i64 * 1000;
+    let mut sig: Option<i64> = None;
+    let mut at = (now_ms - span).max(c.t0 + m.signal_window_secs as i64 * 1000);
+    while at <= now_ms {
+        let b = buyers_between(trades, c.creator, at - m.signal_window_secs as i64 * 1000, at);
+        if b >= m.signal_buyers {
+            let (r, _, _) = count_ratio(trades, at, m.signal_window_secs);
+            if r >= m.signal_ratio {
+                sig = Some(at);
+                break;
+            }
+        }
+        at += 5000;
+    }
+    let Some(sig) = sig else { return wait("no momentum signal yet") };
+    let before = trades.iter().filter(|t| t.recv_ms <= sig - m.signal_window_secs as i64 * 1000 && t.price() > 0.0).max_by_key(|t| t.recv_ms).map(|t| t.price()).or_else(|| trades.iter().filter(|t| t.price() > 0.0).min_by_key(|t| t.recv_ms).map(|t| t.price())).unwrap_or(0.0);
+    let peak = trades.iter().filter(|t| t.recv_ms >= sig - m.signal_window_secs as i64 * 1000 && t.price() > 0.0).map(|t| t.price()).fold(0.0, f64::max);
+    if peak <= 0.0 {
+        return wait("no price");
+    }
+    let pull = (1.0 - last.price() / peak) * 100.0;
+    let vertical = before > 0.0 && peak / before >= m.vertical_mult;
+    if now_ms - sig > m.window_secs as i64 * 1000 && pull < m.min_pullback_pct {
+        return reject(if vertical { "a vertical move with no pullback (skipped)".to_string() } else { format!("no {}% pullback within {} s of the signal", m.min_pullback_pct, m.window_secs) });
+    }
+    if pull < m.min_pullback_pct {
+        return wait(format!("pullback {pull:.0}% (waiting for {} to {}%)", m.min_pullback_pct, m.max_pullback_pct));
+    }
+    if pull > m.max_pullback_pct {
+        return wait(format!("pulled back {pull:.0}%, more than {}% (not a dip to buy)", m.max_pullback_pct));
+    }
+    Ok(Setup { reason: format!("momentum signal, then a {pull:.0}% pullback from the top within {} s", (now_ms - sig) / 1000), plan: None })
+}
+
 // ------------------------------------------------------------------ entry points
 
 /// The rule's answer for one of the added lanes, or None when `style` is not one of them.
@@ -489,6 +596,12 @@ pub fn setup_for(style: &str, st: &Strategies, trades: &[Trade], c: &CoinInfo, n
         attention_clean(&st.attention_early, &st.attention_early_clean, trades, c, now_ms)
     } else if style == st.quick_scalp.style {
         quick_scalp(&st.quick_scalp, trades, c, now_ms)
+    } else if style == st.setuh_dip.style {
+        setuh_dip(&st.setuh_dip, trades, c, now_ms)
+    } else if style == st.monty_dip_entry.style {
+        monty_dip(&st.monty_dip_entry, trades, c, now_ms)
+    } else if style == st.monty_dip_entry_3x.style {
+        monty_dip(&st.monty_dip_entry_3x, trades, c, now_ms)
     } else {
         return None;
     })
@@ -864,5 +977,83 @@ mod tests {
         assert_eq!(st.fixed_size_for("momentum"), None);
         assert!(st.uses_cost_rule("sweep-reclaim") && !st.uses_cost_rule("quick-scalp"));
         assert!(!st.near_graduation_applies("grad-confirm", "deep-sprint") && !st.near_graduation_applies("deep-sprint", "deep-sprint") && st.near_graduation_applies("momentum", "deep-sprint"));
+    }
+
+    // ---------------------------------------------------------------- setuh-dip and monty-dip-entry
+
+    fn community_market(ath_mult: f64, last_mult: f64, traders: usize) -> Vec<Trade> {
+        let mut v: Vec<Trade> = (0..traders).map(|i| tr(&format!("t{i:02}"), true, 10.0 + i as f64 * 8.0, 1.0 + (ath_mult - 1.0) * (i as f64 + 1.0) / traders as f64, 0.6, 20.0)).collect();
+        v.push(tr("seller", false, 200.0, last_mult, 0.3, 18.0));
+        v
+    }
+
+    fn setuh_info<'a>() -> CoinInfo<'a> {
+        CoinInfo { x_community: Some(true), ca_confirmed: Some(true), insiders_pct: Some(10.0), ..info() }
+    }
+
+    #[test]
+    fn setuh_dip_enters_on_the_40_to_50_percent_dip_after_a_2x_high_for_a_confirmed_community_coin() {
+        let d = SetuhDip::default();
+        let o = setuh_dip(&d, &community_market(3.5, 2.0, 12), &setuh_info(), at(210.0));
+        assert!(enters(&o), "{}", why(&o));
+        assert!(o.unwrap().plan.is_none());
+        // unknown X data is a skip; a coin with no community link waits; the bio not tying the coin to it waits
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.0, 12), &CoinInfo { x_community: None, ..setuh_info() }, at(210.0))).contains("unknown never passes"));
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.0, 12), &CoinInfo { x_community: Some(false), ..setuh_info() }, at(210.0))).contains("no X community"));
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.0, 12), &CoinInfo { ca_confirmed: Some(false), ..setuh_info() }, at(210.0))).contains("do not mention"));
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.0, 12), &CoinInfo { ca_confirmed: None, ..setuh_info() }, at(210.0))).contains("unknown never passes"));
+        // filters: age, dev, insiders, traders, market cap
+        assert!(matches!(setuh_dip(&d, &community_market(3.5, 2.0, 12), &setuh_info(), at(41.0 * 60.0)), Err(Verdict::Reject(_))));
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.0, 12), &CoinInfo { creator_initial_tokens: 0.06 * SUPPLY_TOKENS, ..setuh_info() }, at(210.0))).contains("creator holds"));
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.0, 12), &CoinInfo { insiders_pct: Some(25.0), ..setuh_info() }, at(210.0))).contains("insiders hold"));
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.0, 12), &CoinInfo { insiders_pct: None, ..setuh_info() }, at(210.0))).contains("not measured"));
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.0, 9), &setuh_info(), at(210.0))).contains("real traders"));
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 1.7, 12), &setuh_info(), at(210.0))).contains("market cap"));
+        // a wallet that trades 30 times is a bot and does not count
+        let mut bots = community_market(3.5, 2.0, 10);
+        bots.extend((0..30).map(|k| tr("bot", true, 20.0 + k as f64, 1.2, 0.01, 20.0)));
+        assert!(why(&setuh_dip(&d, &bots, &setuh_info(), at(210.0))).contains("real traders"), "{}", why(&setuh_dip(&d, &bots, &setuh_info(), at(210.0))));
+        // the dip: too small waits, too deep is rejected, a high under 2x waits
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.5, 12), &setuh_info(), at(210.0))).contains("dip"));
+        assert!(matches!(setuh_dip(&d, &community_market(7.0, 3.4, 12), &setuh_info(), at(210.0)), Err(Verdict::Reject(_))));
+        assert!(why(&setuh_dip(&d, &community_market(3.5, 2.0, 12), &CoinInfo { launch_price: 6.0e-8, ..setuh_info() }, at(210.0))).contains("all-time high"));
+    }
+
+    /// 30 buyers in about a minute (peak 1.58x), then a pullback trade to `back` times the launch price.
+    fn monty_market(back: f64, start: f64) -> Vec<Trade> {
+        let mut v = vec![tr("first", true, 1.0, start, 0.3, 5.0)];
+        v.extend((0..30).map(|i| tr(&format!("u{i:02}"), true, 65.0 + i as f64 * 2.0, 1.0 + 0.02 * i as f64, 0.3, 10.0)));
+        v.push(tr("pb", true, 140.0, back, 0.3, 10.0));
+        v
+    }
+
+    #[test]
+    fn monty_dip_waits_for_a_10_to_20_percent_pullback_after_the_signal_and_does_not_buy_the_spike() {
+        let m = MontyDip::default();
+        let o = monty_dip(&m, &monty_market(1.58 * 0.85, 1.0), &info(), at(145.0));
+        assert!(enters(&o), "{}", why(&o));
+        assert!(why(&monty_dip(&m, &monty_market(1.58, 1.0), &info(), at(145.0))).contains("pullback"), "the spike itself is not bought");
+        assert!(why(&monty_dip(&m, &monty_market(1.58 * 0.95, 1.0), &info(), at(145.0))).contains("waiting for"));
+        assert!(why(&monty_dip(&m, &monty_market(1.58 * 0.7, 1.0), &info(), at(145.0))).contains("more than"));
+        // no pullback within 3 minutes of the signal: rejected
+        assert!(matches!(monty_dip(&m, &monty_market(1.58, 1.0), &info(), at(115.0 + 200.0)), Err(Verdict::Reject(w)) if w.contains("pullback")));
+        // 5k to 20k in one move with no pullback: skipped as a vertical move
+        assert!(matches!(monty_dip(&m, &monty_market(1.58, 0.3), &info(), at(115.0 + 200.0)), Err(Verdict::Reject(w)) if w.contains("vertical")));
+        // no signal: too few buyers
+        assert!(why(&monty_dip(&m, &monty_market(1.3, 1.0)[..12], &info(), at(145.0))).contains("no momentum signal"));
+    }
+
+    #[test]
+    fn the_monty_arms_differ_only_in_where_initials_come_out() {
+        let base = crate::config::Config::from_json(include_str!("../../config.json")).unwrap();
+        let st = &base.strategies;
+        let a = st.lane_config("monty-dip-entry", &base).unwrap().exits;
+        let b = st.lane_config("monty-dip-entry-3x", &base).unwrap().exits;
+        assert_eq!((a.tranches[0].at_pct, a.tranches[0].sell_pct, a.trailing_stop_pct, a.hard_stop_pct), (100.0, 50.0, 25.0, -30.0));
+        assert_eq!((b.tranches[0].at_pct, b.trailing_stop_pct, b.hard_stop_pct), (200.0, 25.0, -30.0));
+        let s = st.lane_config("setuh-dip", &base).unwrap().exits;
+        assert_eq!((s.tranches[0].at_pct, s.tranches[0].sell_pct, s.trailing_stop_pct, s.hard_stop_pct), (40.0, 50.0, 15.0, -6.5));
+        assert_eq!(st.max_open_for("setuh-dip"), 3);
+        assert!(setup_for("monty-dip-entry-3x", st, &[], &info(), at(10.0)).is_some() && setup_for("setuh-dip", st, &[], &info(), at(10.0)).is_some());
     }
 }

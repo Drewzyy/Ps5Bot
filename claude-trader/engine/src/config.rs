@@ -439,6 +439,83 @@ impl Default for QuickScalp {
     }
 }
 
+
+/// Setuh's "community dip" method ("How I Turned $50 into $500,000", Setuh). His stated rules, a sourced claim and not a verified result:
+/// only community coins, age under 40 minutes, dev under 5%, insiders under 20%, at least 10 real traders, market cap at least $8k,
+/// then buy the 40-50% dip after an all-time high of 2x or more; sell half at +40%, trail 15%, leave at once when the price is under the
+/// entry by more than the fees plus 2%.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SetuhDip {
+    pub enabled: bool,
+    pub style: String,
+    pub max_age_mins: u32,
+    pub max_creator_pct: f64,
+    pub max_insiders_pct: f64,
+    pub min_traders: u32,
+    /// A wallet with this many trades or more on the coin is treated as a bot and not counted as a trader.
+    pub bot_trade_count: u32,
+    /// $8k at the configured SOL price of about $150 is about 53 SOL; 55 SOL is used so the line does not move with the SOL price.
+    pub min_mcap_sol: f64,
+    pub min_ath_mult: f64,
+    pub min_dip_pct: f64,
+    pub max_dip_pct: f64,
+    pub tp1_pct: f64,
+    pub tp1_sell_pct: f64,
+    pub trail_pct: f64,
+    /// Fees (about 4.5% round trip) plus 2%: leave at once under this.
+    pub stop_pct: f64,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for SetuhDip {
+    fn default() -> Self {
+        SetuhDip { enabled: true, style: "setuh-dip".into(), max_age_mins: 40, max_creator_pct: 5.0, max_insiders_pct: 20.0, min_traders: 10, bot_trade_count: 25, min_mcap_sol: 55.0, min_ath_mult: 2.0, min_dip_pct: 40.0, max_dip_pct: 50.0, tp1_pct: 40.0, tp1_sell_pct: 50.0, trail_pct: 15.0, stop_pct: -6.5, size_sol: 0.1, max_hold_seconds: 1800, max_open: 3 }
+    }
+}
+
+/// Monty's "buy the pullback, not the spike" ("Full Memecoin Trading Course", Monty; the same idea from Insentos and TJR). After a
+/// momentum or attention signal, wait for a 10-20% pullback within 3 minutes and buy that. Two arms: initials out at +100% (TJR and
+/// Insentos: cover initials at 2x) and at +200% (Monty: initials at 3 to 5x).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct MontyDip {
+    pub enabled: bool,
+    pub style: String,
+    /// The signal: this many distinct buyers within `signalWindowSecs`, with buys over sells at least `signalRatio`.
+    pub signal_buyers: u32,
+    pub signal_window_secs: u32,
+    pub signal_ratio: f64,
+    pub min_pullback_pct: f64,
+    pub max_pullback_pct: f64,
+    /// The pullback must come within this many seconds of the signal.
+    pub window_secs: u32,
+    /// A move of this many times in one go (5k to 20k is 4x) with no pullback is skipped.
+    pub vertical_mult: f64,
+    pub tp1_pct: f64,
+    pub tp1_sell_pct: f64,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for MontyDip {
+    fn default() -> Self {
+        MontyDip { enabled: true, style: "monty-dip-entry".into(), signal_buyers: 25, signal_window_secs: 60, signal_ratio: 2.0, min_pullback_pct: 10.0, max_pullback_pct: 20.0, window_secs: 180, vertical_mult: 4.0, tp1_pct: 100.0, tp1_sell_pct: 50.0, trail_pct: 25.0, stop_pct: -30.0, size_sol: 0.1, max_hold_seconds: 900, max_open: 3 }
+    }
+}
+
+impl MontyDip {
+    /// The arm that takes its initials at +200%.
+    pub fn arm_3x() -> MontyDip {
+        MontyDip { style: "monty-dip-entry-3x".into(), tp1_pct: 200.0, ..MontyDip::default() }
+    }
+}
+
 /// Experiment: do not enter momentum-type lanes on a coin that is already this far along the curve (not graduation confirm, which sells
 /// at 90% by design, and not the deep sprint). Off by default. Every skip is logged.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -532,6 +609,9 @@ pub struct Strategies {
     pub attention_early: AttentionEarly,
     pub attention_early_clean: AttentionClean,
     pub quick_scalp: QuickScalp,
+    pub setuh_dip: SetuhDip,
+    pub monty_dip_entry: MontyDip,
+    pub monty_dip_entry_3x: MontyDip,
     /// The four adapted lanes (sweep-reclaim, bos-fvg, proof-momentum, dip-reclaim) reject a setup whose round-trip cost is more than
     /// this share of R (the distance to the stop). 0 turns the rule off.
     pub max_cost_pct_of_r: f64,
@@ -546,7 +626,7 @@ pub struct Strategies {
 
 impl Default for Strategies {
     fn default() -> Self {
-        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), lab: LabCfg::default() }
+        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), setuh_dip: SetuhDip::default(), monty_dip_entry: MontyDip::default(), monty_dip_entry_3x: MontyDip::arm_3x(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), lab: LabCfg::default() }
     }
 }
 
@@ -581,6 +661,9 @@ impl Strategies {
             x(&a.style, a.enabled, a.max_hold_seconds, a.max_open, a.size_sol),
             x(&ac.style, ac.enabled, a.max_hold_seconds, ac.max_open, ac.size_sol),
             x(&self.quick_scalp.style, self.quick_scalp.enabled, self.quick_scalp.max_hold_seconds, self.quick_scalp.max_open, self.quick_scalp.size_sol),
+            x(&self.setuh_dip.style, self.setuh_dip.enabled, self.setuh_dip.max_hold_seconds, self.setuh_dip.max_open, self.setuh_dip.size_sol),
+            x(&self.monty_dip_entry.style, self.monty_dip_entry.enabled, self.monty_dip_entry.max_hold_seconds, self.monty_dip_entry.max_open, self.monty_dip_entry.size_sol),
+            x(&self.monty_dip_entry_3x.style, self.monty_dip_entry_3x.enabled, self.monty_dip_entry_3x.max_hold_seconds, self.monty_dip_entry_3x.max_open, self.monty_dip_entry_3x.size_sol),
         ]
     }
 
@@ -700,6 +783,12 @@ impl Strategies {
         } else if style == self.attention_early.style || style == self.attention_early_clean.style {
             let p = &self.attention_early;
             percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, p.time_stop_secs, p.time_stop_min_pct);
+        } else if style == self.setuh_dip.style {
+            let p = &self.setuh_dip;
+            percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, 1_000_000, 0.0);
+        } else if style == self.monty_dip_entry.style || style == self.monty_dip_entry_3x.style {
+            let p = if style == self.monty_dip_entry.style { &self.monty_dip_entry } else { &self.monty_dip_entry_3x };
+            percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, 1_000_000, 0.0);
         } else if style == self.quick_scalp.style {
             let p = &self.quick_scalp;
             percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp_pct, 100.0, 100.0, p.time_stop_secs, p.time_stop_min_pct);
@@ -736,6 +825,15 @@ impl Strategies {
         for (name, min_p, max_p, stop, trail, size, open) in [("proofMomentum", pm.min_progress_pct, pm.max_progress_pct, pm.stop_pct, pm.trail_pct, pm.size_sol, pm.max_open), ("dipReclaim", dr.min_peak_progress_pct, 100.0, dr.stop_pct, dr.trail_pct, dr.size_sol, dr.max_open), ("attentionEarly", ae.min_progress_pct, ae.max_progress_pct, ae.stop_pct, ae.trail_pct, ae.size_sol, ae.max_open), ("quickScalp", 0.0, aq.max_progress_pct, aq.stop_pct, 50.0, aq.size_sol, aq.max_open)] {
             if min_p >= max_p || stop >= 0.0 || trail <= 0.0 || trail > 100.0 || size <= 0.0 || open == 0 {
                 return Err(format!("strategies.{name}: the progress range must be ascending, a negative stop, a trail between 0 and 100, a positive size and at least 1 position"));
+            }
+        }
+        let (sd, md) = (&self.setuh_dip, &self.monty_dip_entry);
+        if sd.min_dip_pct <= 0.0 || sd.max_dip_pct <= sd.min_dip_pct || sd.stop_pct >= 0.0 || sd.trail_pct <= 0.0 || sd.trail_pct >= 100.0 || sd.size_sol <= 0.0 || sd.max_open == 0 || sd.min_ath_mult <= 1.0 {
+            return Err("strategies.setuhDip: the dip range must be ascending and above 0, a negative stop, a trail between 0 and 100, an all-time high above 1x".into());
+        }
+        for m in [md, &self.monty_dip_entry_3x] {
+            if m.min_pullback_pct <= 0.0 || m.max_pullback_pct <= m.min_pullback_pct || m.stop_pct >= 0.0 || m.trail_pct <= 0.0 || m.trail_pct >= 100.0 || m.size_sol <= 0.0 || m.max_open == 0 || m.window_secs == 0 {
+                return Err("strategies.montyDipEntry: the pullback range must be ascending and above 0, a negative stop, a trail between 0 and 100".into());
             }
         }
         if dr.min_pullback_pct <= 0.0 || dr.max_pullback_pct <= dr.min_pullback_pct || self.attention_early_clean.size_sol <= 0.0 || self.attention_early_clean.max_open == 0 {
@@ -936,6 +1034,52 @@ pub struct Filters {
     /// Creator funder-chain reputation (SPEC 7c).
     #[serde(default)]
     pub funder: FunderCfg,
+    /// Graded Scam Shield signals from traders' public rules (volume against market cap, holder similarity, funding clusters, one-way launch candle, botted chart, concentration, fees paid).
+    #[serde(default)]
+    pub signals: SignalCfg,
+}
+
+/// Thresholds of the graded signals (`signals.rs`). Every one is a trader's stated rule from a video transcript (credited in the Settings
+/// text), not a verified result. Each signal is logged on every coin; only the ones marked block can stop a buy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SignalCfg {
+    pub enabled: bool,
+    /// Spyzer: a coin under `volumeMaxAgeMins` minutes old is blocked when its cumulative volume is under this many times its market cap.
+    pub volume_min_ratio: f64,
+    pub volume_max_age_mins: u32,
+    /// Whether the volume rule may block. Off by default: market cap on a curve is virtual (about 30 SOL at launch), so a coin in its first minutes almost always has less than half of it traded, and blocking would stop nearly every coin. The ratio is logged on every coin either way, so the Lab and the learning loop can count what it would have blocked.
+    pub block_volume: bool,
+    /// Setuh: among the top holders (not the curve), wallet SOL balances this alike (coefficient of variation under this) are flagged.
+    pub similarity_cv: f64,
+    pub similarity_top: u32,
+    /// ...and blocked when at least this many of them match.
+    pub similarity_block_of: u32,
+    /// Setuh: top holders first funded within this many minutes of each other are a cluster; blocked when at least `fundingBlockOf` of the top 5.
+    pub funding_window_mins: u32,
+    pub funding_block_of: u32,
+    /// Setuh: price at least this many times its launch price within `onewaySecs` with zero sells is a one-way launch candle (a bundle).
+    pub oneway_mult: f64,
+    pub oneway_secs: u32,
+    /// Spyzer: botted chart. Trade sizes with a coefficient of variation under this are near-identical.
+    pub botted_size_cv: f64,
+    /// Spyzer: the biggest holder that is not the curve: flag above `top1FlagPct`, block above `top1BlockPct`; the top 10 together likewise.
+    pub top1_flag_pct: f64,
+    pub top1_block_pct: f64,
+    pub top10_flag_pct: f64,
+    pub top10_block_pct: f64,
+    /// TJR and Insentos (the Axiom "global fees paid" filter): estimated fees paid by all traders (trade volume times the fee rate) of at
+    /// least this many SOL, required for a coin at or above `feesRequiredProgressPct` of the curve.
+    pub fees_min_sol: f64,
+    pub fees_required_progress_pct: f64,
+    /// The holder balance and funding checks need extra node calls per holder (about 2 per holder). Off until you turn them on.
+    pub holder_rpc_checks: bool,
+}
+
+impl Default for SignalCfg {
+    fn default() -> Self {
+        SignalCfg { enabled: true, volume_min_ratio: 0.5, volume_max_age_mins: 60, block_volume: false, similarity_cv: 0.15, similarity_top: 5, similarity_block_of: 4, funding_window_mins: 60, funding_block_of: 4, oneway_mult: 2.0, oneway_secs: 20, botted_size_cv: 0.08, top1_flag_pct: 3.5, top1_block_pct: 8.0, top10_flag_pct: 20.0, top10_block_pct: 35.0, fees_min_sol: 1.5, fees_required_progress_pct: 80.0, holder_rpc_checks: false }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

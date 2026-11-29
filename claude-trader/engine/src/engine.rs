@@ -382,6 +382,12 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 lab2.start(p, now_ms())
             }
             "lab-cancel" => lab2.cancel(),
+            // the app tells the feed about something it did by itself (e.g. "Updated to v0.2.0 by itself")
+            c if c.starts_with("activity-note:") => {
+                let text: String = c["activity-note:".len()..].chars().take(200).collect();
+                hub2.emit(EngineEvent::Activity { ts: now_ms(), agent: AgentId::Executor, text: text.clone(), mint: None, source_url: None });
+                text
+            }
             c if c.starts_with("lab-compare:") => {
                 #[derive(serde::Deserialize, Default)]
                 #[serde(default)]
@@ -849,6 +855,12 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
     // really blocks. It blocks the buy only above the limits in `filters.graded`.
     let (_launch_exp, grade_res) = ctx.shield.launch_grade(&t.trader_public_key, &trades, &facts, ctx.trader.current_curve(&t.mint));
     ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "launch-grade".into(), outcome: if grade_res.blocks() { "block" } else { "pass" }.into(), reason: if grade_res.blocks() { grade_res.code.clone() } else { String::new() }, detail: grade_res.detail.clone(), verdict: String::new() });
+    // Graded signals from traders' stated rules (SPEC 7d): measured and logged for EVERY coin; only the ones marked block can stop a buy.
+    let sigs = coin_signals(&ctx, &t, &trades, &facts, t0, now);
+    let sig_block = crate::signals::first_block(&sigs);
+    if !sigs.is_empty() {
+        ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "signals".into(), outcome: if sig_block.is_some() { "block" } else { "pass" }.into(), reason: sig_block.as_ref().map(|b| b.0.clone()).unwrap_or_default(), detail: crate::signals::detail_json(&sigs), verdict: String::new() });
+    }
     // how the coin ended the watch: the funder-chain reputation learns from it (SPEC 7c). Only when the feed is really delivering
     // trades, so a dead feed cannot mark every coin dead.
     if obs.mcap_sol > 0.0 || ctx.trader.feed.stats.trades_within(now, 120_000) > 0 {
@@ -863,6 +875,14 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
     let mut shadow_picked = shadow_sc.as_ref().map(|s| s.picked).unwrap_or(false);
     if (picked || dip_eligible || shadow_picked) && ctx.mon.no_buys() {
         gates.push("feed down: no buys".into());
+        picked = false;
+        dip_eligible = false;
+        shadow_picked = false;
+    }
+    if let Some((code, text)) = &sig_block {
+        if picked || dip_eligible || shadow_picked {
+            gates.push(format!("Scam Shield signal: {code} ({text})"));
+        }
         picked = false;
         dip_eligible = false;
         shadow_picked = false;
@@ -1220,9 +1240,13 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
     let has_telegram = facts0.as_ref().map(|f| !f.links.telegram.is_empty()).unwrap_or(false);
     // X community score and the running bar for the attention lanes (unknown stays None and never passes)
     let (mut x_score, mut x_bar) = (None, None);
-    if styles.iter().any(|s| (*s == st.attention_early.style || *s == st.attention_early_clean.style) && ctx.trader.lane_enabled(s)) {
+    let (mut x_community, mut ca_confirmed) = (None, None);
+    if styles.iter().any(|s| (*s == st.attention_early.style || *s == st.attention_early_clean.style || *s == st.setuh_dip.style) && ctx.trader.lane_enabled(s)) {
         let xe = ctx.xmon.evaluate(&t.mint, now);
         if xe.status == crate::xmon::score::XStatus::Ready {
+            // Setuh's "community coin": the coin links an X community and the X Monitor ties the bio or recent posts to the coin
+            x_community = Some(xe.kind == "community");
+            ca_confirmed = Some(!xe.flags.iter().any(|f| f.contains("do not mention the coin")));
             x_score = Some(xe.score);
             let mut g = ctx.x_scores.lock().unwrap();
             let v: Vec<f64> = g.iter().copied().collect();
@@ -1242,7 +1266,8 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         }
         Some(f.holders.iter().filter(|h| !f.excluded.contains(&h.owner)).map(|h| h.pct).fold(0.0, f64::max))
     });
-    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref(), creator_initial_tokens: t.initial_buy, x_score, x_bar, top_holder_pct };
+    let insiders_pct = facts0.as_ref().and_then(|f| if f.holders.is_empty() { None } else { Some(f.holders.iter().filter(|h| h.insider).map(|h| h.pct).sum::<f64>()) });
+    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref(), creator_initial_tokens: t.initial_buy, x_score, x_bar, top_holder_pct, x_community, ca_confirmed, insiders_pct };
     let mut veto: Option<Result<f64, String>> = None; // computed once a tick, only when a lane wants in
     for style in &styles {
         if c.done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() {
@@ -1402,6 +1427,35 @@ fn lane_decision(ctx: &Ctx, t: &FeedMsg, style: &str, outcome: &str, reason: &st
     ctx.db.insert_decision(&DecisionRow { ts: now_ms(), mint: t.mint.clone(), symbol: t.symbol.clone(), stage: format!("lane:{style}"), outcome: outcome.into(), reason: reason.into(), detail: detail.into(), verdict: String::new() });
 }
 
+/// The graded signals (SPEC 7d) for one coin from what we already hold: trades, holders, the curve. The holder balance and funding
+/// checks stay "not measured" unless `filters.signals.holderRpcChecks` is on and the extra node calls were made.
+fn coin_signals(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &ChainFacts, t0: i64, now: i64) -> Vec<crate::signals::Signal> {
+    let cfg = &ctx.cfg.filters.signals;
+    if !cfg.enabled {
+        return vec![];
+    }
+    let last = trades.iter().max_by_key(|x| (x.slot, x.recv_ms));
+    let launch_price = if t.v_tokens_in_bonding_curve > 0.0 { t.v_sol_in_bonding_curve / t.v_tokens_in_bonding_curve } else { 0.0 };
+    let mut holder_pcts: Vec<f64> = facts.holders.iter().filter(|h| !facts.excluded.contains(&h.owner)).map(|h| h.pct).collect();
+    holder_pcts.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let clean = facts.core.iter().all(|r| !r.blocks()) && holder_pcts.first().map(|p| *p <= ctx.cfg.filters.max_single_holder_pct).unwrap_or(false);
+    let input = crate::signals::SignalInput {
+        trades,
+        t0,
+        now_ms: now,
+        mcap_sol: last.map(|l| l.mcap_sol()).unwrap_or(0.0),
+        progress_pct: last.map(|l| l.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0).unwrap_or(0.0),
+        launch_price,
+        holder_pcts,
+        holder_sol: None,
+        holder_tokens: None,
+        holder_funded_ms: None,
+        funder_and_holders_clean: clean,
+        fee_pct_per_side: ctx.cfg.fees.model_pump_fun_pct_per_side,
+    };
+    crate::signals::evaluate(cfg, &input)
+}
+
 /// What every strategy lane must pass before a buy, the same as the other lanes: Scam Shield's graded launch-slot check, pre-buy rules,
 /// the RugCheck verdict (or the half-size on-chain fallback), and X Monitor. Ok(size factor) or Err(plain reason).
 async fn shared_veto(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &mut ChainFacts) -> Result<f64, String> {
@@ -1413,6 +1467,12 @@ async fn shared_veto(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &mut Chain
     let d = decide(ctx.shield.pre_buy_lane(trades, facts).into_iter().collect());
     if let Some(b) = &d.block {
         return Err(format!("Scam Shield pre-buy: {}", b.code));
+    }
+    // the graded signals again, on the coin as it is now (a lane may enter minutes after the watch ended)
+    let t0 = trades.iter().map(|x| x.recv_ms).min().unwrap_or_else(now_ms);
+    let sigs = coin_signals(ctx, t, trades, facts, t0, now_ms());
+    if let Some((code, text)) = crate::signals::first_block(&sigs) {
+        return Err(format!("Scam Shield signal {code}: {text}"));
     }
     let (gate, recs) = ctx.shield.rug_gate(t, facts).await;
     for (stage, dd) in &recs {
@@ -1520,7 +1580,13 @@ mod tests {
     use crate::shield::rules::Holder;
 
     fn test_ctx(answers: Vec<Result<Option<serde_json::Value>, String>>, require_rugcheck: bool) -> Arc<Ctx> {
+        test_ctx_signals(answers, require_rugcheck, false)
+    }
+
+    /// `signals_on`: the graded signals (SPEC 7d) are switched on; the scripted markets of the older tests are one-way launches, so they run with them off.
+    fn test_ctx_signals(answers: Vec<Result<Option<serde_json::Value>, String>>, require_rugcheck: bool, signals_on: bool) -> Arc<Ctx> {
         let mut cfg = Config::from_json(include_str!("../../config.json")).unwrap();
+        cfg.filters.signals.enabled = signals_on;
         cfg.filters.require_rugcheck = require_rugcheck;
         cfg.paper_fill.buy_fail_pct = 0.0;
         cfg.paper_fill.sell_fail_pct = 0.0;
@@ -2137,6 +2203,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blocking_graded_signal_stops_a_lane_that_wanted_in_and_the_rule_is_named() {
+        let ctx = test_ctx_signals(good_report(), false, true);
+        let t = create();
+        let t0 = seed_market(&ctx, &t, 30, |s| {
+            for i in 0..10 {
+                s.trade(1.0 + i as f64 * 1.8, &format!("a{i:02}"), true, 1.5); // over 2x in 17 s with no sells
+            }
+        });
+        let _ = t0;
+        // the same scripted market that the lanes enter with the signals off: a one-way launch (no sells, over 2x in 20 s) is a bundle
+        let trades = ctx.trader.feed.store.snapshot(&t.mint);
+        let sigs = coin_signals(&ctx, &t, &trades, &ChainFacts::default(), t0, now_ms());
+        let names: Vec<&str> = sigs.iter().map(|s| s.name).collect();
+        assert_eq!(names.len(), 7, "every signal is measured on every coin: {names:?}");
+        let one_way = sigs.iter().find(|s| s.name == "one_way_launch").unwrap();
+        assert!(one_way.flag && one_way.block, "{one_way:?}");
+        assert!(crate::signals::first_block(&sigs).unwrap().0 == "SIGNAL_ONE_WAY_LAUNCH");
+        // switched off, nothing is measured
+        let off = test_ctx_signals(good_report(), false, false);
+        assert!(coin_signals(&off, &t, &trades, &ChainFacts::default(), t0, now_ms()).is_empty());
+    }
+
+    #[tokio::test]
     async fn breakout_and_second_wave_enter_through_the_live_watcher() {
         let ctx = test_ctx(good_report(), false);
         let t = create();
@@ -2286,7 +2375,7 @@ mod tests {
         let db = Arc::new(Db::open(":memory:").unwrap());
         let t = Trader::new(cfg.clone(), db, Hub::new(), TradeFeed::offline(), None, 150.0, std::env::temp_dir(), true);
         assert_eq!(t.exec.name(), "paper");
-        for l in ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp"] {
+        for l in ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp", "setuh-dip", "monty-dip-entry", "monty-dip-entry-3x"] {
             assert!(t.lane(l).is_some(), "{l}");
         }
         // the new lanes never reach a live path: no `live` module exists, and the files the lanes live in hold none of the gate's patterns

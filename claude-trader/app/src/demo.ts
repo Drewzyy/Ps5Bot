@@ -231,12 +231,27 @@ export function demoEvents(): EngineEvent[] {
     { lane: "early-crowd", name: "Early crowd (DEMO)", b: bd(52, 18, -0.41, -14.2, -0.9, 0.62, 0.55, "losing", "Losing"), s: bd(50, 16, -0.52, -15.9, -2.0, 0.55, 0.61, "losing", "Losing") },
     { lane: "breakout", name: "Breakout (DEMO)", b: bd(63, 27, 0.051, -3.4, 4.9, 1.04, 0.29, "unclear", "Unclear (CI includes 0)"), s: bd(61, 24, -0.12, -5.1, 2.8, 0.9, 0.35, "unclear", "Unclear (CI includes 0)") },
     { lane: "second-wave", name: "Second wave (DEMO)", b: bd(22, 9, -0.07, null, null, 0.88, 0.14, "not-enough", NE), s: bd(21, 8, -0.11, null, null, 0.8, 0.16, "not-enough", NE) },
+    { lane: "sweep-reclaim", name: "Sweep and reclaim (DEMO)", b: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE), s: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE) },
+    { lane: "bos-fvg", name: "Break and gap (DEMO)", b: bd(3, 1, -0.02, null, null, 0.7, 0.03, "not-enough", NE), s: bd(3, 1, -0.03, null, null, 0.6, 0.03, "not-enough", NE) },
+    { lane: "proof-momentum", name: "Momentum after proof (DEMO)", b: bd(9, 4, 0.02, null, null, 1.1, 0.06, "not-enough", NE), s: bd(9, 3, -0.01, null, null, 0.95, 0.07, "not-enough", NE) },
+    { lane: "dip-reclaim", name: "Dip reclaim (DEMO)", b: bd(5, 2, -0.01, null, null, 0.9, 0.05, "not-enough", NE), s: bd(5, 2, -0.02, null, null, 0.8, 0.05, "not-enough", NE) },
+    { lane: "attention-early", name: "Attention early (DEMO)", b: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE), s: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE) },
+    { lane: "attention-early-clean", name: "Attention early, clean (DEMO)", b: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE), s: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE) },
+    { lane: "quick-scalp", name: "Quick scalp (DEMO)", b: bd(48, 24, -0.18, -6.0, 1.0, 0.82, 0.21, "unclear", "Unclear (CI includes 0)"), s: bd(46, 20, -0.31, -8.2, 0.4, 0.7, 0.26, "unclear", "Unclear (CI includes 0)") },
+    { lane: "setuh-dip", name: "Community dip (Setuh) (DEMO)", b: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE), s: bd(0, 0, 0, null, null, 0, 0, "not-enough", NE) },
+    { lane: "monty-dip-entry", name: "Pullback entry (Monty) (DEMO)", b: bd(6, 3, 0.01, null, null, 1.2, 0.04, "not-enough", NE), s: bd(6, 2, -0.01, null, null, 0.9, 0.05, "not-enough", NE) },
+    { lane: "monty-dip-entry-3x", name: "Pullback entry, initials at 3x (DEMO)", b: bd(6, 3, 0.02, null, null, 1.3, 0.04, "not-enough", NE), s: bd(6, 2, -0.01, null, null, 0.9, 0.05, "not-enough", NE) },
   ];
   ev.push({
     type: "lab", running: false, cancelled: false, startedMs: NOW - 90_000, finishedMs: NOW - 10_000, progressPct: 100, stage: "done", error: "",
     daysAsked: 0, range: "DEMO data, 2026-11-21 to 2026-11-28", files: 8, launches: 41210, coinsWithTrades: 18842, gaps: 3, minTrades: 30, buyFailPct: 10, sellFailPct: 15,
     lanes: labLanes.map((l) => ({ lane: l.lane, name: l.name, delayMs: 1000, board: l.b, slowDelayMs: 2500, slow: l.s, coins: 18842, rejected: 18000, skippedGap: 4, skippedOther: 1, failedBuys: 3, driftSignals: l.b.trades, drift1sPct: 1.8, drift25sPct: 4.1, holdoutOk: l.lane === "grad-confirm", holdoutNote: l.lane === "grad-confirm" ? "held up (DEMO)" : "not tested (DEMO)" })),
     scoreCheck: { coins: 18842, silentCoins: 14100, medianTrades: 2, medianWallets: 2, meanScore: 31, p90Score: 52, maxScore: 94, minScore: 0, reachBarPct: 0.4, parts: [9.1, 4.2, 6.3, 5.0, 6.4], partNames: ["Buy/sell ratio", "Buyers", "Price change", "Volume slope", "Wallets"], blockers: [{ label: "Too few buyers in the last 30 s (DEMO)", count: 9120 }], coinsWith5Buyers: 1900 },
+    exitCompare: { lane: "breakout", name: "Breakout (DEMO)", note: "Same entries, same fills, three ways out, all with a -30% stop. DEMO numbers.", rows: [
+      { label: "50% at 2x, then a 25% trail", trades: 61, winRatePct: 41, meanRetPct: 3.1, expectancySol: 0.0031, totalPnlSol: 0.19, ciLowPct: -4.2, ciHighPct: 10.4, bigWinners: 5, tailCapturePct: 38 },
+      { label: "25% each at 2x, 3x, 5x, 10x (-30% stop)", trades: 61, winRatePct: 38, meanRetPct: 1.2, expectancySol: 0.0012, totalPnlSol: 0.07, ciLowPct: -6.0, ciHighPct: 8.1, bigWinners: 5, tailCapturePct: 55 },
+      { label: "No partials, 25% trail", trades: 61, winRatePct: 33, meanRetPct: 4.0, expectancySol: 0.004, totalPnlSol: 0.24, ciLowPct: -7.5, ciHighPct: 15.0, bigWinners: 5, tailCapturePct: 31 },
+    ] },
     limits: "Backtests skip the checks that need the network (RugCheck, X, the funder chain, holders, metadata), so the real bot would take fewer of these trades. Treat every number here as an upper bound.",
   });
   ev.push({

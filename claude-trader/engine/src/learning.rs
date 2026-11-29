@@ -171,6 +171,27 @@ fn redo_ae(t: &mut Tuned) { let s = t.cfg.strategies.attention_early.style.clone
 fn redo_ac(t: &mut Tuned) { let s = t.cfg.strategies.attention_early_clean.style.clone(); redo_added(t, s) }
 fn redo_qs(t: &mut Tuned) { let s = t.cfg.strategies.quick_scalp.style.clone(); redo_added(t, s) }
 
+fn redo_sd(t: &mut Tuned) { let s = t.cfg.strategies.setuh_dip.style.clone(); redo_added(t, s) }
+fn redo_md(t: &mut Tuned) { let s = t.cfg.strategies.monty_dip_entry.style.clone(); redo_added(t, s) }
+fn redo_md3(t: &mut Tuned) { let s = t.cfg.strategies.monty_dip_entry_3x.style.clone(); redo_added(t, s) }
+pub const SETUH_DIP_PARAMS: &[Param] = &[
+    lane_param!("setuhDip.minDipPct", "Smallest dip from the high (%)", Kind::Entry(true), setuh_dip.min_dip_pct, redo_sd),
+    lane_param!("setuhDip.minTraders", "Real traders needed", int Kind::Entry(true), setuh_dip.min_traders, redo_sd),
+    lane_param!("setuhDip.trailPct", "Trailing stop (%)", Kind::Exit, setuh_dip.trail_pct, redo_sd),
+    lane_param!("setuhDip.tp1Pct", "First sale at gain (%)", Kind::Exit, setuh_dip.tp1_pct, redo_sd),
+];
+pub const MONTY_DIP_PARAMS: &[Param] = &[
+    lane_param!("montyDipEntry.minPullbackPct", "Smallest pullback (%)", Kind::Entry(true), monty_dip_entry.min_pullback_pct, redo_md),
+    lane_param!("montyDipEntry.signalBuyers", "Buyers in the signal", int Kind::Entry(true), monty_dip_entry.signal_buyers, redo_md),
+    lane_param!("montyDipEntry.trailPct", "Trailing stop (%)", Kind::Exit, monty_dip_entry.trail_pct, redo_md),
+    lane_param!("montyDipEntry.stopPct", "Stop loss (%)", Kind::Exit, monty_dip_entry.stop_pct, redo_md),
+];
+pub const MONTY_DIP_3X_PARAMS: &[Param] = &[
+    lane_param!("montyDipEntry3x.minPullbackPct", "Smallest pullback (%)", Kind::Entry(true), monty_dip_entry_3x.min_pullback_pct, redo_md3),
+    lane_param!("montyDipEntry3x.signalBuyers", "Buyers in the signal", int Kind::Entry(true), monty_dip_entry_3x.signal_buyers, redo_md3),
+    lane_param!("montyDipEntry3x.trailPct", "Trailing stop (%)", Kind::Exit, monty_dip_entry_3x.trail_pct, redo_md3),
+    lane_param!("montyDipEntry3x.stopPct", "Stop loss (%)", Kind::Exit, monty_dip_entry_3x.stop_pct, redo_md3),
+];
 pub const SWEEP_RECLAIM_PARAMS: &[Param] = &[
     lane_param!("sweepReclaim.minSweepPct", "Sweep depth needed (%)", Kind::Entry(true), sweep_reclaim.min_sweep_pct, redo_sr),
     lane_param!("sweepReclaim.minFlowRatio", "Buy SOL over sell SOL needed", Kind::Entry(true), sweep_reclaim.min_flow_ratio, redo_sr),
@@ -257,6 +278,12 @@ fn family(cfg: &Config, lane: &str) -> &'static str {
         "attention-early-clean"
     } else if lane == st.quick_scalp.style {
         "quick-scalp"
+    } else if lane == st.setuh_dip.style {
+        "setuh-dip"
+    } else if lane == st.monty_dip_entry.style {
+        "monty-dip-entry"
+    } else if lane == st.monty_dip_entry_3x.style {
+        "monty-dip-entry-3x"
     } else {
         ""
     }
@@ -279,6 +306,9 @@ pub fn lane_params(cfg: &Config, lane: &str) -> &'static [Param] {
         "attention-early" => ATTENTION_EARLY_PARAMS,
         "attention-early-clean" => ATTENTION_CLEAN_PARAMS,
         "quick-scalp" => QUICK_SCALP_PARAMS,
+        "setuh-dip" => SETUH_DIP_PARAMS,
+        "monty-dip-entry" => MONTY_DIP_PARAMS,
+        "monty-dip-entry-3x" => MONTY_DIP_3X_PARAMS,
         _ => &[],
     }
 }
@@ -292,7 +322,7 @@ pub fn lane_baseline(cfg: &Config, lane: &str) -> Tuned {
     let t0 = Tuned::from_config(cfg);
     match family(cfg, lane) {
         "sprint" => Tuned { cfg: cfg.sprint.lane_config(cfg), weights: t0.weights },
-        "early-crowd" | "breakout" | "grad-confirm" | "second-wave" | "sweep-reclaim" | "bos-fvg" | "proof-momentum" | "dip-reclaim" | "attention-early" | "attention-early-clean" | "quick-scalp" => Tuned { cfg: cfg.strategies.lane_config(lane, cfg).unwrap_or_else(|| cfg.clone()), weights: t0.weights },
+        "early-crowd" | "breakout" | "grad-confirm" | "second-wave" | "sweep-reclaim" | "bos-fvg" | "proof-momentum" | "dip-reclaim" | "attention-early" | "attention-early-clean" | "quick-scalp" | "setuh-dip" | "monty-dip-entry" | "monty-dip-entry-3x" => Tuned { cfg: cfg.strategies.lane_config(lane, cfg).unwrap_or_else(|| cfg.clone()), weights: t0.weights },
         _ => t0,
     }
 }

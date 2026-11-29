@@ -674,6 +674,10 @@ function About() {
         <button className="btn" onClick={u.check} disabled={checking || active || phase === "confirm"}>{checking ? "Checking" : "Check for updates"}</button>
         {phase === "ready" && <button className="btn" onClick={u.start}>Update and restart</button>}
       </div>
+      <label className="inline-check" data-testid="auto-install">
+        <input type="checkbox" checked={u.autoInstall} onChange={(e) => u.setAutoInstall(e.target.checked)} /> Install updates by themselves
+        <span className="hint"> When the check (at start and every 6 hours) finds a signed update, the app waits until no position is open, then installs it and restarts. It never sells a position to make room, in paper or live mode. If an install fails it tries again at the next check. Default: on.</span>
+      </label>
       {phase === "uptodate" && <div className="result ok" role="status">You're up to date (version {shown}).</div>}
       {(phase === "ready" || phase === "confirm") && <div className="result" role="status"><b>Version {version} is ready.</b> Press Update and restart. Open paper positions are closed the normal way first.{u.openPositions > 0 && ` ${u.openPositions} position${u.openPositions === 1 ? " is" : "s are"} open now.`}</div>}
       {active && (
