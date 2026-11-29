@@ -185,6 +185,12 @@ impl Rpc {
         })
     }
 
+    /// SOL balance of a wallet in lamports (one `getBalance` call).
+    pub async fn balance_lamports(&self, owner: &str) -> Result<u64, String> {
+        let r = self.call("getBalance", json!([owner, {"commitment":"confirmed"}])).await?;
+        r["value"].as_u64().ok_or_else(|| "no balance in the answer".to_string())
+    }
+
     /// (signature, slot, failed) newest first.
     pub async fn signatures(&self, addr: &str, limit: u32) -> Result<Vec<(String, u64, bool)>, String> {
         let r = self.call("getSignaturesForAddress", json!([addr, {"limit": limit, "commitment":"confirmed"}])).await?;

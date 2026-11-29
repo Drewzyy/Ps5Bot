@@ -148,6 +148,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
           <p className="lab-note">{lab.limits || UPPER_BOUND}</p>
         </>
       )}
+      <SignalCardBox lab={lab} />
       <ExitCompareBox lab={lab} engine={engine} send={send} days={days} />
       {sc && (
         <>
@@ -196,6 +197,37 @@ function Coverage({ lab }: { lab: LabView }) {
       {lab.days.map((d) => (
         <div key={d.day}><span className="k">{d.day}</span><b>{d.coins} coins seen, {d.trades.toLocaleString("en-US")} trades decoded, {d.launches} launches</b></div>
       ))}
+    </div>
+  );
+}
+
+/** Scam checks report card: per signal, what it flagged or blocked and how those coins did over the next 15 minutes. */
+function SignalCardBox({ lab }: { lab: LabView | null | undefined }) {
+  const c = lab?.signalCard;
+  if (!c) return null;
+  const cell = (t: { missedWinners: number; dodgedLosers: number; unknown: number }) => `${t.missedWinners} / ${t.dodgedLosers} / ${t.unknown}`;
+  return (
+    <div data-testid="signal-card">
+      <h4>Scam checks report card</h4>
+      <p className="acc-blurb">
+        For each scam check: how many coins it flagged or blocked, and what those coins did over the next {c.windowMins} minutes. A missed winner is a coin that would have made money after costs; a dodged loser is a coin that would have lost. The three numbers are missed winners / dodged losers / unknown (no price data after). {c.coins} coins had their checks logged. A check needs {c.minJudged} followed coins before it gets a verdict.
+      </p>
+      <div className="lab-table">
+        <table className="plain" data-testid="signal-card-table">
+          <thead>
+            <tr className="lab-head"><th>Check</th><th>Measured</th><th>Flagged</th><th>Flagged coins: winners / losers / unknown</th><th>Flagged average</th><th>Blocked</th><th>Blocked coins: winners / losers / unknown</th><th>Verdict</th></tr>
+          </thead>
+          <tbody>
+            {c.rows.map((r) => (
+              <tr key={r.signal}>
+                <td>{r.name}</td><td>{r.measured}</td><td>{r.flagged.n}</td><td>{cell(r.flagged)}</td><td>{pct(r.flagged.meanPct)}</td><td>{r.blocked.n}</td><td>{cell(r.blocked)}</td><td>{r.verdict}</td>
+              </tr>
+            ))}
+            <tr><td>All coins</td><td>{c.all.n}</td><td></td><td>{cell(c.all)}</td><td>{pct(c.all.meanPct)}</td><td></td><td></td><td>For comparison</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p className="lab-note">{c.note}</p>
     </div>
   );
 }

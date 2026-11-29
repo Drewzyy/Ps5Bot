@@ -198,6 +198,8 @@ pub struct Ctx {
     cfg: Config,
     links: std::sync::Mutex<std::collections::HashMap<String, crate::shield::rules::SocialLinks>>,
     shield: Shield,
+    /// Extra node reads for the holder balance and funding signals (only for coins that reach a lane decision).
+    holder_checks: crate::holder_checks::HolderChecks,
     xmon: Arc<crate::xmon::XMon>,
     trader: Arc<Trader>,
     hub: Arc<Hub>,
@@ -450,12 +452,14 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
             Err(e) => hub.log(format!("engine: Chrome extension bridge NOT started: {e}")),
         }
     }
+    let holder_checks = crate::holder_checks::HolderChecks::new(rpc.clone(), db.clone());
     let shield = Shield::with_rugcheck(opts.config.clone(), db.clone(), rpc, ShieldOpts { relax_egress: opts.relax_egress }, rug_client.clone());
     let mon = Arc::new(MonitorState::default());
     let ctx = Arc::new(Ctx {
         links: Default::default(),
         cfg: opts.config.clone(),
         shield,
+        holder_checks,
         xmon: xmon.clone(),
         trader: trader.clone(),
         hub: hub.clone(),
@@ -878,6 +882,11 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
         picked = false;
         dip_eligible = false;
         shadow_picked = false;
+    }
+    // the holder balance and funding signals cost node calls: only a coin that a lane would really buy gets them
+    let mut sig_block = sig_block;
+    if sig_block.is_none() && (picked || dip_eligible || shadow_picked) {
+        sig_block = crate::signals::first_block(&coin_signals_at_decision(&ctx, &t, &trades, &facts, t0, now).await);
     }
     if let Some((code, text)) = &sig_block {
         if picked || dip_eligible || shadow_picked {
@@ -1428,16 +1437,26 @@ fn lane_decision(ctx: &Ctx, t: &FeedMsg, style: &str, outcome: &str, reason: &st
 }
 
 /// The graded signals (SPEC 7d) for one coin from what we already hold: trades, holders, the curve. The holder balance and funding
-/// checks stay "not measured" unless `filters.signals.holderRpcChecks` is on and the extra node calls were made.
+/// checks stay "not measured" here: they cost node calls and run only at a lane's decision point (`coin_signals_at_decision`).
 fn coin_signals(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &ChainFacts, t0: i64, now: i64) -> Vec<crate::signals::Signal> {
+    coin_signals_with(ctx, t, trades, facts, t0, now, &crate::holder_checks::HolderExtras::default())
+}
+
+/// Top holders that are not the curve or a pool, biggest first: (owner, percent of the supply).
+fn top_owners(facts: &ChainFacts) -> Vec<(String, f64)> {
+    let mut v: Vec<(String, f64)> = facts.holders.iter().filter(|h| !facts.excluded.contains(&h.owner)).map(|h| (h.owner.clone(), h.pct)).collect();
+    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    v
+}
+
+fn coin_signals_with(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &ChainFacts, t0: i64, now: i64, extras: &crate::holder_checks::HolderExtras) -> Vec<crate::signals::Signal> {
     let cfg = &ctx.cfg.filters.signals;
     if !cfg.enabled {
         return vec![];
     }
     let last = trades.iter().max_by_key(|x| (x.slot, x.recv_ms));
     let launch_price = if t.v_tokens_in_bonding_curve > 0.0 { t.v_sol_in_bonding_curve / t.v_tokens_in_bonding_curve } else { 0.0 };
-    let mut holder_pcts: Vec<f64> = facts.holders.iter().filter(|h| !facts.excluded.contains(&h.owner)).map(|h| h.pct).collect();
-    holder_pcts.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let holder_pcts: Vec<f64> = top_owners(facts).into_iter().map(|h| h.1).collect();
     let clean = facts.core.iter().all(|r| !r.blocks()) && holder_pcts.first().map(|p| *p <= ctx.cfg.filters.max_single_holder_pct).unwrap_or(false);
     let input = crate::signals::SignalInput {
         trades,
@@ -1447,13 +1466,41 @@ fn coin_signals(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &ChainFacts, t0
         progress_pct: last.map(|l| l.real_sol / crate::curve::GRADUATION_REAL_SOL * 100.0).unwrap_or(0.0),
         launch_price,
         holder_pcts,
-        holder_sol: None,
-        holder_tokens: None,
-        holder_funded_ms: None,
+        holder_sol: extras.sol.clone(),
+        holder_tokens: extras.tokens.clone(),
+        holder_funded_ms: extras.funded_ms.clone(),
         funder_and_holders_clean: clean,
         fee_pct_per_side: ctx.cfg.fees.model_pump_fun_pct_per_side,
     };
     crate::signals::evaluate(cfg, &input)
+}
+
+/// The graded signals for a coin that reached a lane's decision point. When the cheap signals do not block it already and
+/// `filters.signals.holderRpcChecks` is on, the top holders' wallet balances and first-funding times are read (cached per owner, at
+/// most 2 node calls at once, paused after a 429) and the two holder signals are measured. A read that fails leaves the signal
+/// "not measured": it never blocks, and the gap is written to the decision log.
+async fn coin_signals_at_decision(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &ChainFacts, t0: i64, now: i64) -> Vec<crate::signals::Signal> {
+    let base = coin_signals(ctx, t, trades, facts, t0, now);
+    let cfg = &ctx.cfg.filters.signals;
+    if base.is_empty() || !cfg.holder_rpc_checks || crate::signals::first_block(&base).is_some() {
+        return base;
+    }
+    let owners = top_owners(facts);
+    if owners.is_empty() {
+        return base;
+    }
+    let extras = ctx.holder_checks.measure(&owners, cfg, ctx.cfg.filters.funder.fresh_hours, ctx.cfg.filters.funder.budget_ms).await;
+    let sigs = coin_signals_with(ctx, t, trades, facts, t0, now, &extras);
+    if ctx.holder_checks.first_log(&t.mint) || extras.fresh {
+        let blocked = crate::signals::first_block(&sigs);
+        ctx.db.insert_decision(&DecisionRow { ts: now_ms(), mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "signals".into(), outcome: if blocked.is_some() { "block" } else { "pass" }.into(), reason: blocked.as_ref().map(|b| b.0.clone()).unwrap_or_default(), detail: crate::signals::detail_json(&sigs), verdict: String::new() });
+        if !extras.notes.is_empty() {
+            let text = format!("{}: {} (unknown never blocks)", t.symbol, extras.notes.join("; "));
+            ctx.db.insert_decision(&DecisionRow { ts: now_ms(), mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "lane-holder-checks".into(), outcome: "pass".into(), reason: "UNKNOWN".into(), detail: text.clone(), verdict: String::new() });
+            ctx.hub.log(format!("signals: holder checks incomplete, {text}"));
+        }
+    }
+    sigs
 }
 
 /// What every strategy lane must pass before a buy, the same as the other lanes: Scam Shield's graded launch-slot check, pre-buy rules,
@@ -1470,7 +1517,7 @@ async fn shared_veto(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &mut Chain
     }
     // the graded signals again, on the coin as it is now (a lane may enter minutes after the watch ended)
     let t0 = trades.iter().map(|x| x.recv_ms).min().unwrap_or_else(now_ms);
-    let sigs = coin_signals(ctx, t, trades, facts, t0, now_ms());
+    let sigs = coin_signals_at_decision(ctx, t, trades, facts, t0, now_ms()).await;
     if let Some((code, text)) = crate::signals::first_block(&sigs) {
         return Err(format!("Scam Shield signal {code}: {text}"));
     }
@@ -1585,6 +1632,11 @@ mod tests {
 
     /// `signals_on`: the graded signals (SPEC 7d) are switched on; the scripted markets of the older tests are one-way launches, so they run with them off.
     fn test_ctx_signals(answers: Vec<Result<Option<serde_json::Value>, String>>, require_rugcheck: bool, signals_on: bool) -> Arc<Ctx> {
+        test_ctx_holders(answers, require_rugcheck, signals_on, None)
+    }
+
+    /// `fake`: a scripted node for the holder balance and funding reads (the default is a dead local port).
+    fn test_ctx_holders(answers: Vec<Result<Option<serde_json::Value>, String>>, require_rugcheck: bool, signals_on: bool, fake: Option<Arc<dyn crate::holder_checks::HolderRpc>>) -> Arc<Ctx> {
         let mut cfg = Config::from_json(include_str!("../../config.json")).unwrap();
         cfg.filters.signals.enabled = signals_on;
         cfg.filters.require_rugcheck = require_rugcheck;
@@ -1598,8 +1650,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ct-eng-{}-{}", now_ms(), answers.len()));
         let trader = Trader::new(cfg.clone(), db.clone(), hub.clone(), TradeFeed::offline(), None, 150.0, dir, true);
         let rc = Arc::new(crate::shield::net::RugCheck::scripted(answers, vec![Duration::from_millis(5); 3]));
+        let holder_checks = match fake {
+            Some(f) => crate::holder_checks::HolderChecks::new(f, db.clone()),
+            None => crate::holder_checks::HolderChecks::new(rpc.clone(), db.clone()),
+        };
         let shield = Shield::with_rugcheck(cfg.clone(), db.clone(), rpc, ShieldOpts { relax_egress: false }, rc);
-        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default(), x_scores: Default::default() })
+        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default(), x_scores: Default::default() })
     }
 
     fn create() -> FeedMsg {
@@ -2223,6 +2279,80 @@ mod tests {
         // switched off, nothing is measured
         let off = test_ctx_signals(good_report(), false, false);
         assert!(coin_signals(&off, &t, &trades, &ChainFacts::default(), t0, now_ms()).is_empty());
+    }
+
+    /// A scripted node for the holder reads: a balance and a first-funding time per wallet, and a count of the calls made.
+    struct ScriptedNode {
+        bal: std::collections::HashMap<String, u64>,
+        funded: std::collections::HashMap<String, i64>,
+        calls: AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::holder_checks::HolderRpc for ScriptedNode {
+        async fn balance_lamports(&self, owner: &str) -> Result<u64, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.bal.get(owner).copied().ok_or_else(|| "rpc error: no such wallet".to_string())
+        }
+        async fn first_funding(&self, wallet: &str, _h: u32) -> Result<(String, String, i64, u64), String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.funded.get(wallet).map(|ms| ("ok".to_string(), "F".to_string(), *ms, 1_000_000_000u64)).ok_or_else(|| "rpc error: no such wallet".to_string())
+        }
+    }
+
+    fn facts_with_holders(n: usize) -> ChainFacts {
+        let mut f = ChainFacts::default();
+        for i in 0..n {
+            f.holders.push(crate::shield::rules::Holder { owner: format!("H{i}"), pct: 2.0 - i as f64 * 0.2, insider: false });
+        }
+        f
+    }
+
+    #[tokio::test]
+    async fn the_holder_signals_are_measured_only_at_a_lane_decision_and_block_on_similar_balances_and_one_funding_hour() {
+        let t = create();
+        let h = 3_600_000i64;
+        let bal: std::collections::HashMap<String, u64> = (0..5).map(|i| (format!("H{i}"), 1_500_000_000 + i as u64 * 5_000_000)).collect();
+        let funded: std::collections::HashMap<String, i64> = (0..5).map(|i| (format!("H{i}"), now_ms() - 100 * h + i as i64 * 600_000)).collect();
+        let node = Arc::new(ScriptedNode { bal, funded, calls: AtomicU32::new(0) });
+        let ctx = test_ctx_holders(good_report(), false, true, Some(node.clone()));
+        let trades = vec![Trade { mint: t.mint.clone(), is_buy: true, sol: 1.0, tokens: 1e6, recv_ms: now_ms() - 5_000, v_sol: 40.0, v_tokens: 1e9, real_sol: 10.0, ..Default::default() }];
+        let facts = facts_with_holders(8);
+        // the cheap pass every coin gets: no node call, both signals "not measured"
+        let cheap = coin_signals(&ctx, &t, &trades, &facts, now_ms() - 60_000, now_ms());
+        assert_eq!(node.calls.load(Ordering::SeqCst), 0);
+        for n in ["holder_similarity", "funding_cluster"] {
+            assert!(!cheap.iter().find(|s| s.name == n).unwrap().measured, "{n}");
+        }
+        // at the decision point: measured, and both block (5 balances within 0.05 SOL, 5 coins funded within 40 minutes)
+        let sigs = coin_signals_at_decision(&ctx, &t, &trades, &facts, now_ms() - 60_000, now_ms()).await;
+        let sim = sigs.iter().find(|s| s.name == "holder_similarity").unwrap();
+        let fun = sigs.iter().find(|s| s.name == "funding_cluster").unwrap();
+        assert!(sim.measured && sim.block && fun.measured && fun.block, "{sim:?} {fun:?}");
+        assert_eq!(crate::signals::first_block(&sigs).unwrap().0, "SIGNAL_HOLDER_SIMILARITY");
+        assert_eq!(node.calls.load(Ordering::SeqCst), 10, "5 balances and 5 funding reads, never more than the top 5");
+        let rows = decisions_of(&ctx, &t.mint, "signals");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "block");
+        // asked again (a second lane wants the coin): answered from the cache, no new calls and no second log row
+        coin_signals_at_decision(&ctx, &t, &trades, &facts, now_ms() - 60_000, now_ms()).await;
+        assert_eq!(node.calls.load(Ordering::SeqCst), 10);
+        assert_eq!(decisions_of(&ctx, &t.mint, "signals").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_holder_data_never_blocks_and_is_written_to_the_log() {
+        let t = create();
+        // the node knows nothing about these wallets: every read fails
+        let node = Arc::new(ScriptedNode { bal: Default::default(), funded: Default::default(), calls: AtomicU32::new(0) });
+        let ctx = test_ctx_holders(good_report(), false, true, Some(node));
+        let trades = vec![Trade { mint: t.mint.clone(), is_buy: true, sol: 1.0, tokens: 1e6, recv_ms: now_ms() - 5_000, v_sol: 40.0, v_tokens: 1e9, real_sol: 10.0, ..Default::default() }];
+        let sigs = coin_signals_at_decision(&ctx, &t, &trades, &facts_with_holders(6), now_ms() - 60_000, now_ms()).await;
+        assert!(!sigs.iter().any(|s| s.name.starts_with("holder_") && s.block) && !sigs.iter().any(|s| s.name == "funding_cluster" && s.block));
+        assert!(!sigs.iter().find(|s| s.name == "funding_cluster").unwrap().measured);
+        let unknown = decisions_of(&ctx, &t.mint, "lane-holder-checks");
+        assert_eq!(unknown.len(), 1, "{unknown:?}");
+        assert!(unknown[0].2.contains("unknown never blocks"), "{unknown:?}");
     }
 
     #[tokio::test]

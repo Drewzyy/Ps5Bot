@@ -737,6 +737,34 @@ export interface ExitCompare {
   note: string;
 }
 
+export interface SignalTally {
+  n: number;
+  missedWinners: number;
+  dodgedLosers: number;
+  unknown: number;
+  meanPct: number;
+}
+
+export interface SignalStat {
+  signal: string;
+  name: string;
+  measured: number;
+  flagged: SignalTally;
+  blocked: SignalTally;
+  verdict: string;
+}
+
+/** The scam checks report card: per signal, the coins it flagged or blocked and how they did over the next 15 minutes. */
+export interface SignalCard {
+  builtMs: number;
+  windowMins: number;
+  minJudged: number;
+  coins: number;
+  rows: SignalStat[];
+  all: SignalTally;
+  note: string;
+}
+
 export interface LabView {
   running: boolean;
   cancelled: boolean;
@@ -759,6 +787,7 @@ export interface LabView {
   lanes: LabLane[];
   scoreCheck: ScoreCheck | null;
   exitCompare?: ExitCompare | null;
+  signalCard?: SignalCard | null;
   limits: string;
 }
 

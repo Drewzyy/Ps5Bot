@@ -136,6 +136,9 @@ pub struct LabView {
     /// The last exit comparison (one lane, three exit sets).
     #[serde(default)]
     pub exit_compare: Option<backtest::ExitCompare>,
+    /// The scam checks report card: per signal, the coins it flagged or blocked and how they did over the next 15 minutes.
+    #[serde(default)]
+    pub signal_card: Option<crate::signal_card::SignalCard>,
     pub limits: String,
 }
 
@@ -309,7 +312,8 @@ impl Lab {
         self.set(|v| {
             let keep = std::mem::take(&mut v.lanes);
             let keep_cmp = v.exit_compare.take();
-            *v = LabView { running: true, started_ms: now_ms, stage: "Reading the recorded files".into(), days_asked: days, limits: LIMITS.into(), min_trades: self.cfg.strategies.lab.min_trades, buy_fail_pct: self.cfg.strategies.lab.buy_fail_pct, sell_fail_pct: self.cfg.strategies.lab.sell_fail_pct, lanes: keep, exit_compare: keep_cmp, ..Default::default() };
+            let keep_card = v.signal_card.take();
+            *v = LabView { signal_card: keep_card, running: true, started_ms: now_ms, stage: "Reading the recorded files".into(), days_asked: days, limits: LIMITS.into(), min_trades: self.cfg.strategies.lab.min_trades, buy_fail_pct: self.cfg.strategies.lab.buy_fail_pct, sell_fail_pct: self.cfg.strategies.lab.sell_fail_pct, lanes: keep, exit_compare: keep_cmp, ..Default::default() };
         });
         self.emit();
         std::thread::spawn(move || {
@@ -499,8 +503,13 @@ impl Lab {
             };
             rank(a).cmp(&rank(b)).then(b.board.mean_ret_pct.partial_cmp(&a.board.mean_ret_pct).unwrap_or(std::cmp::Ordering::Equal))
         });
+        // the scam checks report card: the logged signals of the replayed days against the recorded trades of each coin
+        let since = if days > 0 { now_ms - days as i64 * 86_400_000 } else { 0 };
+        let card = crate::signal_card::build(&crate::signal_card::rows_since(&self.db, since), &rec.trades, now_ms);
+        crate::signal_card::write_observations(&self.db, &card, now_ms);
         self.set(|v| {
             v.lanes = out;
+            v.signal_card = Some(card);
             v.progress_pct = 100.0;
             v.stage = "Done".into();
         });
@@ -577,6 +586,10 @@ pub fn lessons_text(v: &LabView) -> String {
         s.push_str(&format!("| {} | {} | {:.1}% | {:+.4} | {:+.5} | {} | {:.4} | {ci} | {} | {:+.2}% per trade, {} |\n", l.name, b.trades, b.win_rate_pct, b.net_pnl_sol, b.avg_pnl_sol, b.profit_factor.map(|p| format!("{p:.2}")).unwrap_or_else(|| "n/a".into()), b.max_drawdown_sol, b.verdict_text, l.slow.mean_ret_pct, l.slow.verdict_text));
     }
     s.push_str(&format!("\n{}\n", v.limits));
+    if let Some(c) = &v.signal_card {
+        s.push('\n');
+        s.push_str(&crate::signal_card::card_text(c));
+    }
     s
 }
 
@@ -761,6 +774,14 @@ mod tests {
         }
         assert!(off.view().error.contains("recording is off"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_lessons_text_carries_the_scam_checks_report_card_when_there_is_one() {
+        let card = crate::signal_card::SignalCard { coins: 3, window_mins: 15, min_judged: 20, rows: vec![crate::signal_card::SignalStat { signal: "botted_chart".into(), name: "Botted chart".into(), measured: 3, verdict: "Never fired".into(), ..Default::default() }], ..Default::default() };
+        let t = lessons_text(&LabView { signal_card: Some(card), limits: LIMITS.into(), ..Default::default() });
+        assert!(t.contains("## Scam checks report card") && t.contains("| Botted chart | 3 |"), "{t}");
+        assert!(!lessons_text(&LabView::default()).contains("report card"));
     }
 
     #[test]

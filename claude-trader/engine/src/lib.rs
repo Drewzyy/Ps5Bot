@@ -11,6 +11,8 @@ pub mod paper;
 pub mod exits;
 pub mod setups;
 pub mod signals;
+pub mod holder_checks;
+pub mod signal_card;
 pub mod position;
 pub mod demo;
 pub mod db;

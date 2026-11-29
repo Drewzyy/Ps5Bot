@@ -3,8 +3,9 @@
 //! every coin that reaches the end of the watch and logged (decision stage `signals`), so the learning loop and the Lab can count what
 //! each one would have blocked. Only some can block; the text says which. Pure functions: no network here.
 //!
-//! The holder balance and funding checks need extra node calls per holder, so their inputs are optional: with no data the signal says
-//! "not measured" and never blocks (unknown does not pass for the lanes that need it, but a missing measurement is not a block either).
+//! The holder balance and funding checks need extra node calls per holder (`holder_checks.rs`, run only for a coin that reaches a
+//! lane's decision point), so their inputs are optional: with no data the signal says "not measured" and never blocks (a missing
+//! measurement is not a block, and the engine logs that it was missing).
 
 use crate::config::SignalCfg;
 use crate::pump::Trade;
@@ -72,36 +73,64 @@ pub fn volume_vs_mcap(c: &SignalCfg, i: &SignalInput) -> Signal {
     Signal { name: "volume_vs_mcap", value: ratio, measured: true, flag: low, block: low && young && c.block_volume, text: format!("volume {vol:.1} SOL is {ratio:.2}x the market cap of {:.1} SOL (Spyzer: under {}x on a coin under {} min old is blocked)", i.mcap_sol, c.volume_min_ratio, c.volume_max_age_mins) }
 }
 
-/// Setuh: holders with near-identical wallet SOL balances, or identical token amounts.
-pub fn holder_similarity(c: &SignalCfg, i: &SignalInput) -> Signal {
-    let n = c.similarity_top as usize;
-    let Some(sol) = i.holder_sol.as_ref().filter(|v| v.len() >= n.min(5).max(2)) else { return not_measured("holder_similarity", "wallet balances were not read (needs extra node calls)") };
-    let top: Vec<f64> = sol.iter().take(n).copied().collect();
-    let c_v = cv(&top);
-    let mut sorted = top.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let med = sorted[sorted.len() / 2];
-    let matching_sol = top.iter().filter(|x| med > 0.0 && ((**x - med).abs() / med) < c.similarity_cv).count() as u32;
-    let matching_tok = i.holder_tokens.as_ref().map(|t| {
-        let t: Vec<f64> = t.iter().take(n).copied().collect();
-        let mut s = t.clone();
-        s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let m = s.get(s.len() / 2).copied().unwrap_or(0.0);
-        t.iter().filter(|x| m > 0.0 && ((**x - m).abs() / m) < 0.01).count() as u32
-    }).unwrap_or(0);
-    let matching = matching_sol.max(matching_tok);
-    let flag = c_v < c.similarity_cv || matching >= 2;
-    Signal { name: "holder_similarity", value: c_v, measured: true, flag, block: matching >= c.similarity_block_of, text: format!("balance spread (coefficient of variation) {c_v:.2}, {matching} of {} top holders match (Setuh: blocked at {} of 5)", top.len(), c.similarity_block_of) }
+/// The largest group of values (as a number) whose coefficient of variation is under `max_cv`, found among runs of neighbours in the
+/// sorted list (the tightest group of any size always sits in a run). Groups with a mean of zero do not count. Returns (size, its CV).
+fn tightest_group(v: &[f64], max_cv: f64) -> (u32, f64) {
+    let mut s: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut best = (0u32, 0.0);
+    for k in (2..=s.len()).rev() {
+        let mut min_cv = f64::MAX;
+        for w in s.windows(k) {
+            if w.iter().sum::<f64>() > 1e-9 {
+                min_cv = min_cv.min(cv(w));
+            }
+        }
+        if min_cv < max_cv {
+            best = (k as u32, min_cv);
+            break;
+        }
+    }
+    best
 }
 
-/// Setuh: top holders first funded within the same window.
+/// Setuh: holders with near-identical wallet SOL balances (coefficient of variation under `similarityCv`), or identical token amounts.
+/// Blocked when at least `similarityBlockOf` of the top `similarityTop` match. Unreadable balances are left out, never counted as a match.
+pub fn holder_similarity(c: &SignalCfg, i: &SignalInput) -> Signal {
+    let n = (c.similarity_top as usize).clamp(2, 5);
+    let sol: Option<Vec<f64>> = i.holder_sol.as_ref().filter(|v| v.len() >= 2).map(|v| v.iter().take(n).copied().collect());
+    let tok: Option<Vec<f64>> = i.holder_tokens.as_ref().filter(|v| v.len() >= 2).map(|t| t.iter().take(n).copied().collect());
+    if sol.is_none() && tok.is_none() {
+        return not_measured("holder_similarity", "wallet balances were not read (they are read only for a coin that reaches a lane decision)");
+    }
+    let (m_sol, c_v) = sol.as_ref().map(|v| tightest_group(v, c.similarity_cv)).unwrap_or((0, 0.0));
+    let m_tok = tok
+        .as_ref()
+        .map(|t| {
+            let mut s = t.clone();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let med = s[s.len() / 2];
+            t.iter().filter(|x| med > 0.0 && ((**x - med).abs() / med) < 0.01).count() as u32
+        })
+        .unwrap_or(0);
+    let matching = m_sol.max(m_tok);
+    let flag = matching >= 3;
+    let known = sol.as_ref().map(|v| v.len()).unwrap_or(0);
+    Signal { name: "holder_similarity", value: if m_sol >= 2 { c_v } else { 0.0 }, measured: true, flag, block: matching >= c.similarity_block_of, text: format!("{matching} of the top {n} holders have near-identical wallet balances or token amounts (balances read for {known}; Setuh: blocked at {} of 5, balances within a coefficient of variation of {})", c.similarity_block_of, c.similarity_cv) }
+}
+
+/// Setuh: top holders first funded within the same window. Needs at least 3 known funding times; unknown ones never count.
 pub fn funding_cluster(c: &SignalCfg, i: &SignalInput) -> Signal {
-    let Some(times) = i.holder_funded_ms.as_ref() else { return not_measured("funding_cluster", "first-funding times were not read (needs extra node calls)") };
+    let Some(times) = i.holder_funded_ms.as_ref() else { return not_measured("funding_cluster", "first-funding times were not read (they are read only for a coin that reaches a lane decision)") };
+    let known = times.iter().take(5).filter(|x| x.is_some()).count();
+    if known < 3 {
+        return not_measured("funding_cluster", &format!("first-funding time known for only {known} of the top 5 holders"));
+    }
     let mut t: Vec<i64> = times.iter().take(5).filter_map(|x| *x).collect();
     t.sort();
     let w = c.funding_window_mins as i64 * 60_000;
     let best = (0..t.len()).map(|a| t.iter().filter(|x| **x >= t[a] && **x - t[a] <= w).count()).max().unwrap_or(0) as u32;
-    Signal { name: "funding_cluster", value: best as f64, measured: true, flag: best >= 3, block: best >= c.funding_block_of, text: format!("{best} of the top 5 holders were first funded within {} minutes of each other (Setuh: blocked at {})", c.funding_window_mins, c.funding_block_of) }
+    Signal { name: "funding_cluster", value: best as f64, measured: true, flag: best >= 3, block: best >= c.funding_block_of, text: format!("{best} of the top 5 holders were first funded within {} minutes of each other ({known} funding times known; Setuh: blocked at {})", c.funding_window_mins, c.funding_block_of) }
 }
 
 /// Setuh: price at least `onewayMult` times the launch price within the first seconds with zero sells.
@@ -225,6 +254,44 @@ mod tests {
         i.holder_sol = Some(vec![1.0, 7.0, 2.0, 30.0, 4.0]);
         i.holder_tokens = Some(vec![1000.0, 1000.0, 1000.0, 1000.0, 1000.0]);
         assert!(holder_similarity(&cfg(), &i).block, "identical token amounts count too");
+    }
+
+    #[test]
+    fn balances_that_could_not_be_read_are_left_out_and_never_count_as_a_match() {
+        let t: Vec<Trade> = vec![];
+        let mut i = input(&t);
+        // only 3 of the 5 balances are known and alike: 3 matches, flagged but under the block line of 4
+        i.holder_sol = Some(vec![1.50, 1.52, 1.49]);
+        let s = holder_similarity(&cfg(), &i);
+        assert!(s.measured && s.flag && !s.block, "{s:?}");
+        // 4 known and alike blocks even though the fifth was unreadable
+        i.holder_sol = Some(vec![1.50, 1.52, 1.49, 1.51]);
+        assert!(holder_similarity(&cfg(), &i).block);
+        // all-zero balances are not a "match"
+        i.holder_sol = Some(vec![0.0; 5]);
+        assert!(!holder_similarity(&cfg(), &i).block);
+        // the spread rule uses the coefficient of variation: 1.0 to 1.3 is spread 0.11, within 0.15, but 1.0 to 1.6 is not
+        i.holder_sol = Some(vec![1.0, 1.1, 1.2, 1.3, 9.0]);
+        assert!(holder_similarity(&cfg(), &i).block);
+        i.holder_sol = Some(vec![1.0, 1.2, 1.4, 1.6, 9.0]);
+        assert!(!holder_similarity(&cfg(), &i).block);
+        // token amounts alone (no balances read) can still show identical wallets
+        i.holder_sol = None;
+        i.holder_tokens = Some(vec![2.0, 2.0, 2.0, 2.0, 0.5]);
+        assert!(holder_similarity(&cfg(), &i).block);
+    }
+
+    #[test]
+    fn fewer_than_three_known_funding_times_is_not_measured_and_never_blocks() {
+        let t: Vec<Trade> = vec![];
+        let mut i = input(&t);
+        let h = 3_600_000i64;
+        i.holder_funded_ms = Some(vec![Some(T0 - h), Some(T0 - h), None, None, None]);
+        let s = funding_cluster(&cfg(), &i);
+        assert!(!s.measured && !s.block && s.text.contains("only 2 of the top 5"), "{s:?}");
+        i.holder_funded_ms = Some(vec![Some(T0 - h), Some(T0 - h + 1000), Some(T0 - h + 2000), None, None]);
+        let s = funding_cluster(&cfg(), &i);
+        assert!(s.measured && s.flag && !s.block, "3 of 5 flags, 4 are needed to block: {s:?}");
     }
 
     #[test]

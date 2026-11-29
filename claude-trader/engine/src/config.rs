@@ -1072,13 +1072,13 @@ pub struct SignalCfg {
     /// least this many SOL, required for a coin at or above `feesRequiredProgressPct` of the curve.
     pub fees_min_sol: f64,
     pub fees_required_progress_pct: f64,
-    /// The holder balance and funding checks need extra node calls per holder (about 2 per holder). Off until you turn them on.
+    /// The holder balance and funding checks need extra node calls per holder (up to 3 per holder, cached). They run only for a coin that reaches a lane's decision point, at most 2 calls at once.
     pub holder_rpc_checks: bool,
 }
 
 impl Default for SignalCfg {
     fn default() -> Self {
-        SignalCfg { enabled: true, volume_min_ratio: 0.5, volume_max_age_mins: 60, block_volume: false, similarity_cv: 0.15, similarity_top: 5, similarity_block_of: 4, funding_window_mins: 60, funding_block_of: 4, oneway_mult: 2.0, oneway_secs: 20, botted_size_cv: 0.08, top1_flag_pct: 3.5, top1_block_pct: 8.0, top10_flag_pct: 20.0, top10_block_pct: 35.0, fees_min_sol: 1.5, fees_required_progress_pct: 80.0, holder_rpc_checks: false }
+        SignalCfg { enabled: true, volume_min_ratio: 0.5, volume_max_age_mins: 60, block_volume: false, similarity_cv: 0.15, similarity_top: 5, similarity_block_of: 4, funding_window_mins: 60, funding_block_of: 4, oneway_mult: 2.0, oneway_secs: 20, botted_size_cv: 0.08, top1_flag_pct: 3.5, top1_block_pct: 8.0, top10_flag_pct: 20.0, top10_block_pct: 35.0, fees_min_sol: 1.5, fees_required_progress_pct: 80.0, holder_rpc_checks: true }
     }
 }
 
