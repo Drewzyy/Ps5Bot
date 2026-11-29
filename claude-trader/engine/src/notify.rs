@@ -140,6 +140,8 @@ pub fn validate_webhook_url(u: &str) -> Result<String, String> {
 
 // ------------------------------------------------------------------ settings (no secrets in here)
 
+const UPDATE_PING_OFF_KEY: &str = "notify.updatePingOff.v1";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Events {
@@ -155,7 +157,7 @@ pub struct Events {
 
 impl Default for Events {
     fn default() -> Self {
-        Events { buy: true, sell: true, daily_summary: true, learning_change: true, kill_switch: true, loss_limit: true, health: true, update_installed: true }
+        Events { buy: true, sell: true, daily_summary: true, learning_change: true, kill_switch: true, loss_limit: true, health: true, update_installed: false }
     }
 }
 
@@ -204,7 +206,16 @@ impl Default for NotifySettings {
 
 impl NotifySettings {
     pub fn load(db: &Db) -> NotifySettings {
-        db.kv_get(SETTINGS_KEY).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+        let mut s: NotifySettings = db.kv_get(SETTINGS_KEY).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        // One-time change: the user asked for no ping on every update, so "update installed" is turned off once.
+        // It can be turned back on in Settings and stays as chosen after that.
+        if db.kv_get(UPDATE_PING_OFF_KEY).is_none() {
+            s.discord.events.update_installed = false;
+            s.webhook.events.update_installed = false;
+            s.save(db);
+            db.kv_set(UPDATE_PING_OFF_KEY, "1");
+        }
+        s
     }
     pub fn save(&self, db: &Db) {
         db.kv_set(SETTINGS_KEY, &serde_json::to_string(self).unwrap_or_default());
@@ -911,5 +922,24 @@ mod tests {
         assert_eq!(db.kv_get("app.updated_from"), None);
         on_app_start(&db, "0.1.6", 2);
         assert_eq!(db.kv_get("app.updated_from").as_deref(), Some("0.1.5"));
+    }
+}
+
+#[cfg(test)]
+mod update_ping_tests {
+    use super::*;
+    #[test]
+    fn update_installed_is_off_by_default_and_turned_off_once_for_old_settings() {
+        assert!(!Events::default().update_installed);
+        let db = Db::open(":memory:").unwrap();
+        let mut old = NotifySettings::default();
+        old.discord.events.update_installed = true;
+        db.kv_set(SETTINGS_KEY, &serde_json::to_string(&old).unwrap());
+        assert!(!NotifySettings::load(&db).discord.events.update_installed);
+        // the user turns it back on: it stays on
+        let mut s = NotifySettings::load(&db);
+        s.discord.events.update_installed = true;
+        s.save(&db);
+        assert!(NotifySettings::load(&db).discord.events.update_installed);
     }
 }
