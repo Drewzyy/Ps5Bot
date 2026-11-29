@@ -15,7 +15,14 @@ let closingTabs = false;
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const cls = (n) => (n < 0 ? "neg" : n > 0 ? "pos" : "");
 const hhmm = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-const send = (msg) => new Promise((res) => chrome.runtime.sendMessage(msg, (r) => res(r)));
+const send = (msg) =>
+  new Promise((res) => {
+    try {
+      chrome.runtime.sendMessage(msg, (r) => res(chrome.runtime.lastError ? null : r)); // reading lastError keeps it out of the error list
+    } catch {
+      res(null);
+    }
+  });
 
 const port = chrome.runtime.connect({ name: "panel" });
 port.onMessage.addListener((m) => {
@@ -135,6 +142,7 @@ function mainView() {
   ${pagesView()}
   ${botTabsView()}
   ${xView()}
+  ${state.lastError ? `<div class="note" data-testid="last-error">Last problem: ${esc(state.lastError.text)} (${hhmm(state.lastError.at)}). Logged quietly.</div>` : ""}
   ${settingsView()}`;
 }
 

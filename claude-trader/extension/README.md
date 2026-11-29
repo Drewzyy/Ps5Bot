@@ -86,6 +86,8 @@ Not verified here: the real x.com (this sandbox cannot reach it). The parsers ar
 
 ## Limits
 
+- Errors: expected problems (app closed, tab gone, notifications blocked) never raise; they are logged with console.log and the last one shows in the side panel. While the app is closed Chrome still lists a "WebSocket connection failed" line per reconnect try (at most one every 30 s after the first few); that is Chrome's own message and harmless. Test: `tests/worker-errors.test.js`.
+
 - Chrome only (version 116 or newer, for the side panel).
 - The Dexscreener page layout is not under our control. The coin is found from the address, or from a token link on the page, or from Dexscreener's public API (`api.dexscreener.com`).
 - Chrome puts a service worker to sleep when idle. The app pings it every 20 seconds and an alarm wakes it every 30 seconds, so it reconnects within about half a minute at worst.

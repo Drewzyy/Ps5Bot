@@ -8,7 +8,8 @@ import { createTabKeeper, tabRules } from "./lib/tabkeeper.js";
 import { DEFAULT_PACE } from "./lib/xpace.js";
 
 const URL_WS = "ws://127.0.0.1:8766";
-const BACKOFF = [1000, 2000, 3000, 5000];
+// after a few quick tries, wait longer: each failed try is a line in chrome://extensions while the app is closed
+const BACKOFF = [1000, 2000, 3000, 5000, 10000, 30000];
 const OFFLINE_NOTICE_MS = 15000;
 
 let state = emptyState();
@@ -27,7 +28,47 @@ let botTabsView = []; // the bot tabs, for the side panel
 
 const store = chrome.storage;
 
+// ------------------------------------------------------------------ errors
+// Nothing here may end up in Chrome's extension error list for an expected situation (app closed, tab gone, page without
+// our script). Every chrome.* promise goes through quiet(), and anything that still slips through is caught below, logged
+// with console.log and kept as the last error for the side panel.
+let lastError = null;
+function noteError(where, e) {
+  const text = `${where}: ${(e && e.message) || String(e)}`.slice(0, 200);
+  lastError = { at: Date.now(), text };
+  try {
+    console.log(`Claude Trader: ${text}`);
+  } catch {
+    /* ignore */
+  }
+}
+/** Run a chrome.* call (sync throw or rejected promise) without ever raising. Resolves to the value or undefined. */
+function quiet(fn, where = "chrome") {
+  try {
+    const r = typeof fn === "function" ? fn() : fn;
+    return r && typeof r.then === "function" ? r.catch((e) => noteError(where, e)) : Promise.resolve(r);
+  } catch (e) {
+    noteError(where, e);
+    return Promise.resolve(undefined);
+  }
+}
+self.addEventListener?.("unhandledrejection", (ev) => {
+  noteError("unhandled", ev.reason);
+  ev.preventDefault?.();
+});
+self.addEventListener?.("error", (ev) => {
+  noteError("error", ev.error || ev.message);
+  ev.preventDefault?.();
+});
+
 async function boot() {
+  try {
+    await bootInner();
+  } catch (e) {
+    noteError("start", e);
+  }
+}
+async function bootInner() {
   const { prefs: p } = await store.local.get("prefs");
   prefs = { ...DEFAULT_PREFS, ...(p || {}) };
   // a different version than the last start means the files were updated (by the app, then a reload): remember it for the panel
@@ -57,20 +98,20 @@ function changed() {
         ports.delete(p);
       }
     }
-    store.session.set({ cache: { stats: state.stats, positions: state.positions, activity: state.activity, kill: state.kill, learning: state.learning, xmon: state.xmon } }).catch(() => {});
+    quiet(() => store.session.set({ cache: { stats: state.stats, positions: state.positions, activity: state.activity, kill: state.kill, learning: state.learning, xmon: state.xmon } }), "cache");
     paintBadge();
   }, 150);
 }
 
 function publicState() {
-  return { ...state, prefs, xreader: xRunner.info(), botTabs: botTabsView };
+  return { ...state, prefs, xreader: xRunner.info(), botTabs: botTabsView, lastError };
 }
 
 function paintBadge() {
   const b = badgeFor(state, prefs.badge);
-  chrome.action.setBadgeText({ text: b.text });
-  chrome.action.setBadgeBackgroundColor({ color: b.color });
-  if (chrome.action.setBadgeTextColor) chrome.action.setBadgeTextColor({ color: "#ffffff" });
+  quiet(() => chrome.action.setBadgeText({ text: b.text }), "badge");
+  quiet(() => chrome.action.setBadgeBackgroundColor({ color: b.color }), "badge");
+  if (typeof chrome.action?.setBadgeTextColor === "function") quiet(() => chrome.action.setBadgeTextColor({ color: "#ffffff" }), "badge"); // Chrome 110 and newer
 }
 
 function setConn(conn, error = "") {
@@ -85,7 +126,10 @@ function schedule(ms) {
   retryTimer = setTimeout(connect, ms);
 }
 
-async function connect() {
+function connect() {
+  return quiet(connectInner(), "connect");
+}
+async function connectInner() {
   await booted;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   const { token } = await store.local.get("token");
@@ -105,8 +149,16 @@ function openSocket(first) {
   }
   ws = sock;
   let authed = false;
-  sock.onopen = () => sock.send(JSON.stringify(first));
-  sock.onmessage = async (m) => {
+  const say = (o) => {
+    try {
+      sock.send(JSON.stringify(o));
+    } catch {
+      /* closing: onclose follows */
+    }
+  };
+  sock.onopen = () => say(first);
+  sock.onmessage = (m) => quiet(onSockMessage(m), "message");
+  const onSockMessage = async (m) => {
     let v;
     try {
       v = JSON.parse(m.data);
@@ -137,13 +189,13 @@ function openSocket(first) {
     } else if (!authed) {
       return;
     } else if (v.t === "ping") {
-      sock.send(JSON.stringify({ t: "pong" }));
+      say({ t: "pong" });
     } else if (v.t === "hello") {
       state = { ...state, app: { appVersion: v.app || "", diskVersion: v.disk || "" } };
       changed();
     } else if (v.t === "testping") {
       // "Test connection" in the app: answer at once with our version
-      sock.send(JSON.stringify({ t: "testpong", n: v.n, version: chrome.runtime.getManifest().version }));
+      say({ t: "testpong", n: v.n, version: chrome.runtime.getManifest().version });
     } else if (v.t === "reload") {
       doReload();
     } else if (v.t === "openpages") {
@@ -180,7 +232,7 @@ function openSocket(first) {
     }
     if (state.conn !== "unpaired") schedule(BACKOFF[Math.min(attempt++, BACKOFF.length - 1)]);
   };
-  sock.onerror = () => {};
+  sock.onerror = () => {}; // the app is closed: expected, onclose retries (Chrome itself still logs one line per failed try)
 }
 
 function onSignedIn() {
@@ -202,11 +254,14 @@ function onSignedIn() {
 }
 
 /** The app found this extension older than the files in the stable folder. Reload, at most once per 2 minutes. */
-async function doReload() {
+function doReload() {
+  return quiet(doReloadInner(), "reload");
+}
+async function doReloadInner() {
   const { lastReload } = await store.local.get("lastReload");
   if (!reloadAllowed(Date.now(), lastReload)) return;
   await store.local.set({ lastReload: Date.now() });
-  setTimeout(() => chrome.runtime.reload(), 300); // Chrome starts the new files (the same folder) and the worker reconnects by itself
+  setTimeout(() => quiet(() => chrome.runtime.reload(), "reload"), 300); // Chrome starts the new files (the same folder) and the worker reconnects by itself
 }
 
 function onEvent(e) {
@@ -230,7 +285,13 @@ function request(msg, timeoutMs = 35000) {
       clearTimeout(timer);
       resolve(v);
     });
-    ws.send(JSON.stringify({ ...msg, id }));
+    try {
+      ws.send(JSON.stringify({ ...msg, id }));
+    } catch {
+      pending.delete(id);
+      clearTimeout(timer);
+      resolve({ t: "error", error: "Engine offline" });
+    }
   });
 }
 
@@ -313,20 +374,18 @@ const xRunner = createXRunner({
 xRunner.tick("worker start");
 setInterval(() => xRunner.tick("interval"), 20_000); // while the worker is awake; the alarm below wakes it when it is not
 chrome.tabs.onRemoved.addListener((id) => {
-  store.session.get("xTab").then((r) => {
-    if (r.xTab === id) store.session.remove("xTab");
-  });
+  quiet(
+    store.session.get("xTab").then((r) => (r && r.xTab === id ? store.session.remove("xTab") : null)),
+    "tab closed",
+  );
   keeper.forget(id);
 });
 
 // ------------------------------------------------------------------ notifications
 
 function notify(n) {
-  try {
-    chrome.notifications.create(n.id, { type: "basic", iconUrl: "icons/icon128.png", title: n.title, message: n.message, priority: 1 });
-  } catch {
-    /* notifications can be blocked by the system */
-  }
+  // notifications can be blocked by the system: never an error
+  quiet(() => chrome.notifications.create(n.id, { type: "basic", iconUrl: chrome.runtime.getURL("icons/icon128.png"), title: n.title, message: n.message, priority: 1 }), "notification");
 }
 
 // ------------------------------------------------------------------ tabs
@@ -349,13 +408,16 @@ const keeper = createTabKeeper({
   },
   // a handed-over X tab is the user's now: the X reader must never load pages in it again
   onRelease: (rec) => {
-    if (rec.kind === "x") store.session.get("xTab").then((r) => r.xTab === rec.id && store.session.remove("xTab"));
+    if (rec.kind === "x") quiet(store.session.get("xTab").then((r) => (r && r.xTab === rec.id ? store.session.remove("xTab") : null)), "x tab");
   },
   log: (t) => console.log(t),
 });
-keeper.list().then((l) => {
-  botTabsView = l.map((r) => ({ id: r.id, kind: r.kind, mint: r.mint, url: r.url, openedAt: r.openedAt, usedAt: r.usedAt }));
-});
+quiet(
+  keeper.list().then((l) => {
+    botTabsView = l.map((r) => ({ id: r.id, kind: r.kind, mint: r.mint, url: r.url, openedAt: r.openedAt, usedAt: r.usedAt }));
+  }),
+  "bot tabs",
+);
 chrome.tabs.onActivated.addListener((info) => keeper.onActivated(info));
 chrome.tabs.onUpdated.addListener((id, info) => keeper.onUpdated(id, info));
 chrome.windows?.onFocusChanged?.addListener((w) => keeper.onFocus(w));
@@ -364,7 +426,7 @@ chrome.windows?.onFocusChanged?.addListener((w) => keeper.onFocus(w));
 function sweepTabs() {
   if (state.conn !== "connected" || !state.settings) return;
   const held = state.primed?.positions ? new Set(heldMints(state)) : null;
-  return keeper.sweep({ rules: tabRules(state.settings), required: requiredNow(neededPages()), held, xBusy: xRunner.busy() });
+  return quiet(keeper.sweep({ rules: tabRules(state.settings), required: requiredNow(neededPages()), held, xBusy: xRunner.busy() }), "sweep");
 }
 
 // one tab job at a time, so two quick events can never open the same page twice
@@ -481,11 +543,11 @@ async function openCoin(mint) {
   const hit = findTab({ patterns: [`https://dexscreener.com/solana/${mint}*`, `https://www.dexscreener.com/solana/${mint}*`] }, await allTabs());
   const existing = hit ? await chrome.tabs.get(hit.id).catch(() => null) : null;
   if (existing) {
-    await chrome.tabs.update(existing.id, { active: true });
-    await chrome.windows.update(existing.windowId, { focused: true });
+    await quiet(() => chrome.tabs.update(existing.id, { active: true }), "open coin");
+    await quiet(() => chrome.windows.update(existing.windowId, { focused: true }), "open coin");
   } else {
     // you asked for this one and it opens in front: it is your tab, so it is not added to the bot tabs
-    await chrome.tabs.create({ url: dexUrl(mint), active: true });
+    await quiet(() => chrome.tabs.create({ url: dexUrl(mint), active: true }), "open coin");
   }
 }
 
@@ -510,7 +572,15 @@ async function resolveMint(hint) {
 
 // ------------------------------------------------------------------ messages from the panel and the pages
 
-chrome.runtime.onMessage.addListener((msg, sender, send) => {
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  // the page or panel can be gone before the answer is ready: answering then must not raise
+  const send = (v) => {
+    try {
+      reply(v);
+    } catch {
+      /* the sender closed */
+    }
+  };
   (async () => {
     await booted;
     // messages from the x.com content script (only the bot's job tab is answered)
@@ -554,7 +624,10 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
       default:
         return send({ t: "error", error: "Unknown" });
     }
-  })();
+  })().catch((e) => {
+    noteError(`message ${String(msg && msg.t).slice(0, 20)}`, e);
+    send({ t: "error", error: "Something went wrong. Try again." });
+  });
   return true;
 });
 
@@ -562,20 +635,24 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "panel") return;
   ports.add(port);
   port.onDisconnect.addListener(() => ports.delete(port));
-  port.postMessage({ t: "state", state: publicState() });
+  try {
+    port.postMessage({ t: "state", state: publicState() });
+  } catch {
+    ports.delete(port);
+  }
   connect();
 });
 
 // ------------------------------------------------------------------ start up and stay up
 
-chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+quiet(() => chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }), "side panel");
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+  quiet(() => chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }), "side panel");
   connect();
 });
 chrome.runtime.onStartup.addListener(connect);
-chrome.alarms.create("keepalive", { periodInMinutes: 0.5 });
-chrome.alarms.create("xrunner", { periodInMinutes: 0.5 });
+quiet(() => chrome.alarms.create("keepalive", { periodInMinutes: 0.5 }), "alarm");
+quiet(() => chrome.alarms.create("xrunner", { periodInMinutes: 0.5 }), "alarm");
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === "xrunner") xRunner.tick("alarm");
   if (a.name === "keepalive") {

@@ -43,9 +43,17 @@ export function stillOurs(rec, url) {
 
 export function createTabKeeper({ chrome, store, now, onRelease = () => {}, log = () => {} }) {
   let queue = Promise.resolve();
+  // never rejects: a failed tab call is logged and the answer is undefined (nothing here may become an unhandled rejection)
   const serial = (fn) => {
-    const p = queue.then(fn);
-    queue = p.catch(() => {});
+    const p = queue.then(fn).catch((e) => {
+      try {
+        log(`bot tabs: ${(e && e.message) || e}`);
+      } catch {
+        /* ignore */
+      }
+      return undefined;
+    });
+    queue = p;
     return p;
   };
   const load = async () => {
@@ -55,7 +63,13 @@ export function createTabKeeper({ chrome, store, now, onRelease = () => {}, log 
       return {};
     }
   };
-  const save = (m) => store.set(KEY, m).catch?.(() => {});
+  const save = async (m) => {
+    try {
+      await store.set(KEY, m);
+    } catch {
+      /* storage full or gone: the list lives on in memory for this call */
+    }
+  };
 
   function track(tabId, { kind, pageId = "", mint = "", url = "" }) {
     if (tabId == null) return Promise.resolve();
