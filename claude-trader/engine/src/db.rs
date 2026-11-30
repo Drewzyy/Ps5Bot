@@ -87,7 +87,18 @@ impl Db {
              CREATE INDEX IF NOT EXISTS alloc_trades_lane ON alloc_trades(lane);
              CREATE TABLE IF NOT EXISTS alloc_entries(
                 pos_id INTEGER PRIMARY KEY, lane TEXT NOT NULL, mint TEXT NOT NULL, ts INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS alloc_entries_ts ON alloc_entries(ts);",
+             CREATE INDEX IF NOT EXISTS alloc_entries_ts ON alloc_entries(ts);
+             CREATE TABLE IF NOT EXISTS dep_launches(
+                mint TEXT PRIMARY KEY, creator TEXT NOT NULL, ts INTEGER NOT NULL, bonded_ts INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS dep_launches_creator ON dep_launches(creator, ts);
+             CREATE INDEX IF NOT EXISTS dep_launches_ts ON dep_launches(ts);
+             CREATE TABLE IF NOT EXISTS dep_grads(mint TEXT PRIMARY KEY, ts INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS dep_grads_ts ON dep_grads(ts);
+             CREATE TABLE IF NOT EXISTS block0_obs(
+                mint TEXT PRIMARY KEY, ts INTEGER NOT NULL, day TEXT NOT NULL, create_slot INTEGER NOT NULL DEFAULT 0,
+                first_buy_slot INTEGER NOT NULL DEFAULT 0, block0_wallets INTEGER NOT NULL DEFAULT 0, block0_supply_pct REAL NOT NULL DEFAULT 0,
+                known_slot INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS block0_obs_day ON block0_obs(day);",
         )
         .map_err(|e| format!("db schema: {e}"))?;
         // older databases were created before the creator fee column existed
@@ -178,6 +189,12 @@ impl Db {
             "INSERT OR IGNORE INTO tokens_seen(mint,ts,name,symbol,creator,mcap_sol) VALUES(?,?,?,?,?,?)",
             params![mint, ts, name, symbol, creator, mcap_sol],
         );
+    }
+
+    /// The symbol we stored for a coin (empty when unknown).
+    pub fn token_symbol(&self, mint: &str) -> String {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT COALESCE(symbol,'') FROM tokens_seen WHERE mint=?", params![mint], |r| r.get::<_, String>(0)).unwrap_or_default()
     }
 
     /// Mark a token as "seen trending" (it passed Scam Shield or its market cap cleared the feed minimum).

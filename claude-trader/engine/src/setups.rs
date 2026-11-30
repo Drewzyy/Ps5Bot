@@ -210,8 +210,9 @@ pub fn sweep_reclaim(s: &SweepReclaim, trades: &[Trade], c: &CoinInfo, now_ms: i
             return wait(format!("reclaim flow {buy:.2} SOL buys against {sell:.2} SOL sells (needs {}x)", s.min_flow_ratio));
         }
         let buyers = buyers_between(trades, c.creator, win[0].start_ms - 1, win[win.len() - 1].end_ms);
-        if buyers < s.min_buyers {
-            return wait(format!("{buyers} buyers in the reclaim (needs {})", s.min_buyers));
+        let need = crate::launch_boost::relieve(s.min_buyers, c.boost_pts);
+        if buyers < need {
+            return wait(format!("{buyers} buyers in the reclaim (needs {need})"));
         }
         let (now_real, before) = (last.real_sol, real_sol_at(trades, now_ms - s.curve_rising_secs as i64 * 1000));
         if now_real <= before {
@@ -327,8 +328,9 @@ pub fn proof_momentum(p: &ProofMomentum, trades: &[Trade], c: &CoinInfo, now_ms:
         return wait(format!("progress {prog:.0}% (needs {:.0} to {:.0}%)", p.min_progress_pct, p.max_progress_pct));
     }
     let buyers = buyers_between(trades, c.creator, i64::MIN, now_ms);
-    if buyers < p.min_buyers {
-        return wait(format!("{buyers} unique buyers (needs {})", p.min_buyers));
+    let need = crate::launch_boost::relieve(p.min_buyers, c.boost_pts);
+    if buyers < need {
+        return wait(format!("{buyers} unique buyers (needs {need})"));
     }
     let (ratio, buys, sells) = count_ratio(trades, now_ms, p.ratio_window_secs);
     if ratio < p.min_buy_sell_ratio {
@@ -409,8 +411,9 @@ pub fn attention_early(a: &AttentionEarly, trades: &[Trade], c: &CoinInfo, now_m
         return wait(format!("progress {prog:.0}% (needs {:.0} to {:.0}%)", a.min_progress_pct, a.max_progress_pct));
     }
     let buyers = buyers_between(trades, c.creator, now_ms - a.window_secs as i64 * 1000, now_ms);
-    if buyers < a.min_buyers {
-        return wait(format!("{buyers} buyers in {} s (needs {})", a.window_secs, a.min_buyers));
+    let need = crate::launch_boost::relieve(a.min_buyers, c.boost_pts);
+    if buyers < need {
+        return wait(format!("{buyers} buyers in {} s (needs {need})", a.window_secs));
     }
     let (ratio, buys, sells) = count_ratio(trades, now_ms, a.window_secs);
     if ratio < a.min_buy_sell_ratio {
@@ -457,8 +460,9 @@ pub fn quick_scalp(q: &QuickScalp, trades: &[Trade], c: &CoinInfo, now_ms: i64) 
         return if prog >= 90.0 { reject("already at the graduation line") } else { wait(format!("progress {prog:.0}% (needs under {:.0}%)", q.max_progress_pct)) };
     }
     let buyers = buyers_between(trades, c.creator, now_ms - q.window_secs as i64 * 1000, now_ms);
-    if buyers < q.min_buyers {
-        return wait(format!("{buyers} buyers in {} s (needs {})", q.window_secs, q.min_buyers));
+    let need = crate::launch_boost::relieve(q.min_buyers, c.boost_pts);
+    if buyers < need {
+        return wait(format!("{buyers} buyers in {} s (needs {need})", q.window_secs));
     }
     let (ratio, buys, sells) = count_ratio(trades, now_ms, q.window_secs);
     if ratio < q.min_buy_sell_ratio {
@@ -508,8 +512,9 @@ pub fn setuh_dip(d: &SetuhDip, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> O
         *counts.entry(t.user.as_str()).or_default() += 1;
     }
     let real = counts.values().filter(|n| **n < d.bot_trade_count).count() as u32;
-    if real < d.min_traders {
-        return wait(format!("{real} real traders (needs {})", d.min_traders));
+    let need = crate::launch_boost::relieve(d.min_traders, c.boost_pts);
+    if real < need {
+        return wait(format!("{real} real traders (needs {need})"));
     }
     let mcap = last.mcap_sol();
     if mcap < d.min_mcap_sol {
@@ -549,7 +554,7 @@ pub fn monty_dip(m: &MontyDip, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> O
     let mut at = (now_ms - span).max(c.t0 + m.signal_window_secs as i64 * 1000);
     while at <= now_ms {
         let b = buyers_between(trades, c.creator, at - m.signal_window_secs as i64 * 1000, at);
-        if b >= m.signal_buyers {
+        if b >= crate::launch_boost::relieve(m.signal_buyers, c.boost_pts) {
             let (r, _, _) = count_ratio(trades, at, m.signal_window_secs);
             if r >= m.signal_ratio {
                 sig = Some(at);
@@ -643,8 +648,9 @@ pub fn meta_beta(b: &MetaBeta, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> O
     }
     let w = b.window_secs as i64 * 1000;
     let buyers = buyers_between(trades, c.creator, now_ms - w, now_ms);
-    if buyers < b.min_buyers {
-        return wait(format!("{buyers} buyers in {} s (needs {})", b.window_secs, b.min_buyers));
+    let need = crate::launch_boost::relieve(b.min_buyers, c.boost_pts);
+    if buyers < need {
+        return wait(format!("{buyers} buyers in {} s (needs {need})", b.window_secs));
     }
     let buys = |from: i64, to: i64| trades.iter().filter(|t| t.is_buy && t.user != c.creator && t.recv_ms > from && t.recv_ms <= to).count();
     let (now_buys, before) = (buys(now_ms - w, now_ms), buys(now_ms - 2 * w, now_ms - w));

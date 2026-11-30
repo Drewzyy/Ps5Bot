@@ -159,6 +159,9 @@ pub fn apply_user_overrides(cfg: &mut Config, db: &Db) {
     if let Some(r) = db.kv_get("recorder.settings").and_then(|j| serde_json::from_str::<crate::config::RecorderCfg>(&j).ok()) {
         cfg.recorder = r;
     }
+    if let Some(v) = db.kv_get("boost.enabled") {
+        cfg.post_grad_boost.enabled = v == "1";
+    }
     if let Some(p) = db.kv_get("paperfill").and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()) {
         let f = |k: &str, d: f64| p[k].as_f64().unwrap_or(d);
         let cand = crate::paper::FillParams { buy_fail_pct: f("buyFailPct", cfg.paper_fill.buy_fail_pct), sell_fail_pct: f("sellFailPct", cfg.paper_fill.sell_fail_pct), delay_ms_min: f("delayMsMin", cfg.paper_fill.delay_ms_min as f64) as u32, delay_ms_max: f("delayMsMax", cfg.paper_fill.delay_ms_max as f64) as u32, slippage_cap_pct: f("slippageCapPct", cfg.paper_fill.slippage_cap_pct) };
@@ -240,6 +243,50 @@ struct LifeCoin {
     x_recorded: bool,
     /// The coin's description has been given to the meta clustering.
     desc_set: bool,
+    /// Launch metadata and proven creator boost points (SPEC 6g), measured once when the coin's links are known.
+    boost: Option<LaunchMeta>,
+}
+
+/// What the launch itself and the creator's record say about a coin (SPEC 6g).
+#[derive(Debug, Clone)]
+struct LaunchMeta {
+    facts: crate::launch_boost::LaunchFacts,
+    boost: crate::launch_boost::Boost,
+    dep: crate::deployers::Judgement,
+}
+
+impl LaunchMeta {
+    /// Score points the coin gets: the launch metadata boost plus the proven creator boost.
+    fn points(&self) -> f64 {
+        self.boost.points + self.dep.boost_points
+    }
+}
+
+fn launch_and_creator(ctx: &Ctx, t: &FeedMsg, links: &crate::shield::rules::SocialLinks, now: i64) -> LaunchMeta {
+    let (lb, dp) = ctx.trader.boost_cfgs();
+    launch_and_creator_with(ctx, t, links, now, &lb, &dp)
+}
+
+fn launch_and_creator_with(ctx: &Ctx, t: &FeedMsg, links: &crate::shield::rules::SocialLinks, now: i64, lb: &crate::config::LaunchBoostCfg, dp: &crate::config::DeployerCfg) -> LaunchMeta {
+    let facts = crate::launch_boost::facts(links, t.market_cap_sol);
+    let boost = crate::launch_boost::boost(&facts, lb);
+    let dep = crate::deployers::judge(&ctx.db, dp, &t.trader_public_key, &t.mint, now, ctx.cfg.filters.funder.hub_creators as usize);
+    LaunchMeta { facts, boost, dep }
+}
+
+/// The plain reason a creator rule stops this coin (reputation block or serial launcher), if one does.
+fn creator_rule_block(m: &LaunchMeta) -> Option<String> {
+    m.dep.block.clone().or_else(|| m.dep.serial_skip.clone())
+}
+
+fn launch_features(m: &LaunchMeta, f: &mut EntryFeatures) {
+    f.launch_boost = m.boost.points;
+    f.telegram = m.facts.telegram;
+    f.socials = m.facts.socials;
+    f.init_mcap_sol = m.facts.init_mcap_sol;
+    f.deployer_tier = if m.dep.building { format!("{} (building)", m.dep.tier.name()) } else { m.dep.tier.name().to_string() };
+    f.deployer_boost = m.dep.boost_points;
+    f.creator_launches_1h = m.dep.serial_other;
 }
 
 impl Ctx {
@@ -310,6 +357,8 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     // the Strategy Lab replays these same recorded files (SPEC 6d); the last result is shown again after a restart
     let lab = crate::lab::Lab::new(db.clone(), hub.clone(), opts.config.clone(), rec_dir.clone());
     lab.emit();
+    // the paper lane for the first minutes after a coin graduates to PumpSwap (SPEC 6g): off by default, detects BOOST first
+    let boost_lane = crate::boost_lane::BoostLane::new(opts.config.post_grad_boost.clone(), opts.config.fees.clone(), db.clone(), Arc::new(crate::boost_lane::RpcChain(rpc.clone())), Arc::new(crate::boost_lane::DexPools));
     let trader = Trader::new(opts.config.clone(), db.clone(), hub.clone(), feed, if opts.replay.is_some() { None } else { Some(rpc.clone()) }, sol_usd, std::path::PathBuf::from(&opts.logs_dir), opts.replay.is_some());
     if opts.clear_halt {
         trader.clear_halts();
@@ -336,7 +385,20 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         let replay = opts.replay.is_some();
         let rec2 = recorder.clone();
         let lab2 = lab.clone();
+        let boost2 = boost_lane.clone();
         hub.set_command_handler(Arc::new(move |cmd| match cmd {
+            // Settings > Strategy Lab: the post-grad-boost lane switch (`boost-set:on|off`)
+            c if c.starts_with("boost-set:") => match &c["boost-set:".len()..] {
+                "on" => {
+                    boost2.set_enabled(true);
+                    "post-grad-boost is on (paper). It still waits until the BOOST buy-and-burn has been seen.".to_string()
+                }
+                "off" => {
+                    boost2.set_enabled(false);
+                    "post-grad-boost is off".to_string()
+                }
+                _ => "use on or off".to_string(),
+            },
             "kill" => tr.kill("dashboard"),
             "resume" => tr.resume_trading("dashboard"),
             "kill-state" => tr.kill_state().text,
@@ -407,6 +469,16 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 let text: String = c["activity-note:".len()..].chars().take(200).collect();
                 hub2.emit(EngineEvent::Activity { ts: now_ms(), agent: AgentId::Executor, text: text.clone(), mint: None, source_url: None });
                 text
+            }
+            c if c.starts_with("lab-sweep:") => {
+                #[derive(serde::Deserialize, Default)]
+                #[serde(default)]
+                struct P {
+                    lane: String,
+                    days: u32,
+                }
+                let p: P = serde_json::from_str(&c["lab-sweep:".len()..]).unwrap_or_default();
+                lab2.start_sweep(p.lane, p.days, now_ms())
             }
             c if c.starts_with("lab-compare:") => {
                 #[derive(serde::Deserialize, Default)]
@@ -516,7 +588,8 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
     });
 
     tokio::spawn(life_loop(ctx.clone(), stop.clone()));
-    tokio::spawn(market_loop(ctx.clone(), stop.clone()));
+    tokio::spawn(market_loop(ctx.clone(), boost_lane.clone(), stop.clone()));
+    tokio::spawn(boost_loop(ctx.clone(), boost_lane.clone(), stop.clone()));
     status(&hub, AgentId::TopGainers, StatusColor::Grey, "Not active yet (later version)");
     xmon.tick(now_ms());
     status(&hub, AgentId::TopTraderMonitor, StatusColor::Grey, "Off in version 1");
@@ -544,8 +617,13 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         tokio::select! {
             _ = stop.changed() => { if *stop.borrow() { break; } }
             m = rx.recv() => match m {
-                Some(Incoming::Create(t)) => { tokio::spawn(process_token(ctx.clone(), t)); }
+                Some(Incoming::Create(t)) => {
+                    crate::deployers::record_create(&db, &t.mint, &t.trader_public_key, now_ms());
+                    tokio::spawn(process_token(ctx.clone(), t));
+                }
                 Some(Incoming::Migrate(t)) => {
+                    crate::deployers::record_migration(&db, &t.mint, now_ms());
+                    boost_lane.on_migration(&t.mint, &db.token_symbol(&t.mint), now_ms());
                     trader.on_migration(&t.mint);
                     hub.emit(EngineEvent::Activity { ts: now_ms(), agent: AgentId::MemecoinMonitor, text: format!("Migration to the DEX seen: {}", short_mint(&t.mint)), mint: Some(t.mint.clone()), source_url: None });
                 }
@@ -866,10 +944,13 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
     let mcfg = &main_t.cfg;
     // X Monitor: whatever the extension has read by now. Not ready, failed or stale means "unknown": no points and no block.
     let xe = ctx.xmon.evaluate(&t.mint, now);
-    let sc = picker::with_x(picker::score_with(&obs, mcfg, &main_t.weights), &xe, mcfg.observation.min_score);
+    // launch metadata and the creator's record (SPEC 6g): a bounded boost on the score, a block for a bad creator, a skip for a serial launcher
+    let lm = launch_and_creator_with(&ctx, &t, &facts.links, now, &mcfg.launch_boost, &mcfg.deployers);
+    let sc = picker::with_boost(picker::score_with(&obs, mcfg, &main_t.weights), lm.points(), &xe, mcfg.observation.min_score);
     let shadow_sc = if ctx.trader.shadow_active() {
         let st = ctx.trader.lane_tuned(learning::SHADOW_LANE);
-        Some(picker::with_x(picker::score_with(&obs, &st.cfg, &st.weights), &xe, st.cfg.observation.min_score))
+        let slm = launch_and_creator_with(&ctx, &t, &facts.links, now, &st.cfg.launch_boost, &st.cfg.deployers);
+        Some(picker::with_boost(picker::score_with(&obs, &st.cfg, &st.weights), slm.points(), &xe, st.cfg.observation.min_score))
     } else {
         None
     };
@@ -887,6 +968,11 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
         let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &facts.launch_trades, create_slot: facts.create_slot, has_telegram: !facts.links.telegram.is_empty(), creator_bad: bad.as_deref(), ..Default::default() };
         let f = crate::strategies::features(&trades, &info, now, &ctx.cfg.strategies.breakout);
         ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "lane-features".into(), outcome: "pass".into(), reason: String::new(), detail: serde_json::to_string(&f).unwrap_or_default(), verdict: String::new() });
+        // launch metadata, the creator's tier and the serial-launch count, logged for EVERY coin that reaches the end of the watch (SPEC 6g)
+        let meta_json = serde_json::json!({ "telegram": lm.facts.telegram, "socials": lm.facts.socials, "initMcapSol": lm.facts.init_mcap_sol, "launchBoost": lm.boost.points, "deployerTier": lm.dep.tier.name(), "deployerBuilding": lm.dep.building, "deployerBoost": lm.dep.boost_points, "creatorLaunches": lm.dep.stats.launches, "creatorBonds": lm.dep.stats.bonds, "creatorLaunches1h": lm.dep.serial_other, "serialSkip": lm.dep.serial_skip.is_some(), "block": lm.dep.block.is_some() });
+        ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "launch-meta".into(), outcome: if creator_rule_block(&lm).is_some() { "block" } else { "pass" }.into(), reason: if lm.dep.block.is_some() { "DEPLOYER_BLOCK".into() } else if lm.dep.serial_skip.is_some() { "SERIAL_LAUNCHER".into() } else { String::new() }, detail: meta_json.to_string(), verdict: String::new() });
+        // Block-0 fee impact: the first buy slot and the creation-block buyers' share, logged now so before and after Dec 4 2026 can be compared
+        crate::block0::observe(&ctx.db, &ctx.cfg.block0, &t, &trades, &facts, now);
     }
 
     // serial rugger bookkeeping and "seen trending"
@@ -934,6 +1020,14 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
     if let Some((code, text)) = &sig_block {
         if picked || dip_eligible || shadow_picked {
             gates.push(format!("Scam Shield signal: {code} ({text})"));
+        }
+        picked = false;
+        dip_eligible = false;
+        shadow_picked = false;
+    }
+    if let Some(why) = creator_rule_block(&lm) {
+        if picked || dip_eligible || shadow_picked {
+            gates.push(format!("Creator rule: {why}"));
         }
         picked = false;
         dip_eligible = false;
@@ -1034,7 +1128,8 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
         v
     };
     ctx.db.insert_score(now, &t.mint, &t.symbol, sc.score, picked, &gate_labels, trades.len() as u32, obs.unique_buyers);
-    let features = EntryFeatures { score: sc.score, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)), ..Default::default() };
+    let mut features = EntryFeatures { score: sc.score, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)), ..Default::default() };
+    launch_features(&lm, &mut features);
     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: sc.score, features, size_factor };
     // A coin that scored high and was still not bought is a "missed coin": watch what it did for 5 minutes.
     if sc.score >= MISSED_MIN_SCORE && !picked {
@@ -1181,7 +1276,7 @@ fn creator_reputation(ctx: &Ctx, creator: &str) -> Option<String> {
 
 fn life_register(ctx: &Ctx, t: &FeedMsg, t0: i64, shield: ShieldVerdict, until: i64) {
     ctx.trader.metas.register(&t.mint, &t.symbol, &t.name, t0);
-    ctx.life.lock().unwrap().entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false, desc_set: false });
+    ctx.life.lock().unwrap().entry(t.mint.clone()).or_insert_with(|| LifeCoin { t: t.clone(), t0, until, shield, done: Default::default(), closest: Default::default(), seen_version: u64::MAX, x_recorded: false, desc_set: false, boost: None });
 }
 
 fn life_set_verdict(ctx: &Ctx, mint: &str, v: ShieldVerdict) {
@@ -1226,10 +1321,22 @@ async fn life_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
 // ------------------------------------------------------------------ market mode and metas (SPEC 6e)
 
 /// Every 10 s: cluster the live coins into themes and metas. Every `marketMode.intervalSecs` (10 minutes): read the market and set the mode.
-async fn market_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
+/// The post-grad-boost lane: detection of the BOOST buy-and-burn and the paper entries and exits, every 2 seconds (SPEC 6g).
+async fn boost_loop(ctx: Arc<Ctx>, lane: Arc<crate::boost_lane::BoostLane>, mut stop: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tokio::select! {
+            _ = stop.changed() => { if *stop.borrow() { return; } }
+            _ = tick.tick() => {}
+        }
+        lane.tick(now_ms(), !ctx.trader.is_killed() && !ctx.trader.is_updating()).await;
+    }
+}
+
+async fn market_loop(ctx: Arc<Ctx>, boost: Arc<crate::boost_lane::BoostLane>, mut stop: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let started = now_ms();
-    let (mut last_meta, mut last_mode) = (0i64, 0i64);
+    let (mut last_meta, mut last_mode, mut last_insights) = (0i64, 0i64, 0i64);
     loop {
         tokio::select! {
             _ = stop.changed() => { if *stop.borrow() { return; } }
@@ -1239,6 +1346,10 @@ async fn market_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
         if now - last_meta >= 10_000 {
             last_meta = now;
             meta_tick(&ctx, now);
+        }
+        if now - last_insights >= 30_000 {
+            last_insights = now;
+            ctx.hub.emit(EngineEvent::Insights(Box::new(crate::insights::build(&ctx.db, &ctx.cfg, &boost, now))));
         }
         let every = ctx.cfg.market_mode.interval_secs as i64 * 1000;
         if ctx.cfg.market_mode.enabled && ((last_mode == 0 && now - started >= 15_000) || (last_mode > 0 && now - last_mode >= every)) {
@@ -1321,6 +1432,12 @@ async fn market_tick(ctx: &Arc<Ctx>, now: i64) {
     if !recent.is_empty() {
         inp.win_trades = recent.len() as u32;
         inp.win_rate_pct = Some(recent.iter().filter(|p| **p > 0.0).count() as f64 / recent.len() as f64 * 100.0);
+    }
+    // 6. the daily graduation rate from our own create and migration events (needs the baseline to cover about three days)
+    if crate::deployers::history_days(&ctx.db, now) >= 3.0 {
+        let day = 86_400_000;
+        inp.grad_recent = Some(crate::deployers::launches_and_grads(&ctx.db, now - day, now));
+        inp.grad_base = Some(crate::deployers::launches_and_grads(&ctx.db, now - 7 * day, now - day));
     }
     let r = crate::market_mode::evaluate(c, &inp);
     let changed = ctx.trader.set_market_mode(&r, now);
@@ -1429,6 +1546,12 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
     let launch_trades = facts0.as_ref().map(|f| f.launch_trades.clone()).unwrap_or_default();
     let create_slot = facts0.as_ref().and_then(|f| f.create_slot);
     let has_telegram = facts0.as_ref().map(|f| !f.links.telegram.is_empty()).unwrap_or(false);
+    // launch metadata and creator reputation: measured once, when the coin's links are known (or the coin is old enough that they never will be)
+    if c.boost.is_none() && (facts0.is_some() || now - c.t0 > 60_000) {
+        let links = facts0.as_ref().map(|f| f.links.clone()).unwrap_or_default();
+        c.boost = Some(launch_and_creator(ctx, &t, &links, now));
+    }
+    let boost_pts = c.boost.as_ref().map(|b| b.points()).unwrap_or(0.0);
     // X community score and the running bar for the attention lanes (unknown stays None and never passes)
     let (mut x_score, mut x_bar) = (None, None);
     let (mut x_community, mut ca_confirmed) = (None, None);
@@ -1458,7 +1581,7 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         Some(f.holders.iter().filter(|h| !f.excluded.contains(&h.owner)).map(|h| h.pct).fold(0.0, f64::max))
     });
     let insiders_pct = facts0.as_ref().and_then(|f| if f.holders.is_empty() { None } else { Some(f.holders.iter().filter(|h| h.insider).map(|h| h.pct).sum::<f64>()) });
-    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref(), creator_initial_tokens: t.initial_buy, x_score, x_bar, top_holder_pct, x_community, ca_confirmed, insiders_pct, sol_usd: ctx.trader.sol_usd(), fee_pct: ctx.cfg.fees.model_pump_fun_pct_per_side, meta: ctx.trader.metas.ctx_for(&t.mint) };
+    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref(), creator_initial_tokens: t.initial_buy, x_score, x_bar, top_holder_pct, x_community, ca_confirmed, insiders_pct, sol_usd: ctx.trader.sol_usd(), fee_pct: ctx.cfg.fees.model_pump_fun_pct_per_side, meta: ctx.trader.metas.ctx_for(&t.mint), boost_pts };
     let mut veto: Option<Result<f64, String>> = None; // computed once a tick, only when a lane wants in
     for style in &styles {
         if c.done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() || ctx.trader.mode_pauses(style) {
@@ -1513,7 +1636,10 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                         let age_secs = (now - t0) as f64 / 1000.0;
                         let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
                         let xe = ctx.xmon.evaluate(&t.mint, now);
-                        let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)), ..Default::default() };
+                        let mut features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)), ..Default::default() };
+                        if let Some(m) = &c.boost {
+                            launch_features(m, &mut features);
+                        }
                         let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
                         lane_decision(ctx, &t, style, "pass", "", &format!("Entry: {detail}"));
                         ctx.hub.log(format!("TRADE[{style}] {} {detail}", t.symbol));
@@ -1563,7 +1689,10 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                 if let Ok(size_factor) = v {
                     let age_secs = (now - t0) as f64 / 1000.0;
                     let obs = picker::observe(&trades, &t.trader_public_key, t.initial_buy, launch_price, 0.0, age_secs, now);
-                    let features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: None, ..Default::default() };
+                    let mut features = EntryFeatures { score: 0.0, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age_secs, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: None, ..Default::default() };
+                    if let Some(m) = &c.boost {
+                        launch_features(m, &mut features);
+                    }
                     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
                     if let Some(Ok(sp)) = crate::setups::setup_for(style, &sst, &trades, &info, now) {
                         if let Some(pl) = sp.plan {
@@ -1699,6 +1828,11 @@ async fn coin_signals_at_decision(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], fact
 /// What every strategy lane must pass before a buy, the same as the other lanes: Scam Shield's graded launch-slot check, pre-buy rules,
 /// the RugCheck verdict (or the half-size on-chain fallback), and X Monitor. Ok(size factor) or Err(plain reason).
 async fn shared_veto(ctx: &Ctx, t: &FeedMsg, trades: &[Trade], facts: &mut ChainFacts) -> Result<f64, String> {
+    // the creator's record and the serial-launch screen (SPEC 6g), on the creator as it is now
+    let lm = launch_and_creator(ctx, t, &facts.links, now_ms());
+    if let Some(why) = creator_rule_block(&lm) {
+        return Err(format!("Creator rule: {why}"));
+    }
     let curve = trades.iter().max_by_key(|x| (x.slot, x.recv_ms)).map(|l| crate::curve::Curve { v_sol: l.v_sol, v_tokens: l.v_tokens, real_sol: l.real_sol });
     let (_, grade) = ctx.shield.launch_grade(&t.trader_public_key, trades, facts, curve);
     if grade.blocks() {

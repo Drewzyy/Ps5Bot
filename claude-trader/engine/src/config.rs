@@ -32,6 +32,18 @@ pub struct Config {
     /// Selling in pieces when one sell would move the curve price (SPEC 6e).
     #[serde(default)]
     pub slicing: SliceCfg,
+    /// Launch metadata score boost: Telegram link, number of social links, initial market cap (SPEC 6g). A bounded boost, never a lane.
+    #[serde(default)]
+    pub launch_boost: LaunchBoostCfg,
+    /// Deployer reputation table and the serial-launch screen (SPEC 6g), built from our own create and migration events.
+    #[serde(default)]
+    pub deployers: DeployerCfg,
+    /// Block-0 fee impact measurement (SPEC 6g). Measurement only: nothing trades on it.
+    #[serde(default)]
+    pub block0: Block0Cfg,
+    /// The paper lane for the window right after a coin graduates to PumpSwap (SPEC 6g). Off by default.
+    #[serde(default)]
+    pub post_grad_boost: PostGradBoost,
 }
 
 /// The raw feed recorder. Files live in the app data folder under `recordings/`.
@@ -962,6 +974,12 @@ pub struct MarketModeCfg {
     pub baseline_days: u32,
     /// A baseline needs at least this many coins, or the trench factors count 0 and say so.
     pub min_baseline_coins: u32,
+    /// The daily graduation rate (graduations over launches, from our own create and migration events): the last 24 hours against the
+    /// baseline. At or under the cold ratio is -1 point, at or over the hot ratio is +1 point. Needs `gradRateMinLaunches` launches in the
+    /// last 24 hours and in the baseline, else it counts 0 and says so.
+    pub grad_rate_cold_ratio: f64,
+    pub grad_rate_hot_ratio: f64,
+    pub grad_rate_min_launches: u32,
 }
 
 impl Default for MarketModeCfg {
@@ -991,6 +1009,9 @@ impl Default for MarketModeCfg {
             recent_hours: 6,
             baseline_days: 7,
             min_baseline_coins: 200,
+            grad_rate_cold_ratio: 0.6,
+            grad_rate_hot_ratio: 1.5,
+            grad_rate_min_launches: 300,
         }
     }
 }
@@ -1794,6 +1815,7 @@ impl Config {
         if m.interval_secs < 30 || !(0.0..=1.0).contains(&m.cold_size_mult) || m.cold_size_mult <= 0.0 || !(0.0..=1.0).contains(&m.cold_open_mult) || m.cold_open_mult <= 0.0 || m.hot_points <= 0.0 || m.cold_points <= 0.0 || m.recent_hours == 0 || m.baseline_days == 0 || m.win_rate_hours == 0 {
             return Err("marketMode: the interval is at least 30 s, the Cold size and open multipliers are above 0 and at most 1 (it can only reduce risk), the point lines are above 0, the windows above 0".into());
         }
+        self.validate_6g()?;
         let s = &self.slicing;
         if s.trigger_impact_pct <= 0.0 || s.chunk_impact_pct <= 0.0 || s.chunk_impact_pct > s.trigger_impact_pct || s.max_chunks < 2 || s.gap_secs_min > s.gap_secs_max {
             return Err("slicing: the piece impact must be above 0 and not above the trigger, at least 2 pieces, the gap range ascending".into());
@@ -1980,5 +2002,152 @@ mod tests {
             assert!(Config::from_json(&CONFIG.replace(from, to)).is_err(), "{to}");
         }
         assert!(Config::from_json(&CONFIG.replace("\"laneOptions\": {}", "\"laneOptions\": { \"quick-scalp\": { \"requireStructure\": true, \"recheck\": true, \"preset\": \"tjr\" } }")).is_ok());
+    }
+}
+
+
+// ---------------------------------------------------------------- launch metadata boost, deployer reputation, block 0, post-grad-boost (SPEC 6g)
+
+/// A bounded score boost from launch metadata (arXiv 2607.02823: a Telegram link, the number of social links, an initial market cap
+/// above 30 SOL). It is a boost on top of a score, never a lane, and never carries a coin over the bar alone. The learning loop may move
+/// `maxPoints` by up to 20% but never above the hard cap of 8 points.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct LaunchBoostCfg {
+    pub enabled: bool,
+    /// Points a coin with a Telegram link, all three social links and an initial market cap over the line gets. Hard cap 8.
+    pub max_points: f64,
+    /// How the points split: Telegram, the number of links (0 to 3, a third each), the initial market cap. Only the shares matter.
+    pub telegram_share: f64,
+    pub socials_share: f64,
+    pub mcap_share: f64,
+    pub min_initial_mcap_sol: f64,
+}
+
+/// The most the launch metadata boost can ever add (a hard limit, not a setting).
+pub const LAUNCH_BOOST_HARD_MAX: f64 = 8.0;
+/// The most the proven deployer boost can ever add (a hard limit, not a setting).
+pub const DEPLOYER_BOOST_HARD_MAX: f64 = 6.0;
+
+impl Default for LaunchBoostCfg {
+    fn default() -> Self {
+        LaunchBoostCfg { enabled: true, max_points: 8.0, telegram_share: 3.0, socials_share: 3.0, mcap_share: 2.0, min_initial_mcap_sol: 30.0 }
+    }
+}
+
+/// The deployer reputation table (madeonsol cutoffs: a vendor claim without published method) and the serial-launch screen
+/// (arXiv 2610.41597: most collapses are one creator wallet; the one-hour and two-coin numbers are ours).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct DeployerCfg {
+    pub enabled: bool,
+    /// The table says "building" until our own create events cover this many days.
+    pub history_days_needed: u32,
+    pub recent_days: u32,
+    pub proven_min_launches: u32,
+    pub proven_min_bonds: u32,
+    pub proven_lifetime_rate_pct: f64,
+    pub proven_recent_rate_pct: f64,
+    pub good_min_launches: u32,
+    pub good_min_bonds: u32,
+    pub good_lifetime_rate_pct: f64,
+    pub good_recent_rate_pct: f64,
+    /// Score points for a proven creator (hard cap 6).
+    pub proven_boost_points: f64,
+    /// A creator with at least this many launches and no bond at all is blocked.
+    pub block_min_launches: u32,
+    /// Serial-launch screen: skip a coin whose creator launched at least `serialMaxOther` other coins in the last `serialWindowMins`.
+    pub serial_enabled: bool,
+    pub serial_window_mins: u32,
+    pub serial_max_other: u32,
+}
+
+impl Default for DeployerCfg {
+    fn default() -> Self {
+        DeployerCfg {
+            enabled: true,
+            history_days_needed: 3,
+            recent_days: 30,
+            proven_min_launches: 5,
+            proven_min_bonds: 5,
+            proven_lifetime_rate_pct: 40.0,
+            proven_recent_rate_pct: 50.0,
+            good_min_launches: 3,
+            good_min_bonds: 3,
+            good_lifetime_rate_pct: 25.0,
+            good_recent_rate_pct: 30.0,
+            proven_boost_points: 4.0,
+            block_min_launches: 5,
+            serial_enabled: true,
+            serial_window_mins: 60,
+            serial_max_other: 2,
+        }
+    }
+}
+
+/// The block-0 fee on non-dev buys in the creation block starts on this day (announced, rate unpublished). We only measure before and after.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Block0Cfg {
+    pub enabled: bool,
+    /// UTC date (YYYY-MM-DD) the fee starts.
+    pub fee_start_date: String,
+    /// A coin counts as "bundled" when at least this many other wallets bought in the creation block.
+    pub bundle_min_wallets: u32,
+}
+
+impl Default for Block0Cfg {
+    fn default() -> Self {
+        Block0Cfg { enabled: true, fee_start_date: "2026-12-04".into(), bundle_min_wallets: 3 }
+    }
+}
+
+/// Paper lane `post-grad-boost`: after a coin graduates to PumpSwap, if the BOOST auto-buy (buy and burn) has been observed, buy within
+/// `entryWithinSecs` of the migration and sell at `exitAfterSecs` or at the stop. Off by default; it also stays out of every coin until
+/// the detector has seen `minObservations` boosts on coins we watched.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct PostGradBoost {
+    pub enabled: bool,
+    /// Watch migrated coins for the BOOST buy-and-burn even while the lane itself is off (a few node calls per migrated coin).
+    pub detect: bool,
+    pub style: String,
+    pub size_sol: f64,
+    pub entry_within_secs: u32,
+    pub exit_after_secs: u32,
+    pub stop_pct: f64,
+    pub max_open: u32,
+    /// Detector: how many migrated coins must show a buy-and-burn in their first minutes before the lane may trade.
+    pub min_observations: u32,
+    /// Seconds between price reads of a held coin.
+    pub poll_secs: u32,
+    /// How long after a migration a coin is watched for the boost.
+    pub detect_secs: u32,
+    /// PumpSwap fee per side (percent) in the paper fill.
+    pub pool_fee_pct_per_side: f64,
+}
+
+impl Default for PostGradBoost {
+    fn default() -> Self {
+        PostGradBoost { enabled: false, detect: true, style: "post-grad-boost".into(), size_sol: 0.1, entry_within_secs: 30, exit_after_secs: 300, stop_pct: 15.0, max_open: 2, min_observations: 3, poll_secs: 2, detect_secs: 300, pool_fee_pct_per_side: 0.25 }
+    }
+}
+
+impl Config {
+    /// Checks for the SPEC 6g settings.
+    pub fn validate_6g(&self) -> Result<(), String> {
+        let b = &self.launch_boost;
+        if !(0.0..=LAUNCH_BOOST_HARD_MAX).contains(&b.max_points) || b.telegram_share < 0.0 || b.socials_share < 0.0 || b.mcap_share < 0.0 || b.telegram_share + b.socials_share + b.mcap_share <= 0.0 {
+            return Err(format!("launchBoost: maxPoints must be between 0 and {LAUNCH_BOOST_HARD_MAX} (a hard cap) and the shares must not all be 0"));
+        }
+        let d = &self.deployers;
+        if !(0.0..=DEPLOYER_BOOST_HARD_MAX).contains(&d.proven_boost_points) || d.recent_days == 0 || d.serial_window_mins == 0 || d.serial_max_other == 0 || d.block_min_launches == 0 {
+            return Err(format!("deployers: provenBoostPoints must be between 0 and {DEPLOYER_BOOST_HARD_MAX} (a hard cap), the windows and counts above 0"));
+        }
+        let p = &self.post_grad_boost;
+        if p.size_sol <= 0.0 || p.exit_after_secs == 0 || p.stop_pct <= 0.0 || p.stop_pct >= 100.0 || p.poll_secs == 0 || p.max_open == 0 {
+            return Err("postGradBoost: the size, the exit time, the poll time and the open limit must be above 0 and the stop between 0 and 100".into());
+        }
+        Ok(())
     }
 }

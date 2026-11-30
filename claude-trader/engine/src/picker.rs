@@ -94,6 +94,8 @@ pub fn gate_label(g: &str) -> &'static str {
     } else if g.starts_with("feed down") { "Feed was down"
     } else if g.contains("rugcheck") || g.contains("on-chain") { "RugCheck or on-chain check failed"
     } else if g.starts_with("scam shield pre-buy") { "Scam Shield pre-buy check"
+    } else if g.starts_with("creator rule") { "Creator rule (reputation or serial launcher)"
+    } else if g.starts_with("score carried") { "Score carried only by the launch boost"
     } else if g.starts_with("x monitor block") { "Blocked by X Monitor"
     } else if g.starts_with("score below") { "Score too low"
     } else { "Other entry rule" }
@@ -178,6 +180,34 @@ pub fn with_x(base: Scored, x: &crate::xmon::score::XEval, min_score: f64) -> Sc
     let needs_x_alone = s.score >= min_score && base_score < floor;
     s.picked = s.score >= min_score && s.gates.is_empty() && !needs_x_alone;
     s
+}
+
+/// The most the launch metadata and proven creator boosts can add together (SPEC 6g): 8 plus 6 points.
+pub const MAX_BOOST_TOTAL: f64 = crate::config::LAUNCH_BOOST_HARD_MAX + crate::config::DEPLOYER_BOOST_HARD_MAX;
+
+/// Add the launch metadata and proven creator boost (SPEC 6g), then the X community points. Rules, all tested:
+/// - the boost is at most `MAX_BOOST_TOTAL` points whatever the config says;
+/// - it never changes an entry gate: every gate that failed still fails;
+/// - it can never carry a coin over the bar alone: the score without the boost must already be within `MAX_BOOST_TOTAL` of the bar and
+///   at least half of it;
+/// - zero points change nothing, so a coin without metadata scores exactly as before.
+pub fn with_boost(raw: Scored, points: f64, x: &crate::xmon::score::XEval, min_score: f64) -> Scored {
+    let pts = if points.is_finite() { points.clamp(0.0, MAX_BOOST_TOTAL) } else { 0.0 };
+    if pts <= 0.0 {
+        return with_x(raw, x, min_score);
+    }
+    let before = raw.score;
+    let mut s = raw;
+    s.parts.push(("launch metadata and creator", (pts * 10.0).round() / 10.0));
+    s.score = ((before + pts).min(100.0) * 10.0).round() / 10.0;
+    s.picked = s.score >= min_score && s.gates.is_empty();
+    let mut out = with_x(s, x, min_score);
+    let floor = (min_score - MAX_BOOST_TOTAL).max(min_score * 0.5);
+    if out.picked && before < floor {
+        out.picked = false;
+        out.gates.push("score carried only by the launch boost".into());
+    }
+    out
 }
 
 /// For the paper-only dip lane, which does not use the momentum entry gates: does the coin clear the bar with the same X rules
@@ -522,5 +552,53 @@ mod tests {
         assert!(!creator_gate(&dev_obs(supply * 0.0074, supply * 0.03)));
         // sold with nothing known to sell (holding unknown): treated as 100% of the bag, blocked
         assert!(creator_gate(&dev_obs(1_000_000.0, 0.0)));
+    }
+
+    #[test]
+    fn the_launch_boost_adds_points_and_zero_changes_nothing() {
+        use crate::xmon::score::XStatus::*;
+        let s = with_boost(base(74.0, &[]), 8.0, &xe(NoLink, 0), 80.0);
+        assert_eq!(s.score, 82.0);
+        assert!(s.picked);
+        assert!(s.parts.iter().any(|p| p.0 == "launch metadata and creator" && p.1 == 8.0));
+        let z = with_boost(base(74.0, &[]), 0.0, &xe(NoLink, 0), 80.0);
+        assert_eq!((z.score, z.picked), (74.0, false));
+        assert!(!z.parts.iter().any(|p| p.0 == "launch metadata and creator"));
+        assert_eq!(with_boost(base(88.0, &[]), 0.0, &xe(NoLink, 0), 80.0), with_x(base(88.0, &[]), &xe(NoLink, 0), 80.0));
+    }
+
+    #[test]
+    fn the_boost_is_bounded_never_loosens_a_gate_and_never_carries_a_coin_alone() {
+        use crate::xmon::score::XStatus::*;
+        // asked for 50 points, it gives at most 14
+        let s = with_boost(base(60.0, &[]), 50.0, &xe(NoLink, 0), 80.0);
+        assert_eq!(s.score, 74.0);
+        // a failed gate still fails
+        let g = with_boost(base(79.0, &["curve holds 1.0 SOL (needs 4-40)"]), 8.0, &xe(NoLink, 0), 80.0);
+        assert!(!g.picked);
+        // a coin 20 points under the bar is not carried over it: 60 + 14 = 74 never reaches 80, and 66 + 14 does only because 66 >= 80 - 14
+        assert!(with_boost(base(66.0, &[]), 50.0, &xe(NoLink, 0), 80.0).picked);
+        assert!(!with_boost(base(65.9, &[]), 50.0, &xe(NoLink, 0), 80.0).picked);
+        // with a low bar the half-of-the-bar floor applies
+        let low = with_boost(base(4.0, &[]), 14.0, &xe(NoLink, 0), 10.0);
+        assert!(!low.picked && low.gates.iter().any(|g| g.starts_with("score carried only")));
+        // the score never goes above 100
+        assert_eq!(with_boost(base(98.0, &[]), 8.0, &xe(NoLink, 0), 80.0).score, 100.0);
+    }
+
+    #[test]
+    fn the_boost_and_x_together_still_respect_the_floor() {
+        use crate::xmon::score::XStatus::*;
+        // raw 60 is 20 under the bar: boost 14 plus X 15 would make 89, but the raw score is under the floor of 66
+        let s = with_boost(base(60.0, &[]), 14.0, &xe(Ready, 15), 80.0);
+        assert!(!s.picked, "{s:?}");
+        let ok = with_boost(base(70.0, &[]), 8.0, &xe(Ready, 4), 80.0);
+        assert!(ok.picked, "{ok:?}");
+    }
+
+    #[test]
+    fn the_new_gate_texts_have_plain_labels() {
+        assert_eq!(gate_label("Creator rule: serial launcher"), "Creator rule (reputation or serial launcher)");
+        assert_eq!(gate_label("score carried only by the launch boost"), "Score carried only by the launch boost");
     }
 }

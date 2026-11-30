@@ -90,15 +90,18 @@ pub struct FeeModel {
 
 impl FeeModel {
     pub fn from_config(c: &Config) -> Self {
+        Self::from_fees(&c.fees)
+    }
+    pub fn from_fees(f: &crate::config::Fees) -> Self {
         FeeModel {
-            pump_pct: c.fees.model_pump_fun_pct_per_side,
-            creator_pct: c.fees.pump_fun_creator_pct_per_side,
-            jito_sol: c.fees.jito_tip_sol,
-            portal_pct: c.fees.pump_portal_pct_per_side,
-            priority_sol: c.fees.pump_portal_priority_fee_sol,
-            priority_cap_sol: c.fees.pump_portal_priority_fee_cap_sol,
+            pump_pct: f.model_pump_fun_pct_per_side,
+            creator_pct: f.pump_fun_creator_pct_per_side,
+            jito_sol: f.jito_tip_sol,
+            portal_pct: f.pump_portal_pct_per_side,
+            priority_sol: f.pump_portal_priority_fee_sol,
+            priority_cap_sol: f.pump_portal_priority_fee_cap_sol,
             base_tx_sol: BASE_TX_FEE_SOL,
-            block0_tax_pct: c.fees.block0_tax_bps as f64 / 100.0,
+            block0_tax_pct: f.block0_tax_bps as f64 / 100.0,
         }
     }
     /// Per-side percent fees for a trade made in the coin's creation slot by a wallet that owes the block 0 tax.

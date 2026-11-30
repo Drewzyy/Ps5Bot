@@ -357,6 +357,17 @@ impl Trader {
         self.lane(style).map(|l| l.tuned.read().unwrap().cfg.clone()).unwrap_or_else(|| self.cfg.clone())
     }
 
+    /// The launch boost and deployer settings the shared picker runs with (the main lane's learned values), without cloning the whole config.
+    pub fn boost_cfgs(&self) -> (crate::config::LaunchBoostCfg, crate::config::DeployerCfg) {
+        match self.lane("momentum") {
+            Some(l) => {
+                let t = l.tuned.read().unwrap();
+                (t.cfg.launch_boost.clone(), t.cfg.deployers.clone())
+            }
+            None => (self.cfg.launch_boost.clone(), self.cfg.deployers.clone()),
+        }
+    }
+
     pub fn lane_tuned(&self, style: &str) -> Tuned {
         self.lane(style).map(|l| l.tuned.read().unwrap().clone()).unwrap_or_else(|| Tuned::from_config(&self.cfg))
     }

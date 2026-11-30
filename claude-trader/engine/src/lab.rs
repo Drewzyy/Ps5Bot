@@ -143,6 +143,9 @@ pub struct LabView {
     /// The scam checks report card: per signal, the coins it flagged or blocked and how they did over the next 15 minutes.
     #[serde(default)]
     pub signal_card: Option<crate::signal_card::SignalCard>,
+    /// The last exit-tuning sweep (one lane, 378 trailing, hard and time stop settings, Holm corrected). Advice only.
+    #[serde(default)]
+    pub exit_sweep: Option<crate::sweep::SweepResult>,
     pub limits: String,
 }
 
@@ -317,7 +320,8 @@ impl Lab {
             let keep = std::mem::take(&mut v.lanes);
             let keep_cmp = v.exit_compare.take();
             let keep_card = v.signal_card.take();
-            *v = LabView { signal_card: keep_card, running: true, started_ms: now_ms, stage: "Reading the recorded files".into(), days_asked: days, limits: LIMITS.into(), min_trades: self.cfg.strategies.lab.min_trades, buy_fail_pct: self.cfg.strategies.lab.buy_fail_pct, sell_fail_pct: self.cfg.strategies.lab.sell_fail_pct, lanes: keep, exit_compare: keep_cmp, ..Default::default() };
+            let keep_sweep = v.exit_sweep.take();
+            *v = LabView { signal_card: keep_card, exit_sweep: keep_sweep, running: true, started_ms: now_ms, stage: "Reading the recorded files".into(), days_asked: days, limits: LIMITS.into(), min_trades: self.cfg.strategies.lab.min_trades, buy_fail_pct: self.cfg.strategies.lab.buy_fail_pct, sell_fail_pct: self.cfg.strategies.lab.sell_fail_pct, lanes: keep, exit_compare: keep_cmp, ..Default::default() };
         });
         self.emit();
         std::thread::spawn(move || {
@@ -384,6 +388,66 @@ impl Lab {
             lab.emit();
         });
         "Exit comparison started. It runs in the background.".into()
+    }
+
+    /// Sweep one lane's trailing stop, hard stop and time stop over its replayed entries (SPEC 6g). Runs in the background like a Lab run.
+    /// The result is advice: a surviving setting is stored for the learning loop, never applied here.
+    pub fn start_sweep(self: &Arc<Self>, lane: String, days: u32, now_ms: i64) -> String {
+        if !backtest::all_lanes(&self.cfg).iter().any(|l| *l == lane) {
+            return format!("Unknown lane {lane}.");
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return "A Lab run is already going.".into();
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        let lab = self.clone();
+        let days = if days > 0 { days } else { self.cfg.strategies.lab.default_days };
+        self.set(|v| {
+            v.running = true;
+            v.cancelled = false;
+            v.error = String::new();
+            v.started_ms = now_ms;
+            v.progress_pct = 0.0;
+            v.stage = format!("Sweeping exits for {}", lane_label(&lane));
+        });
+        self.emit();
+        std::thread::spawn(move || {
+            let res = lab.sweep_lane(&lane, days, now_ms);
+            if let Err(e) = res {
+                lab.set(|v| {
+                    v.error = e;
+                    v.stage = "Stopped".into();
+                });
+            }
+            lab.set(|v| {
+                v.running = false;
+                v.finished_ms = crate::rpc::now_ms();
+            });
+            lab.running.store(false, Ordering::SeqCst);
+            if let Ok(j) = serde_json::to_string(&lab.view()) {
+                lab.db.kv_set("lab.last", &j);
+            }
+            lab.emit();
+        });
+        "Exit sweep started. It runs in the background.".into()
+    }
+
+    fn sweep_lane(&self, lane: &str, days: u32, now_ms: i64) -> Result<(), String> {
+        let dir = self.rec_dir.clone().ok_or("The raw feed recording is off in this run, so there is nothing to replay.")?;
+        let from = if days > 0 { day_before(now_ms, days) } else { String::new() };
+        let rec = crate::recorder::read_dir(&dir, &from, "")?;
+        if rec.files == 0 {
+            return Err(format!("No recorded files in {}. Leave the app running a day or two first.", dir.display()));
+        }
+        let lab = &self.cfg.strategies.lab;
+        let r = crate::sweep::run(&rec, lane, &self.cfg, lab.delays_ms[0], lab.buy_fail_pct, lab.sell_fail_pct, &|d, t| self.set(|v| v.progress_pct = (d as f64 / t.max(1) as f64 * 100.0).min(99.0)), &self.cancel, now_ms);
+        crate::sweep::store(&self.db, &r);
+        self.set(|v| {
+            v.exit_sweep = Some(r);
+            v.progress_pct = 100.0;
+            v.stage = "Done".into();
+        });
+        Ok(())
     }
 
     fn compare(&self, lane: &str, days: u32, now_ms: i64) -> Result<(), String> {

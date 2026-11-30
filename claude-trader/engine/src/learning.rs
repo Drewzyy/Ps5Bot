@@ -82,6 +82,8 @@ pub const PARAMS: &[Param] = &[
     Param { key: "exits.trailingStopPct", label: "Trailing stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.exits.trailing_stop_pct, set: |t, v| t.cfg.exits.trailing_stop_pct = v },
     Param { key: "exits.softStopPct", label: "Soft stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.exits.soft_stop_pct, set: |t, v| t.cfg.exits.soft_stop_pct = v },
     Param { key: "exits.hardStopPct", label: "Hard stop (%)", integer: false, kind: Kind::Exit, get: |t| t.cfg.exits.hard_stop_pct, set: |t, v| t.cfg.exits.hard_stop_pct = v },
+    Param { key: "launchBoost.maxPoints", label: "Launch metadata boost (points)", integer: false, kind: Kind::Weight, get: |t| t.cfg.launch_boost.max_points, set: |t, v| t.cfg.launch_boost.max_points = v },
+    Param { key: "deployers.provenBoostPoints", label: "Proven creator boost (points)", integer: false, kind: Kind::Weight, get: |t| t.cfg.deployers.proven_boost_points, set: |t, v| t.cfg.deployers.proven_boost_points = v },
     Param { key: "weights.ratio", label: "Score weight: buy/sell ratio", integer: false, kind: Kind::Weight, get: |t| t.weights[0], set: |t, v| t.weights[0] = v },
     Param { key: "weights.buyers", label: "Score weight: unique buyers", integer: false, kind: Kind::Weight, get: |t| t.weights[1], set: |t, v| t.weights[1] = v },
     Param { key: "weights.priceChange", label: "Score weight: price change", integer: false, kind: Kind::Weight, get: |t| t.weights[2], set: |t, v| t.weights[2] = v },
@@ -516,6 +518,22 @@ pub struct EntryFeatures {
     /// The market mode (hot, normal or cold) when the trade was entered (SPEC 6e). Empty before the mode existed.
     #[serde(default)]
     pub market_mode: String,
+    /// Launch metadata of the coin and what the boost did (SPEC 6g). Logged so the learning loop can measure whether it helps.
+    #[serde(default)]
+    pub launch_boost: f64,
+    #[serde(default)]
+    pub telegram: bool,
+    #[serde(default)]
+    pub socials: u8,
+    #[serde(default)]
+    pub init_mcap_sol: f64,
+    /// The creator's tier (new, neutral, good, proven), the points a proven creator added, and the creator's other launches in the last hour.
+    #[serde(default)]
+    pub deployer_tier: String,
+    #[serde(default)]
+    pub deployer_boost: f64,
+    #[serde(default)]
+    pub creator_launches_1h: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1469,6 +1487,15 @@ impl Learner {
         } else {
             review_lane(&self.cfg, lane, &rows, &self.lane_baseline(lane), &cur, self.rules, &self.gate_stats(lane))
         };
+        if res.proposal.is_none() {
+            // the Strategy Lab's exit sweep (SPEC 6g): a setting that survived the multiple-testing correction becomes a proposal, and goes
+            // through the same 20% bound and the same test lane as every other change
+            let base = if lane == MAIN_LANE { self.baseline.clone() } else { self.lane_baseline(lane) };
+            if let Some(p) = sweep_proposal(&self.cfg, &self.db, lane, &base, &cur) {
+                res.notes.push("No trade pattern gave a change, so the Strategy Lab's exit sweep was used.".into());
+                res.proposal = Some(p);
+            }
+        }
         let busy = self.changes().iter().any(|c| c.lane == lane && (c.status == "shadow" || c.status == "awaiting-approval"));
         let mut fx = vec![];
         if let Some(p) = res.proposal.clone() {
@@ -2046,6 +2073,30 @@ fn trail_key(cfg: &Config, lane: &str) -> Option<&'static str> {
     }
 }
 
+/// A proposal from the Strategy Lab's exit sweep: the trailing stop (and for the momentum lane the hard stop) the sweep found better after
+/// the multiple-testing correction, moved toward at most 20% of the shipped value. None when the lane has no stored
+/// suggestion is missing, or when the lane is already there.
+pub fn sweep_proposal(cfg: &Config, db: &Db, lane: &str, baseline: &Tuned, current: &Tuned) -> Option<Proposal> {
+    let (s, diff, p_holm, trades) = crate::sweep::stored(db, lane)?;
+    let candidates: Vec<(&'static str, f64, &str)> = if lane == MAIN_LANE {
+        vec![("exits.trailingStopPct", s.trail_pct, "trailing stop"), ("exits.hardStopPct", s.hard_pct, "hard stop")]
+    } else {
+        trail_key(cfg, lane).map(|k| vec![(k, s.trail_pct, "trailing stop")]).unwrap_or_default()
+    };
+    for (key, want, what) in candidates {
+        let Some(p) = lane_param(cfg, lane, key) else { continue };
+        let before = (p.get)(current);
+        let after = clamp_of(p, baseline, want);
+        if (after - before).abs() < 1e-9 {
+            continue;
+        }
+        let evidence = format!("Strategy Lab exit sweep: {what} {} over {trades} replayed trades, {diff:+.2} points per trade better than the current exits, still better after the Holm correction over 378 settings (p {p_holm:.4}) and on the newest 30% of the trades. Replays are an upper bound.", trim(want));
+        let why = format!("Change {} from {} to {} (the sweep found {} better; the most allowed is 20% from the shipped value, and it is tested in the lane's test lane first).", p.label.to_lowercase(), trim(before), trim(after), trim(want));
+        return Some(Proposal { key: key.to_string(), label: p.label.into(), before, after, why, evidence: vec![evidence] });
+    }
+    None
+}
+
 /// The review of any lane other than momentum. Same rules as `review` (min sample, win-rate gap, P/L pointing the same way),
 /// on the lane's own trades, plus what its gates cost (near-miss coins). At most ONE change is proposed, from the lane's own
 /// whitelist, within 20% of its shipped value.
@@ -2470,6 +2521,70 @@ mod tests {
 
     fn base() -> Tuned {
         Tuned::from_config(&cfg())
+    }
+
+    // ---- the Strategy Lab's exit sweep, the launch boost and the deployer boost are inside the 20% rule
+
+    fn store_sweep(db: &Db, lane: &str, trail: f64, hard: f64) {
+        let r = crate::sweep::SweepResult { lane: lane.into(), trades: 80, built_ms: 1, baseline: crate::sweep::Setting { trail_pct: 25.0, hard_pct: -30.0, time_min: 10.0 }, suggested: Some(crate::sweep::Row { trail_pct: trail, hard_pct: hard, time_min: 10.0, diff_pct: 3.2, p_holm: 0.01, ..Default::default() }), ..Default::default() };
+        crate::sweep::store(db, &r);
+    }
+
+    #[test]
+    fn a_sweep_suggestion_becomes_a_bounded_proposal_for_the_learning_loop() {
+        let db = Db::open(":memory:").unwrap();
+        let b = base();
+        let cur = (param("exits.trailingStopPct").unwrap().get)(&b);
+        assert!(sweep_proposal(&cfg(), &db, MAIN_LANE, &b, &b).is_none(), "nothing stored, nothing proposed");
+        store_sweep(&db, MAIN_LANE, cur * 3.0, (param("exits.hardStopPct").unwrap().get)(&b));
+        let p = sweep_proposal(&cfg(), &db, MAIN_LANE, &b, &b).expect("a proposal");
+        assert_eq!(p.key, "exits.trailingStopPct");
+        // asked for three times the value, allowed 20% up
+        assert!((p.after - cur * 1.2).abs() < 0.01, "{p:?}");
+        assert!(check_proposal(&b, &b, &p.key, p.after).is_ok(), "the normal gatekeeper accepts it");
+        assert!(check_proposal(&b, &b, &p.key, cur * 3.0).is_err(), "and refuses the unbounded value");
+        assert!(p.evidence[0].contains("Holm") && p.why.contains("test lane"));
+        // already there: the next candidate (momentum: the hard stop) or nothing
+        store_sweep(&db, MAIN_LANE, cur, (param("exits.hardStopPct").unwrap().get)(&b) * 3.0);
+        let q = sweep_proposal(&cfg(), &db, MAIN_LANE, &b, &b).expect("hard stop proposal");
+        assert_eq!(q.key, "exits.hardStopPct");
+        assert!(check_proposal(&b, &b, &q.key, q.after).is_ok());
+        // no suggestion survived: the stored value is empty and nothing is proposed
+        crate::sweep::store(&db, &crate::sweep::SweepResult { lane: MAIN_LANE.into(), ..Default::default() });
+        assert!(sweep_proposal(&cfg(), &db, MAIN_LANE, &b, &b).is_none());
+    }
+
+    #[test]
+    fn a_strategy_lane_gets_its_own_trailing_stop_proposal_and_unlisted_lanes_none() {
+        let db = Db::open(":memory:").unwrap();
+        let c = cfg();
+        let b = Tuned::from_config(&c);
+        let key = trail_key(&c, "breakout").unwrap();
+        let p = lane_param(&c, "breakout", key).unwrap();
+        let cur = (p.get)(&b);
+        store_sweep(&db, "breakout", cur * 0.1, -20.0);
+        let r = sweep_proposal(&c, &db, "breakout", &b, &b).unwrap();
+        assert_eq!(r.key, key);
+        assert!((r.after - cur * 0.8).abs() < 0.01, "{r:?} {cur}");
+        assert!(check_lane_proposal(&c, "breakout", &b, &b, &r.key, r.after).is_ok());
+        // quick-scalp has no trailing stop key: no proposal
+        store_sweep(&db, "quick-scalp", 20.0, -20.0);
+        assert!(sweep_proposal(&c, &db, "quick-scalp", &b, &b).is_none());
+    }
+
+    #[test]
+    fn the_boost_points_can_only_move_within_20_percent_and_never_above_their_caps() {
+        let b = base();
+        let (lo, hi) = bounds(&b, "launchBoost.maxPoints").unwrap();
+        assert!((lo - 6.4).abs() < 1e-9 && (hi - 9.6).abs() < 1e-9);
+        assert!(check_proposal(&b, &b, "launchBoost.maxPoints", 6.5).is_ok());
+        assert!(check_proposal(&b, &b, "launchBoost.maxPoints", 6.0).is_err(), "more than 20% down");
+        assert!(check_proposal(&b, &b, "launchBoost.maxPoints", 9.0).is_err(), "above the hard cap of 8 points");
+        assert!(check_proposal(&b, &b, "deployers.provenBoostPoints", 3.5).is_ok());
+        assert!(check_proposal(&b, &b, "deployers.provenBoostPoints", 5.5).is_err(), "more than 20% up");
+        // and the creator and metadata boosts are not in any lane's whitelist except the shared picker's
+        assert!(param("launchBoost.maxPoints").is_some());
+        assert!(lane_param(&cfg(), "breakout", "launchBoost.maxPoints").is_none());
     }
 
     // ---- observations come from data

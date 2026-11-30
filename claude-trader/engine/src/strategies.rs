@@ -58,6 +58,8 @@ pub struct CoinInfo<'a> {
     pub fee_pct: f64,
     /// The coin's place in a narrative (None = no meta known: the meta lanes wait).
     pub meta: Option<crate::meta::MetaCtx>,
+    /// Launch metadata and proven creator boost points (SPEC 6g, at most 8 plus 6). A lane's buyer-count bar is lowered by that many percent.
+    pub boost_pts: f64,
 }
 
 fn progress_pct(real_sol: f64) -> f64 {
@@ -166,7 +168,7 @@ pub fn early_crowd(x: &EarlyCrowd, trades: &[Trade], c: &CoinInfo, now_ms: i64) 
     }
     let seen = trades;
     let traders = traders_in_first(&seen, c, x.decision_secs);
-    let need = x.min_traders.saturating_sub(if c.has_telegram { x.telegram_bonus_traders } else { 0 });
+    let need = crate::launch_boost::relieve(x.min_traders.saturating_sub(if c.has_telegram { x.telegram_bonus_traders } else { 0 }), c.boost_pts);
     if traders < need {
         return Verdict::Reject(format!("{traders} traders in the first {} s (needs {need})", x.decision_secs));
     }
@@ -280,8 +282,9 @@ pub fn second_wave(w: &SecondWave, trades: &[Trade], c: &CoinInfo, now_ms: i64) 
         return Verdict::Wait(format!("gave back {give:.0}% of its peak (needs over {:.0}%)", w.giveback_pct));
     }
     let (net, buyers) = flow(&seen, now_ms, w.flow_window_secs);
-    if net <= w.min_net_flow_sol || buyers < w.min_buyers {
-        return Verdict::Wait(format!("net flow {net:+.1} SOL and {buyers} buyers in {} s (needs over {} SOL and {})", w.flow_window_secs, w.min_net_flow_sol, w.min_buyers));
+    let need_buyers = crate::launch_boost::relieve(w.min_buyers, c.boost_pts);
+    if net <= w.min_net_flow_sol || buyers < need_buyers {
+        return Verdict::Wait(format!("net flow {net:+.1} SOL and {buyers} buyers in {} s (needs over {} SOL and {need_buyers})", w.flow_window_secs, w.min_net_flow_sol));
     }
     Verdict::Enter(format!("ran {mult:.1}x, gave back {give:.0}%, now {net:+.1} SOL net flow from {buyers} buyers in {} s", w.flow_window_secs))
 }

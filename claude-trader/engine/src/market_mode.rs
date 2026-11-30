@@ -56,6 +56,9 @@ pub struct Inputs {
     pub median_peak_mcap_base: Option<f64>,
     pub win_rate_pct: Option<f64>,
     pub win_trades: u32,
+    /// Launches and graduations (migrations) from our own events: the last 24 hours, and the six days before them (the baseline).
+    pub grad_recent: Option<(u32, u32)>,
+    pub grad_base: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -145,6 +148,21 @@ pub fn evaluate(c: &MarketModeCfg, i: &Inputs) -> Reading {
             }
         }
         _ => factor("Our win rate", 0.0, format!("Our win rate: {} closed trades so far, needs {} (counts 0)", i.win_trades, c.win_rate_min_trades)),
+    });
+    // 6. the daily graduation rate (graduations over launches, our own create and migration events), 24 h against the six days before
+    f.push(match (i.grad_recent, i.grad_base) {
+        (Some((rl, rg)), Some((bl, bg))) if rl >= c.grad_rate_min_launches && bl >= c.grad_rate_min_launches && bg > 0 => {
+            let (r, b) = (rg as f64 / rl as f64 * 100.0, bg as f64 / bl as f64 * 100.0);
+            let q = r / b;
+            if q <= c.grad_rate_cold_ratio {
+                factor("Graduation rate", -1.0, format!("Graduation rate: {r:.2}% of launches today against {b:.2}% before ({q:.2}x, at or under {}x), cold", c.grad_rate_cold_ratio))
+            } else if q >= c.grad_rate_hot_ratio {
+                factor("Graduation rate", 1.0, format!("Graduation rate: {r:.2}% of launches today against {b:.2}% before ({q:.2}x, at or over {}x), hot", c.grad_rate_hot_ratio))
+            } else {
+                factor("Graduation rate", 0.0, format!("Graduation rate: {r:.2}% of launches today against {b:.2}% before ({q:.2}x, normal)"))
+            }
+        }
+        _ => factor("Graduation rate", 0.0, "Graduation rate: our own create and migration history is still building (counts 0)".into()),
     });
     let points: f64 = f.iter().map(|x| x.points).sum();
     let mode = if points >= c.hot_points {
@@ -418,6 +436,8 @@ mod tests {
             median_peak_mcap_base: Some(40.0),
             win_rate_pct: Some(win),
             win_trades: 40,
+            grad_recent: None,
+            grad_base: None,
         }
     }
 
@@ -425,7 +445,7 @@ mod tests {
     fn a_falling_sol_thin_trench_and_losing_lanes_make_it_cold() {
         let r = evaluate(&cfg(), &full(-8.0, -15.0, 60.0, 0.5, 0.7, 20.0));
         assert_eq!(r.mode, Mode::Cold, "{r:?}");
-        assert!(r.points <= -2.0 && r.factors.len() == 6);
+        assert!(r.points <= -2.0 && r.factors.len() == 7);
         assert!(r.factors.iter().all(|f| !f.text.is_empty()));
     }
 
@@ -494,5 +514,26 @@ mod tests {
         let mut inp2 = Inputs::default();
         trench_inputs(&db2, &c, now, &mut inp2);
         assert!(inp2.launches_per_hour.is_none() && inp2.reach.iter().all(|x| x.is_none()));
+    }
+
+    #[test]
+    fn the_graduation_rate_is_a_factor() {
+        let c = cfg();
+        let f = |i: &Inputs| evaluate(&c, i).factors.into_iter().find(|f| f.name == "Graduation rate").unwrap();
+        // 1% of 1000 launches today against 2% of 4000 before: half the baseline, cold
+        let cold = f(&Inputs { grad_recent: Some((1000, 10)), grad_base: Some((4000, 80)), ..Default::default() });
+        assert_eq!(cold.points, -1.0, "{}", cold.text);
+        // 4% against 2%: twice the baseline, hot
+        let hot = f(&Inputs { grad_recent: Some((1000, 40)), grad_base: Some((4000, 80)), ..Default::default() });
+        assert_eq!(hot.points, 1.0);
+        let normal = f(&Inputs { grad_recent: Some((1000, 20)), grad_base: Some((4000, 80)), ..Default::default() });
+        assert_eq!(normal.points, 0.0);
+        // too few launches, no baseline, or a baseline with no graduation: counts 0 and says so
+        assert!(f(&Inputs { grad_recent: Some((100, 1)), grad_base: Some((4000, 80)), ..Default::default() }).text.contains("building"));
+        assert_eq!(f(&Inputs::default()).points, 0.0);
+        assert_eq!(f(&Inputs { grad_recent: Some((1000, 10)), grad_base: Some((4000, 0)), ..Default::default() }).points, 0.0);
+        // it adds to the other factors: a cold graduation rate and a cold SOL trend make the mode Cold
+        let r = evaluate(&c, &Inputs { sol_24h_pct: Some(-9.0), grad_recent: Some((1000, 10)), grad_base: Some((4000, 80)), ..Default::default() });
+        assert_eq!(r.mode, Mode::Cold);
     }
 }

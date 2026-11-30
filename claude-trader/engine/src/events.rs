@@ -137,6 +137,8 @@ pub enum EngineEvent {
     Lab(Box<crate::lab::LabView>),
     /// Live paper results of every lane side by side, with the lane switches and auto-pause notes (SPEC 6d). About every 10 s.
     Lanes(Box<crate::lab::LanesView>),
+    /// Deployer reputation, launch metadata boost, block-0 fee impact and the post-grad-boost lane (SPEC 6g). About every 30 s.
+    Insights(Box<crate::insights::InsightsView>),
     /// Checks the current executor cannot run (shown as "skipped in paper"). Sent once at start.
     #[serde(rename_all = "camelCase")]
     Skipped { executor: String, checks: Vec<crate::exec::SkippedCheck> },
