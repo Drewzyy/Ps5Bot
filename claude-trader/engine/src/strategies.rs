@@ -759,4 +759,34 @@ mod tests {
             assert!(json.contains(k), "{k} in {json}");
         }
     }
+
+    #[test]
+    fn launch_boost_points_lower_the_trader_bar_by_that_many_percent_and_zero_changes_nothing() {
+        let (_, x, ..) = cfgs();
+        let mut c = info(&[]);
+        assert!(matches!(early_crowd(&x, &crowd(20), &c, at(300.0)), Verdict::Reject(_)));
+        c.boost_pts = 8.0;
+        assert!(early_crowd(&x, &crowd(20), &c, at(300.0)).is_enter(), "21 traders lowered by 8% needs 20");
+        assert!(matches!(early_crowd(&x, &crowd(19), &c, at(300.0)), Verdict::Reject(_)), "a boost is small: 19 is still not enough");
+        c.boost_pts = 0.0;
+        assert!(early_crowd(&x, &crowd(21), &c, at(300.0)).is_enter());
+    }
+
+    /// SPEC 6g (arXiv 2610.39458: following early-buyer groups lost money out of sample in 32 of 32 configurations): no lane may enter
+    /// because early buyers are "smart". The wallet feature stays unmeasured and no lane rule reads it.
+    #[test]
+    fn no_lane_enters_because_early_buyers_are_smart() {
+        let f = features(&crowd(25), &info(&[]), at(300.0), &crate::config::Breakout::default());
+        assert_eq!(f.smart_wallets, None);
+        for (name, src) in [("setups.rs", include_str!("setups.rs")), ("presets.rs", include_str!("presets.rs")), ("meta.rs", include_str!("meta.rs")), ("recheck.rs", include_str!("recheck.rs")), ("structure.rs", include_str!("structure.rs")), ("signals.rs", include_str!("signals.rs")), ("allocator.rs", include_str!("allocator.rs")), ("deployers.rs", include_str!("deployers.rs"))] {
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            for word in ["smart_wallet", "smart_buyer", "early_buyer", "smart_money", "top_early"] {
+                assert!(!code.contains(word), "{name} reads {word}");
+            }
+        }
+        // in strategies.rs the wallet feature only appears as the logged, always-None field
+        let code = include_str!("strategies.rs").split("#[cfg(test)]").next().unwrap();
+        let uses: Vec<&str> = code.lines().filter(|l| l.contains("smart_wallets") && !l.trim_start().starts_with("///")).collect();
+        assert!(uses.iter().all(|l| l.contains("pub smart_wallets") || l.trim() == "smart_wallets: None,"), "{uses:?}");
+    }
 }

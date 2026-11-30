@@ -2151,3 +2151,28 @@ impl Config {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests_6g {
+    use super::*;
+    const CONFIG: &str = include_str!("../../config.json");
+
+    #[test]
+    fn the_6g_settings_have_hard_caps_and_the_lane_ships_off() {
+        let c = Config::from_json(CONFIG).unwrap();
+        assert!(!c.post_grad_boost.enabled && c.post_grad_boost.detect);
+        assert_eq!((c.launch_boost.max_points, c.launch_boost.min_initial_mcap_sol, c.deployers.proven_boost_points), (8.0, 30.0, 4.0));
+        assert_eq!((c.deployers.proven_min_launches, c.deployers.proven_min_bonds, c.deployers.proven_lifetime_rate_pct, c.deployers.proven_recent_rate_pct, c.deployers.block_min_launches), (5, 5, 40.0, 50.0, 5));
+        assert_eq!((c.post_grad_boost.entry_within_secs, c.post_grad_boost.exit_after_secs, c.post_grad_boost.stop_pct), (30, 300, 15.0));
+        assert_eq!(c.block0.fee_start_date, "2026-12-04");
+        let mut bad = c.clone();
+        bad.launch_boost.max_points = 9.0;
+        assert!(bad.validate().is_err(), "above the 8 point hard cap");
+        let mut bad = c.clone();
+        bad.deployers.proven_boost_points = 7.0;
+        assert!(bad.validate().is_err(), "above the 6 point hard cap");
+        let mut bad = c.clone();
+        bad.post_grad_boost.stop_pct = 0.0;
+        assert!(bad.validate().is_err());
+    }
+}

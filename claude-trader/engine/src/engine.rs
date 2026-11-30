@@ -2062,6 +2062,105 @@ mod tests {
         assert!((opened_size(&ctx).expect("bought") - normal).abs() < 1e-9);
     }
 
+    fn meta_row(ctx: &Ctx, mint: &str) -> serde_json::Value {
+        let d: String = ctx.db.with_conn(|c| c.query_row("SELECT detail FROM decisions WHERE mint=? AND stage='launch-meta'", [mint], |r| r.get(0)).expect("a launch-meta row"));
+        serde_json::from_str(&d).unwrap()
+    }
+
+    #[tokio::test]
+    async fn launch_metadata_and_the_creator_record_are_logged_and_a_serial_launcher_is_skipped() {
+        let report = serde_json::json!({"rugged": false, "creator": "c", "token": {"supply": 1.0e15}, "topHolders": [{"owner": "w1", "pct": 2.0}], "risks": [], "fileMeta": {"image": "i"}});
+        // control: one other launch an hour ago is fine, the coin is bought, and the metadata is logged
+        let ctx = test_ctx(vec![Ok(Some(report.clone()))], false);
+        let t = create();
+        crate::deployers::record_create(&ctx.db, "other1", &t.trader_public_key, now_ms() - 600_000);
+        seed_busy_coin(&ctx, &t);
+        let mut facts = clean_facts(&ctx, &t);
+        facts.links = crate::shield::rules::SocialLinks { telegram: "https://t.me/x".into(), twitter: "https://x.com/x".into(), website: "https://x.io".into(), ..Default::default() };
+        observe_and_trade(ctx.clone(), t.clone(), now_ms() - 61_000, facts).await;
+        assert!(opened_size(&ctx).is_some(), "one other launch does not stop it");
+        let m = meta_row(&ctx, &t.mint);
+        assert_eq!((m["telegram"].as_bool(), m["socials"].as_u64(), m["creatorLaunches1h"].as_u64(), m["serialSkip"].as_bool()), (Some(true), Some(3), Some(1), Some(false)));
+        assert!(m["launchBoost"].as_f64().unwrap() >= 6.0, "telegram and three links: {m}");
+        let id: i64 = ctx.db.with_conn(|c| c.query_row("SELECT id FROM positions LIMIT 1", [], |r| r.get(0)).unwrap());
+        let f = ctx.trader.learner.features_of(id).unwrap();
+        assert_eq!((f.telegram, f.socials), (true, 3));
+        assert!(f.launch_boost > 0.0 && f.creator_launches_1h == 1, "{f:?}");
+        // two other launches in the last hour: skipped, the count is logged, the gate says why
+        let ctx2 = test_ctx(vec![Ok(Some(report))], false);
+        crate::deployers::record_create(&ctx2.db, "other1", &t.trader_public_key, now_ms() - 600_000);
+        crate::deployers::record_create(&ctx2.db, "other2", &t.trader_public_key, now_ms() - 1_200_000);
+        seed_busy_coin(&ctx2, &t);
+        let facts2 = clean_facts(&ctx2, &t);
+        observe_and_trade(ctx2.clone(), t.clone(), now_ms() - 61_000, facts2).await;
+        assert!(opened_size(&ctx2).is_none(), "a serial launcher is skipped");
+        let m2 = meta_row(&ctx2, &t.mint);
+        assert_eq!((m2["creatorLaunches1h"].as_u64(), m2["serialSkip"].as_bool()), (Some(2), Some(true)));
+        let det: String = ctx2.db.with_conn(|c| c.query_row("SELECT detail FROM decisions WHERE mint=? AND stage='observation'", [&t.mint], |r| r.get(0)).unwrap());
+        assert!(det.contains("Creator rule: serial launcher"), "{det}");
+    }
+
+    #[tokio::test]
+    async fn a_creator_with_many_launches_and_no_bond_is_blocked_only_after_the_history_is_long_enough() {
+        let report = serde_json::json!({"rugged": false, "creator": "c", "token": {"supply": 1.0e15}, "topHolders": [{"owner": "w1", "pct": 2.0}], "risks": [], "fileMeta": {"image": "i"}});
+        let t = create();
+        let day = 86_400_000i64;
+        // 6 launches over 5 days, none bonded: blocked
+        let ctx = test_ctx(vec![Ok(Some(report.clone()))], false);
+        for i in 0..6 {
+            crate::deployers::record_create(&ctx.db, &format!("old{i}"), &t.trader_public_key, now_ms() - 5 * day + i as i64 * 7_200_000 + 3_600_000);
+        }
+        seed_busy_coin(&ctx, &t);
+        let f = clean_facts(&ctx, &t);
+        observe_and_trade(ctx.clone(), t.clone(), now_ms() - 61_000, f).await;
+        assert!(opened_size(&ctx).is_none());
+        assert_eq!(meta_row(&ctx, &t.mint)["block"].as_bool(), Some(true));
+        // the same record over one day only: still building, nothing is blocked
+        let ctx2 = test_ctx(vec![Ok(Some(report))], false);
+        for i in 0..6 {
+            crate::deployers::record_create(&ctx2.db, &format!("old{i}"), &t.trader_public_key, now_ms() - day / 2 + i as i64 * 1000);
+        }
+        seed_busy_coin(&ctx2, &t);
+        let f2 = clean_facts(&ctx2, &t);
+        observe_and_trade(ctx2.clone(), t.clone(), now_ms() - 61_000, f2).await;
+        assert!(opened_size(&ctx2).is_some(), "building: no block");
+    }
+
+    #[tokio::test]
+    async fn the_strategy_lanes_also_skip_a_serial_launcher_and_a_blocked_creator() {
+        let t = create();
+        let run = |others: u32| {
+            let t = t.clone();
+            async move {
+            let ctx = test_ctx(good_report(), false);
+            for i in 0..others {
+                crate::deployers::record_create(&ctx.db, &format!("o{i}"), &t.trader_public_key, now_ms() - 300_000 - i as i64 * 1000);
+            }
+            let t0 = seed_market(&ctx, &t, 170, |s| {
+                climb_to_55(s);
+                for i in 0..14 {
+                    s.trade(100.0 + i as f64 * 6.0, &format!("h{i:02}"), true, 0.25);
+                }
+            });
+            strategy_watch_with(ctx.clone(), t.clone(), t0, lane_facts(&ctx, &t), 20, 700).await;
+            (lane_positions(&ctx, "grad-confirm"), lane_rows(&ctx, &t.mint, "grad-confirm"))
+            }
+        };
+        let (n, rows) = run(1).await;
+        assert_eq!(n, 1, "{rows:?}");
+        let (n, rows) = run(2).await;
+        assert_eq!(n, 0);
+        assert!(rows[0].2.contains("Creator rule: serial launcher"), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn the_shared_boost_settings_come_from_the_main_lane_so_the_learning_loop_tunes_both() {
+        let ctx = test_ctx(good_report(), false);
+        let (lb, dp) = ctx.trader.boost_cfgs();
+        assert_eq!((lb.max_points, dp.proven_boost_points), (8.0, 4.0));
+        assert!(!ctx.cfg.post_grad_boost.enabled, "the BOOST lane ships off");
+    }
+
     /// Give the coin an X profile that the extension has "read". With `reuse`, an earlier coin used the same account.
     fn seed_x(ctx: &Ctx, t: &FeedMsg, reuse: bool) {
         use crate::xmon::{model::*, ExtStatus};

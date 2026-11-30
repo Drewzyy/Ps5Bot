@@ -271,6 +271,13 @@ export function demoEvents(): EngineEvent[] {
       { label: "25% each at 2x, 3x, 5x, 10x (-30% stop)", trades: 61, winRatePct: 38, meanRetPct: 1.2, expectancySol: 0.0012, totalPnlSol: 0.07, ciLowPct: -6.0, ciHighPct: 8.1, bigWinners: 5, tailCapturePct: 55 },
       { label: "No partials, 25% trail", trades: 61, winRatePct: 33, meanRetPct: 4.0, expectancySol: 0.004, totalPnlSol: 0.24, ciLowPct: -7.5, ciHighPct: 15.0, bigWinners: 5, tailCapturePct: 31 },
     ] },
+    exitSweep: { lane: "breakout", name: "Breakout (DEMO)", trades: 84, tests: 378, alpha: 0.05, baseline: { trailPct: 25, hardPct: -12, timeMin: 10 }, baselineMeanRetPct: 1.4, baselineExpectancySol: 0.0014, survivors: 3, status: "suggested", note: "DEMO numbers.", builtMs: NOW - 5_000,
+      suggested: { trailPct: 20, hardPct: -15, timeMin: 5, trades: 84, winRatePct: 38, meanRetPct: 5.1, expectancySol: 0.0051, diffPct: 3.7, pRaw: 0.00002, pHolm: 0.0076, holdoutDiffPct: 2.4, survives: true },
+      rows: [
+        { trailPct: 20, hardPct: -15, timeMin: 5, trades: 84, winRatePct: 38, meanRetPct: 5.1, expectancySol: 0.0051, diffPct: 3.7, pRaw: 0.00002, pHolm: 0.0076, holdoutDiffPct: 2.4, survives: true },
+        { trailPct: 15, hardPct: -15, timeMin: 5, trades: 84, winRatePct: 36, meanRetPct: 4.4, expectancySol: 0.0044, diffPct: 3.0, pRaw: 0.0004, pHolm: 0.15, holdoutDiffPct: 1.1, survives: false },
+        { trailPct: 40, hardPct: -30, timeMin: 30, trades: 84, winRatePct: 31, meanRetPct: -2.2, expectancySol: -0.0022, diffPct: -3.6, pRaw: 0.97, pHolm: 1, holdoutDiffPct: -1.9, survives: false },
+      ] },
     limits: "Backtests skip the checks that need the network (RugCheck, X, the funder chain, holders, metadata), so the real bot would take fewer of these trades. Treat every number here as an upper bound.",
   });
   // Strategy allocator: DEMO weights per lane, shown for the Cold mode the market demo is in
@@ -291,6 +298,21 @@ export function demoEvents(): EngineEvent[] {
     type: "lanes", ts: NOW, minTrades: 30,
     allocator: { enabled: true, floorPct: 5, minTrades: 30, mode: "cold", champion: allocChamp, rows: allocRows, demo: true },
     lanes: labLanes.map((l) => ({ lane: l.lane, name: l.name, on: l.lane !== "deep-sprint", paused: l.lane === "early-crowd" ? "Paused by itself: the 95% range is below 0 after 52 trades (DEMO)" : "", open: l.lane === "breakout" ? 1 : 0, board: bd(Math.floor(l.b.trades / 3), Math.floor(l.b.wins / 3), l.b.netPnlSol / 3, null, null, l.b.profitFactor, l.b.maxDrawdownSol / 2, "not-enough", NE), driftSignals: 5, drift1sPct: 1.5, drift25sPct: 3.9, switchable: true, opts: demoOpts(l.lane) })),
+  });
+  // SPEC 6g panels: DEMO numbers only
+  ev.push({
+    type: "insights", ts: NOW, demo: true,
+    launchBoost: { enabled: true, maxPoints: 8, coins: 1420, telegramPct: 18, meanSocials: 1.4, overMcapPct: 9, meanBoost: 1.9, serialSkips: 61, creatorBlocks: 3, note: "DEMO numbers. A Telegram link, the number of social links and an initial market cap over 30 SOL add up to 8 points of score (never more), and never carry a coin over the bar alone." },
+    deployers: { enabled: true, building: true, historyDays: 1.4, daysNeeded: 3, creators: 920, launches: 1480, bonds: 21, proven: 0, good: 1, blocked: 2, gradRate24hPct: 1.4, note: "Building: our own create events cover 1.4 of the 3 days needed, so no creator gets a boost or a block yet. DEMO numbers.", rows: [
+      { creator: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", launches: 9, bonds: 5, lifetimeRatePct: 55.6, recentLaunches: 9, recentRatePct: 55.6, tier: "proven" },
+      { creator: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM", launches: 7, bonds: 0, lifetimeRatePct: 0, recentLaunches: 7, recentRatePct: 0, tier: "blocked" },
+      { creator: "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", launches: 4, bonds: 3, lifetimeRatePct: 75, recentLaunches: 4, recentRatePct: 75, tier: "good" },
+    ] },
+    block0: { enabled: true, feeStartDate: "2026-12-04", started: false, note: "The block-0 fee starts on 2026-12-04 (announced, the rate is not published yet). Until then this is the baseline: 1420 watched coins logged so far. DEMO numbers.",
+      before: { label: "Before the fee", days: 2, coins: 1420, measured: 1380, bundledPct: 22.4, meanBlock0SupplyPct: 6.1, medianFirstBuyOffsetSlots: 1, graduationPct: 1.6 },
+      after: { label: "After the fee", days: 0, coins: 0, measured: 0, bundledPct: null, meanBlock0SupplyPct: null, medianFirstBuyOffsetSlots: null, graduationPct: null },
+      days: [{ day: "2026-11-29", coins: 790, bundledPct: 23.1, graduationPct: 1.2, afterFee: false }, { day: "2026-11-28", coins: 630, bundledPct: 21.5, graduationPct: 2.1, afterFee: false }] },
+    boost: { enabled: false, detecting: true, status: "not observed", watched: 14, coinsWithBoost: 0, needs: 3, open: 0, board: { trades: 0, winRatePct: 0, netPnlSol: 0, meanRetPct: 0, verdictText: "Not enough trades" }, note: "0 of 14 watched coins showed a buy-and-burn after migrating (needs 3 different coins). Until then the lane stays out even when it is switched on. DEMO numbers." },
   });
   // Market mode and metas: DEMO numbers only (a Cold reading with its reasons, and one meta with a runner and three betas)
   ev.push({

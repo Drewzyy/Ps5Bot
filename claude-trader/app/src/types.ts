@@ -60,6 +60,7 @@ export type EngineEvent =
   | ({ type: "funnel" } & Funnel)
   | ({ type: "lab" } & LabView)
   | ({ type: "lanes" } & LanesView)
+  | ({ type: "insights" } & InsightsView)
   | ({ type: "x-monitor" } & XMonitorView)
   | ({ type: "market" } & MarketView);
 
@@ -788,6 +789,7 @@ export interface LabView {
   lanes: LabLane[];
   scoreCheck: ScoreCheck | null;
   exitCompare?: ExitCompare | null;
+  exitSweep?: SweepResult | null;
   signalCard?: SignalCard | null;
   limits: string;
 }
@@ -910,4 +912,127 @@ export interface LanesView {
   minTrades: number;
   lanes: LaneLive[];
   allocator?: AllocView;
+}
+
+// ---- SPEC 6g: launch metadata boost, deployer reputation, block-0 fee impact, post-grad-boost, exit sweep
+
+export interface LaunchBoostView {
+  enabled: boolean;
+  maxPoints: number;
+  coins: number;
+  telegramPct: number;
+  meanSocials: number;
+  overMcapPct: number;
+  meanBoost: number;
+  serialSkips: number;
+  creatorBlocks: number;
+  note: string;
+}
+
+export interface DeployerRow {
+  creator: string;
+  launches: number;
+  bonds: number;
+  lifetimeRatePct: number;
+  recentLaunches: number;
+  recentRatePct: number;
+  tier: string;
+}
+
+export interface DeployerView {
+  enabled: boolean;
+  building: boolean;
+  historyDays: number;
+  daysNeeded: number;
+  creators: number;
+  launches: number;
+  bonds: number;
+  proven: number;
+  good: number;
+  blocked: number;
+  rows: DeployerRow[];
+  gradRate24hPct: number | null;
+  note: string;
+}
+
+export interface Block0Period {
+  label: string;
+  days: number;
+  coins: number;
+  measured: number;
+  bundledPct: number | null;
+  meanBlock0SupplyPct: number | null;
+  medianFirstBuyOffsetSlots: number | null;
+  graduationPct: number | null;
+}
+
+export interface Block0Day {
+  day: string;
+  coins: number;
+  bundledPct: number | null;
+  graduationPct: number | null;
+  afterFee: boolean;
+}
+
+export interface Block0View {
+  enabled: boolean;
+  feeStartDate: string;
+  started: boolean;
+  before: Block0Period;
+  after: Block0Period;
+  days: Block0Day[];
+  note: string;
+}
+
+export interface BoostView {
+  enabled: boolean;
+  detecting: boolean;
+  status: string;
+  watched: number;
+  coinsWithBoost: number;
+  needs: number;
+  open: number;
+  board: { trades: number; winRatePct: number; netPnlSol: number; meanRetPct: number; verdictText: string };
+  note: string;
+}
+
+export interface InsightsView {
+  ts: number;
+  launchBoost: LaunchBoostView;
+  deployers: DeployerView;
+  block0: Block0View;
+  boost: BoostView;
+  demo?: boolean;
+}
+
+export interface SweepRow {
+  trailPct: number;
+  hardPct: number;
+  timeMin: number;
+  trades: number;
+  winRatePct: number;
+  meanRetPct: number;
+  expectancySol: number;
+  diffPct: number;
+  pRaw: number;
+  pHolm: number;
+  holdoutDiffPct: number;
+  survives: boolean;
+}
+
+export interface SweepResult {
+  lane: string;
+  name: string;
+  trades: number;
+  tests: number;
+  alpha: number;
+  baseline: { trailPct: number; hardPct: number; timeMin: number };
+  baselineMeanRetPct: number;
+  baselineExpectancySol: number;
+  rows: SweepRow[];
+  survivors: number;
+  suggested: SweepRow | null;
+  status: string;
+  note: string;
+  builtMs: number;
 }

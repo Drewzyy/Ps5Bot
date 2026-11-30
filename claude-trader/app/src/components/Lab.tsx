@@ -5,6 +5,7 @@ import { api } from "../source";
 import type { Board, LabLane, LabView, LaneLive } from "../types";
 import type { EngineState } from "../useEngine";
 import { AllocatorSettings } from "./Allocator";
+import { InsightsSettings } from "./Insights";
 
 const sol = (x: number) => `${x >= 0 ? "+" : ""}${x.toFixed(3)}`;
 const pct = (x: number | null) => (x == null ? "n/a" : `${x >= 0 ? "+" : ""}${x.toFixed(1)}%`);
@@ -151,6 +152,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
       )}
       <SignalCardBox lab={lab} />
       <ExitCompareBox lab={lab} engine={engine} send={send} days={days} />
+      <InsightsSettings engine={engine} send={send} days={days} />
       {sc && (
         <>
           <h4>Why the momentum score sits low</h4>

@@ -460,4 +460,21 @@ mod tests {
         assert_eq!(b.trail_pct, cfg.strategies.breakout.trail_pct);
         assert_eq!(b.hard_pct, -cfg.strategies.breakout.stop_pct.abs());
     }
+
+    #[test]
+    fn entries_are_built_from_the_recording_with_the_creator_sell_marked() {
+        use crate::backtest::BtTrade;
+        let mk = |user: &str, buy: bool, ms: i64, price_sol: f64, real: f64| Trade { mint: "M".into(), user: user.into(), is_buy: buy, sol: 1.0, tokens: 1.0, slot: ms as u64, signature: format!("{ms}"), recv_ms: ms, v_sol: price_sol * 1e9, v_tokens: 1e9, real_sol: real, ..Default::default() };
+        let mut rec = Recording::default();
+        rec.launches.push((0, crate::pump::FeedMsg { mint: "M".into(), trader_public_key: "CREATOR".into(), ..Default::default() }));
+        rec.trades.insert("M".into(), vec![mk("a", true, 1000, 1.0, 5.0), mk("b", true, 2000, 1.2, 6.0), mk("CREATOR", false, 3000, 1.1, 6.0)]);
+        let bt = BtTrade { mint: "M".into(), symbol: "S".into(), entry_ms: 1500, exit_ms: 2500, size_sol: 0.1, pnl_sol: 0.0, ret: 0.0, reason: "x".into(), hold_secs: 1.0, signal_ms: 1000, peak_pct: 0.0 };
+        let e = entries_from(&rec, &[bt]);
+        assert_eq!(e.len(), 1);
+        assert!((e[0].entry_price - 1.0).abs() < 1e-9, "the last price at the fill");
+        assert_eq!(e[0].path.len(), 2);
+        assert!(!e[0].path[0].dev_sell && e[0].path[1].dev_sell);
+        // the creator's sale closes the trade at 1.1
+        assert!((simulate(&e[0], &s(50.0, -40.0, 30.0), 0.0, G) - 0.1).abs() < 1e-9);
+    }
 }

@@ -733,4 +733,27 @@ mod tests {
         let mut p = pos();
         assert_eq!(evaluate(&mut p, &m(301.0, 10.0), &ae).unwrap().reason, "stall");
     }
+
+    /// SPEC 6g: any sale by the creator after the entry closes the whole position, in every lane, at any time in the first 5 minutes.
+    #[test]
+    fn any_dev_sell_in_the_first_five_minutes_exits_every_lane() {
+        let base = crate::config::Config::from_json(include_str!("../../config.json")).unwrap();
+        let mut lanes: Vec<String> = base.strategies.styles();
+        lanes.push("momentum".into());
+        lanes.push(base.sprint.style.clone());
+        lanes.push(base.entry.paper_variant.style.clone());
+        assert!(lanes.len() > 15);
+        for lane in lanes {
+            let c = base.strategies.lane_config(&lane, &base).or_else(|| if lane == base.sprint.style { Some(base.sprint.lane_config(&base)) } else { Some(base.clone()) }).unwrap();
+            assert!(c.exits.exit_on_dev_sell, "{lane} must exit on a dev sell");
+            for secs in [3i64, 60, 120, 240] {
+                let mut p = pos();
+                let mut t = busy(300);
+                // a tiny sale (0.001 SOL) by the creator
+                t.push(tr("CREATOR", false, T0 + secs * 1000, 0.001, 20.0));
+                let m = Market { now_ms: T0 + secs * 1000 + 1000, price: p.entry_price * 1.01, real_sol: 20.0, trades: &t, feed_ok_since_ms: 0, migrated: false };
+                assert_eq!(evaluate(&mut p, &m, &c).map(|a| a.reason), Some("dev-sell".to_string()), "{lane} at {secs} s");
+            }
+        }
+    }
 }
