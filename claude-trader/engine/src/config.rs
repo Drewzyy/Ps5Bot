@@ -1914,10 +1914,18 @@ pub struct Risk {
     pub max_open_positions: u32,
     pub max_total_exposure_pct: f64,
     pub daily_loss_limit_pct: f64,
+    /// Switch for the daily loss halt only. Off: no lane halts on the day's loss. The kill switch, stops, size caps,
+    /// open-position limits and the losing-streak stop are not touched. Live mode reads this same flag.
+    #[serde(default = "default_true")]
+    pub daily_loss_limit_enabled: bool,
     pub consecutive_loss_stop: u32,
     pub reduce_size_after_wins: u32,
     pub cooldown_seconds_per_token: u32,
     pub live_min_sol_reserve: f64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Config {

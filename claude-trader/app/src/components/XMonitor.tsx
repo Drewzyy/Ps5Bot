@@ -170,7 +170,7 @@ function Num({ label, value, min, max, onChange, hint }: { label: string; value:
 }
 
 /** Settings > X Monitor: directions, the on/off switch, the pause button and the pacing. */
-export function XMonitorSettings({ engine }: { engine: EngineState }) {
+export function XMonitorSettings({ engine, hideFollowed }: { engine: EngineState; hideFollowed?: boolean }) {
   const [s, setS] = useState<XSettings | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const err = (e: unknown) => String(e instanceof Error ? e.message : e);
@@ -245,7 +245,7 @@ export function XMonitorSettings({ engine }: { engine: EngineState }) {
         </>
       )}
       {msg && <div className={`note ${msg.ok ? "" : "neg"}`} role="status">{msg.text}</div>}
-      <FollowedSettings engine={engine} />
+      {!hideFollowed && <FollowedSettings engine={engine} />}
     </div>
   );
 }
@@ -302,7 +302,7 @@ function AccountRow({ a, now, onAnswer }: { a: FollowAccount; now: number; onAns
 }
 
 /** Settings > X Monitor > Followed X accounts. */
-export function FollowedSettings({ engine }: { engine: EngineState }) {
+export function FollowedSettings({ engine, title = true }: { engine: EngineState; title?: boolean }) {
   const f = engine.xmon?.follow;
   const [handle, setHandle] = useState("");
   const [note, setNote] = useState("");
@@ -321,15 +321,14 @@ export function FollowedSettings({ engine }: { engine: EngineState }) {
     }
   };
   return (
-    <div className="xfollow" data-testid="x-follow-settings">
-      <h4>Followed X accounts</h4>
-      <p className="acc-blurb">
-        Accounts you trust to name coins early. The extension reads each one's recent posts at the same safe pace as everything else, and when a post names a coin that is live on pump.fun (its address, or a ticker that matches exactly one coin), or a theme that is an active meta, the app logs a thesis signal with a link to the post. This is not copy trading: nothing is bought because someone posted, the coin still passes Scam Shield and the lane's own rules, and every account is judged on its own record.
-      </p>
+    <div className="xfollow" data-testid="x-follow-settings" data-anchor="followed">
+      {title && <h4>Followed X accounts</h4>}
+      <p className="acc-blurb">Accounts you trust to name coins early. A post that names a live coin becomes a thesis signal. Nothing is bought because someone posted.</p>
       <div className="xadd">
         <input type="text" placeholder="@handle or a link to the profile" aria-label="X handle to follow" value={handle} onChange={(e) => setHandle(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") add(); }} />
         <button className="btn small" onClick={add} data-testid="x-add">Follow</button>
         <XInfo label="Followed X accounts">
+          <p><b>In short.</b> The extension reads each followed account's recent posts at the same safe pace as everything else. When a post names a coin that is live on pump.fun (its address, or a ticker that matches exactly one coin), or a theme that is an active meta, the app logs a thesis signal with a link to the post. This is not copy trading: the coin still passes Scam Shield and the lane's own rules, and every account is judged on its own record.</p>
           <p><b>What it does.</b> A followed account is read about every {f?.minPollMins ?? 10} minutes. A post that names a live coin adds up to 6 points to that coin's score (3 for an account without a record, up to 6 for a good one) and lets the x-thesis paper lane look at the coin. Posts older than 30 minutes when first seen are ignored.</p>
           <p><b>How it is judged.</b> Thirty minutes after each post the coin is checked: up 50% or more is a hit, down 50% or more is a miss. An account below a 30% hit rate after 15 judged signals is muted by the app, with a note, and you can undo it with Unmute.</p>
           <p><b>Guards.</b> A coin that already rose more than 50% in the 5 minutes before the post, or where a large holder sold right after it, is skipped as likely exit liquidity. It is logged and still counted in the account's record.</p>

@@ -163,6 +163,9 @@ pub fn apply_user_overrides(cfg: &mut Config, db: &Db) {
     if let Some(v) = db.kv_get("boost.enabled") {
         cfg.post_grad_boost.enabled = v == "1";
     }
+    if let Some(v) = db.kv_get(crate::trader::DAILY_LOSS_KEY) {
+        cfg.risk.daily_loss_limit_enabled = v != "0";
+    }
     if let Some(p) = db.kv_get("paperfill").and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok()) {
         let f = |k: &str, d: f64| p[k].as_f64().unwrap_or(d);
         let cand = crate::paper::FillParams { buy_fail_pct: f("buyFailPct", cfg.paper_fill.buy_fail_pct), sell_fail_pct: f("sellFailPct", cfg.paper_fill.sell_fail_pct), delay_ms_min: f("delayMsMin", cfg.paper_fill.delay_ms_min as f64) as u32, delay_ms_max: f("delayMsMax", cfg.paper_fill.delay_ms_max as f64) as u32, slippage_cap_pct: f("slippageCapPct", cfg.paper_fill.slippage_cap_pct) };
@@ -446,6 +449,14 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 hub2.log(format!("engine: rpc endpoint switched to {}", rpc2.masked_url()));
                 format!("now using {}", rpc2.masked_url())
             }
+            // daily loss limit switch: `set-daily-loss:on|off|off-confirmed`, `daily-loss` reads it
+            "daily-loss" => serde_json::json!({"enabled": tr.lane("momentum").map(|l| l.risk.lock().unwrap().daily_loss_enabled()).unwrap_or(true), "mode": if tr.cfg.mode == crate::config::Mode::Live { "live" } else { "paper" }}).to_string(),
+            c if c.starts_with("set-daily-loss:") => match &c["set-daily-loss:".len()..] {
+                "on" => tr.set_daily_loss_limit(true, false, "Settings"),
+                "off" => tr.set_daily_loss_limit(false, false, "Settings"),
+                "off-confirmed" => tr.set_daily_loss_limit(false, true, "Settings"),
+                _ => "use on or off".into(),
+            },
             c if c.starts_with("set-paper-fill:") => match save_paper_fill(&db2, &c["set-paper-fill:".len()..]) {
                 Ok(p) => {
                     tr.exec.set_fill_params(p);

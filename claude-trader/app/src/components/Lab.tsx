@@ -4,7 +4,6 @@ import { Fragment, useState, type ReactNode } from "react";
 import { api } from "../source";
 import type { Board, LabLane, LabView, LaneLive } from "../types";
 import type { EngineState } from "../useEngine";
-import { AllocatorSettings, ExploreSettings } from "./Allocator";
 import { InsightsSettings } from "./Insights";
 
 const sol = (x: number) => `${x >= 0 ? "+" : ""}${x.toFixed(3)}`;
@@ -109,6 +108,7 @@ function laneTag(l: LaneLive) {
 }
 
 /** Settings page section: run options, the full result, the score check, and the lane switches. */
+/** The replay tools, with the live leaderboard. The lane switches are in Settings, Advanced, Strategies (one place). */
 export function LabSettings({ engine }: { engine: EngineState }) {
   const { note, send } = useLabCommand();
   const [days, setDays] = useState(0);
@@ -165,29 +165,10 @@ export function LabSettings({ engine }: { engine: EngineState }) {
           </div>
         </>
       )}
-      <AllocatorSettings engine={engine} />
-      <ExploreSettings engine={engine} />
-      <TraderPresets engine={engine} send={send} />
-      <h4>Lanes</h4>
-      <p className="acc-blurb">
-        Switch a paper lane on or off. A lane whose 95% range is fully below 0 after {live?.minTrades ?? 30} trades is paused by itself; press Resume to try it again.
-      </p>
-      {!live || live.lanes.length === 0 ? (
-        <div className="empty">The engine has not sent its lanes yet.</div>
-      ) : (
+      {live && live.lanes.length > 0 && (
         <>
-          <div className="rows">
-            {live.lanes.map((l) => (
-              <div className="row" key={l.lane}>
-                <span className="l">{l.name} {laneTag(l)}</span>
-                <span className="r">
-                  {l.open} open. {l.paused && `${l.paused} `}
-                  {l.switchable && <button className="btn ghost small" onClick={() => send(`lane-set:${l.lane}:${l.on ? "off" : "on"}`)}>{l.on ? "Switch off" : "Switch on"}</button>}{" "}
-                  {l.paused && <button className="btn small" onClick={() => send(`lane-resume:${l.lane}`)}>Resume</button>}
-                </span>
-              </div>
-            ))}
-          </div>
+          <h4>Live leaderboard</h4>
+          <p className="acc-blurb">How every paper lane is doing after fees. Switch lanes on or off in Strategies.</p>
           <BoardRows rows={live.lanes.map((l) => ({ key: l.lane, name: l.name, b: l.board, extra: laneTag(l) }))} />
         </>
       )}
@@ -286,7 +267,7 @@ const PRESETS = [
 ];
 
 /** Trader presets and the per-lane entry and exit options (SPEC 6e). A lane can run behind a trader's Axiom filter set. */
-function TraderPresets({ engine, send }: { engine: EngineState; send: (c: string) => void }) {
+export function TraderPresets({ engine, send }: { engine: EngineState; send: (c: string) => void }) {
   const lanes = (engine.lanes?.lanes ?? []).filter((l) => l.opts);
   return (
     <div data-testid="trader-presets">

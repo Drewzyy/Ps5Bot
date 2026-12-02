@@ -10,13 +10,13 @@ function Empty({ children }: { children: string }) {
   return <div className="empty">{children}</div>;
 }
 
-function Rows({ rows }: { rows: [string, string][] }) {
+function Rows({ rows }: { rows: [string, string, string?][] }) {
   return (
     <div className="rows">
-      {rows.map(([l, r]) => (
+      {rows.map(([l, r, cls]) => (
         <div className="row" key={l}>
           <span className="l">{l}</span>
-          <span className="r">{r}</span>
+          <span className={cls ? `r ${cls}` : "r"}>{r}</span>
         </div>
       ))}
     </div>
@@ -138,7 +138,7 @@ export function SettingsSummary({ config, openSettings }: { config: Config; open
           ["Trade size", `${config.risk.minTradeSol} to ${config.risk.maxTradeSol} SOL`],
           ["Hard stop", `${config.exits.hardStopPct}%`],
           ["Max hold", `${config.exits.maxHoldSeconds / 60} minutes`],
-          ["Daily loss limit", `${config.risk.dailyLossLimitPct}%`],
+          config.risk.dailyLossLimitEnabled === false ? ["Daily loss limit", "off", "neg"] : ["Daily loss limit", `${config.risk.dailyLossLimitPct}%`],
         ]}
       />
       <div style={{ marginTop: 12 }}>

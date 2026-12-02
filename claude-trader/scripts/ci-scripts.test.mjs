@@ -112,3 +112,11 @@ test("version scripts change only the version", () => {
   assert.equal(setCargoVersion(toml, "0.1.9"), '[package]\nname = "a"\nversion = "0.1.9"\n\n[dependencies]\ntauri = { version = "2" }\n');
   assert.throws(() => setCargoVersion("[package]\nname = 'a'\n", "0.1.1"));
 });
+
+test("the live gate script still passes (the daily loss switch added no live signing or sending code)", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const r = spawnSync("bash", [fileURLToPath(new URL("./check-live-gate.sh", import.meta.url))], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /live-gate ok/);
+});

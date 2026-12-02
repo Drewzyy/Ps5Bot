@@ -166,6 +166,8 @@ export interface Api {
   vaultTest(): Promise<VaultTest>;
   vaultBackfill(): Promise<BackfillResult>;
   setPaperFill(values: Record<string, unknown>): Promise<string>;
+  /** Daily loss limit switch. `off` in live mode answers "needs-confirm..."; send `off-confirmed` after the person agreed. */
+  setDailyLoss(value: "on" | "off" | "off-confirmed"): Promise<string>;
   recorderStatus(): Promise<RecorderStatus>;
   feedMode(): Promise<FeedMode>;
   setFeedMode(all: boolean): Promise<string>;
@@ -340,6 +342,7 @@ function tauriApi(): Api {
     vaultTest: () => call("vault_test"),
     vaultBackfill: () => call("vault_backfill"),
     setPaperFill: (v) => call("set_paper_fill", { values: JSON.stringify(v) }),
+    setDailyLoss: (value) => call("set_daily_loss", { value }),
     recorderStatus: async () => JSON.parse(await call<string>("recorder_status")) as RecorderStatus,
     feedMode: async () => JSON.parse(await call<string>("feed_mode")) as FeedMode,
     setFeedMode: (all) => call("set_feed_mode", { all }),
@@ -500,6 +503,10 @@ function localApi(demo: boolean): Api {
       if (!demo) throw new Error("Saving settings only works in the desktop app.");
       return "saved";
     },
+    setDailyLoss: async () => {
+      if (!demo) throw new Error("Saving settings only works in the desktop app.");
+      return "saved";
+    },
     feedMode: async () => {
       needApp();
       return { allTrades: false, coinsTracked: 40, mbPerDay: 300, creditsPerDay: 6000, freeCreditsPerMonth: 1_000_000, programSubscribed: false };
@@ -607,6 +614,7 @@ function wsApi(): Api {
   return {
     ...base,
     setPaperFill: async (v) => (await source.command(`set-paper-fill:${JSON.stringify(v)}`)),
+    setDailyLoss: async (value) => (await source.command(`set-daily-loss:${value}`)),
     // this browser link only sends commands (no answer comes back), so the result is in the engine log; the desktop app shows it
     extTest: async () => {
       await source.command("ext-test");

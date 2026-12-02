@@ -493,9 +493,15 @@ export const META: Record<string, Explain> = {
   ),
   "risk.dailyLossLimitPct": e(
     "Daily loss limit (%)",
-    "If you lose this share of your bankroll in one day, the app stops trading until tomorrow. Lifting the stop needs a typed confirmation.",
+    "If you lose this share of your bankroll in one day, the app stops trading until you restart it. The switch next to it turns this stop on or off. Kill switch, stops, size caps and open-position limits stay either way.",
     "7.5 percent.",
-    "Type a percentage. Lower stops sooner."
+    "Type a percentage. Lower stops sooner. Use the switch in Settings to turn the stop off."
+  ),
+  "risk.dailyLossLimitEnabled": e(
+    "Daily loss limit: On",
+    "Turns the daily loss stop on or off for all lanes. Off: a bad day no longer halts trading by itself. The kill switch, per-trade stops, trade size caps, the open-position limit and each lane's losing streak stop still work.",
+    "On. Paper only: losses are pretend, so off is fine for learning. In live mode, off needs a confirmation.",
+    "Use the switch next to Daily loss limit in Settings."
   ),
   "risk.consecutiveLossStop": e(
     "Stop after losses in a row",

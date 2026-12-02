@@ -220,7 +220,7 @@ impl RiskState {
             self.pnls.pop_front();
         }
         if derive_halts {
-            if self.day_pnl <= -(self.day_start_equity * self.cfg.daily_loss_limit_pct / 100.0) && self.halt.is_none() {
+            if self.cfg.daily_loss_limit_enabled && self.day_pnl <= -(self.day_start_equity * self.cfg.daily_loss_limit_pct / 100.0) && self.halt.is_none() {
                 self.halt = Some(format!("daily loss limit of {}% reached", self.cfg.daily_loss_limit_pct));
             }
             if self.consec_losses >= self.cfg.consecutive_loss_stop && self.halt.is_none() {
@@ -251,6 +251,19 @@ impl RiskState {
         }
     }
 
+    pub fn daily_loss_enabled(&self) -> bool {
+        self.cfg.daily_loss_limit_enabled
+    }
+
+    /// Switch the daily loss halt on or off. Turning it off also lifts a halt that was set by that rule
+    /// (a halt from the losing streak stays). The day's loss keeps being counted, so turning it on again is exact.
+    pub fn set_daily_loss_enabled(&mut self, on: bool) {
+        self.cfg.daily_loss_limit_enabled = on;
+        if !on && self.halt.as_deref().is_some_and(is_daily_loss_halt) {
+            self.halt = None;
+        }
+    }
+
     pub fn clear_halt(&mut self) {
         self.halt = None;
         self.consec_losses = 0;
@@ -264,6 +277,11 @@ impl RiskState {
     pub fn exposure(&self) -> f64 {
         self.open.iter().map(|(_, s)| s).sum()
     }
+}
+
+/// True for the halt text written by the daily loss rule.
+pub fn is_daily_loss_halt(h: &str) -> bool {
+    h.starts_with("daily loss limit")
 }
 
 pub fn day_of(ms: i64) -> i64 {
@@ -337,6 +355,85 @@ mod tests {
         assert_eq!(s.check_entry(T + 2 * 86_400_000, "new", 0.1, &f, 20.0, 0.5).unwrap_err().code(), "HALTED");
         s.clear_halt();
         assert!(s.check_entry(T + 2 * 86_400_000, "new", 0.1, &f, 20.0, 0.5).is_ok());
+    }
+
+    /// 10 SOL bankroll: the daily limit is -0.75 SOL. Wins in between so the losing-streak stop stays out of the way.
+    fn lose_day(s: &mut RiskState, n: usize) {
+        for i in 0..n {
+            let pnl = if i % 2 == 0 { -0.3 } else { 0.05 };
+            s.record_open(T + i as i64, &format!("d{i}"), 0.1, 1.0);
+            s.record_close(T + i as i64 + 1000, &format!("d{i}"), 0.1, pnl, true);
+        }
+    }
+
+    #[test]
+    fn daily_loss_halt_is_on_by_default_and_halts() {
+        let (_, r) = cfgs();
+        assert!(r.daily_loss_limit_enabled, "shipped default is on");
+        let mut s = RiskState::new(&r, 10.0, T);
+        lose_day(&mut s, 5);
+        assert!(s.halt.as_deref().is_some_and(is_daily_loss_halt), "{:?}", s.halt);
+    }
+
+    #[test]
+    fn daily_loss_halt_does_not_fire_when_switched_off_but_the_other_limits_hold() {
+        let (_, mut r) = cfgs();
+        r.daily_loss_limit_enabled = false;
+        let (c, _) = cfgs();
+        let f = FeeModel::from_config(&c);
+        let mut s = RiskState::new(&r, 10.0, T);
+        lose_day(&mut s, 9); // far past -0.75 SOL
+        assert!(s.halt.is_none(), "{:?}", s.halt);
+        assert!(s.day_pnl < -0.75, "the loss is still counted: {}", s.day_pnl);
+        assert!(s.check_entry(T + 50_000, "new", 0.1, &f, 20.0, 0.5).is_ok());
+        // max open positions still enforced
+        let mut o = RiskState::new(&r, 1000.0, T);
+        for i in 0..5 {
+            o.record_open(T, &format!("o{i}"), 0.1, 1.0);
+        }
+        assert_eq!(o.check_entry(T, "o6", 0.1, &f, 20.0, 0.5).unwrap_err().code(), "MAX_OPEN");
+        // exposure cap still enforced (5% of 10 SOL = 0.5 SOL)
+        let mut e = RiskState::new(&r, 10.0, T);
+        assert_eq!(e.check_entry(T, "big", 0.6, &f, 20.0, 0.5).unwrap_err().code(), "EXPOSURE");
+        // the per-lane losing streak still halts
+        let mut l = RiskState::new(&r, 10.0, T);
+        for i in 0..3 {
+            l.record_close(T + i, &format!("n{i}"), 0.1, -0.01, true);
+        }
+        assert!(l.halt.as_deref().unwrap().contains("3 losing trades in a row"));
+        assert_eq!(l.check_entry(T + 100, "x", 0.1, &f, 20.0, 0.5).unwrap_err().code(), "HALTED");
+        // size is still capped by the maximum trade size
+        assert!(RiskState::new(&r, 1000.0, T).size() <= r.max_trade_sol + 1e-12);
+    }
+
+    #[test]
+    fn switching_the_daily_loss_halt_off_lifts_only_that_halt_and_back_on_halts_again() {
+        let (_, r) = cfgs();
+        let mut s = RiskState::new(&r, 10.0, T);
+        lose_day(&mut s, 5);
+        assert!(s.halt.is_some());
+        s.set_daily_loss_enabled(false);
+        assert!(s.halt.is_none(), "the daily loss halt is lifted");
+        assert!(!s.daily_loss_enabled());
+        // a streak halt is not lifted by the switch
+        let mut t = RiskState::new(&r, 10.0, T);
+        for i in 0..3 {
+            t.record_close(T + i, &format!("n{i}"), 0.1, -0.01, true);
+        }
+        t.set_daily_loss_enabled(false);
+        assert!(t.halt.is_some());
+        // on again: the next losing close halts at once (the day's loss was kept)
+        s.set_daily_loss_enabled(true);
+        s.record_close(T + 90_000, "z", 0.1, -0.01, true);
+        assert!(s.halt.as_deref().is_some_and(is_daily_loss_halt), "{:?}", s.halt);
+    }
+
+    #[test]
+    fn older_config_without_the_flag_loads_as_on() {
+        let mut v: serde_json::Value = serde_json::from_str(include_str!("../../config.json")).unwrap();
+        v["risk"].as_object_mut().unwrap().remove("dailyLossLimitEnabled");
+        let c = crate::Config::from_json(&v.to_string()).unwrap();
+        assert!(c.risk.daily_loss_limit_enabled);
     }
 
     #[test]

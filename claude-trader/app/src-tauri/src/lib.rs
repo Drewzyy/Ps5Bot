@@ -293,6 +293,18 @@ fn set_paper_fill(values: String, hub: tauri::State<Arc<Hub>>) -> String {
     hub.command(&format!("set-paper-fill:{values}"))
 }
 
+/// Daily loss limit switch: `{"enabled":bool,"mode":"paper"|"live"}` (JSON text).
+#[tauri::command]
+fn daily_loss(hub: tauri::State<Arc<Hub>>) -> String {
+    hub.command("daily-loss")
+}
+
+/// `on`, `off` or `off-confirmed` (live mode needs the confirmed form to turn it off).
+#[tauri::command]
+fn set_daily_loss(value: String, hub: tauri::State<Arc<Hub>>) -> String {
+    hub.command(&format!("set-daily-loss:{value}"))
+}
+
 /// Raw feed recording: what is on disk and the settings (JSON text).
 #[tauri::command]
 fn recorder_status(hub: tauri::State<Arc<Hub>>) -> String {
@@ -552,6 +564,8 @@ pub fn run() {
             vault_backfill,
             open_link,
             set_paper_fill,
+            daily_loss,
+            set_daily_loss,
             recorder_status,
             set_recorder,
             feed_mode,

@@ -147,10 +147,11 @@ function MoveDialog({ view, openPositions, onClose }: { view: StorageView; openP
 
 // ------------------------------------------------------------------ Settings > Storage
 
-export function StorageSection({ openPositions }: { openPositions: number }) {
+export function StorageSection({ openPositions, compact }: { openPositions: number; compact?: boolean }) {
   const [v, setV] = useState<StorageView | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [dialog, setDialog] = useState(false);
+  const [more, setMore] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const load = useCallback(() => api.storageGet().then(setV).catch((e) => setMsg({ ok: false, text: err(e) })), []);
   useEffect(() => {
@@ -197,6 +198,24 @@ export function StorageSection({ openPositions }: { openPositions: number }) {
 
       {v.extensionNotice && <div style={{ marginTop: 10 }}><ExtensionMoved folder={v.extensionFolder} onDone={changed} /></div>}
 
+      {compact ? (
+        <div className="s-disc" data-anchor="storage-details">
+          <button className="s-disc-head" aria-expanded={more} onClick={() => setMore(!more)}><span>What is stored where</span><span className="sum">Sizes and paths</span><span className="chev" aria-hidden="true">&#9656;</span></button>
+          {more && <div className="s-disc-body">      <p className="acc-blurb" style={{ marginTop: 12 }}><b>What is stored where</b></p>
+      <table className="plain" data-testid="storage-items">
+        <tbody>
+          {v.items.map((i) => (
+            <tr key={i.name}><td>{i.name}</td><td className="num">{bytesText(i.bytes)}</td><td><code className="path">{i.path}</code></td></tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="note" style={{ marginTop: 8 }}>
+        Not in this folder: the pointer file <code className="path">{v.pointerFile}</code> (a few bytes, it says where the folder is), your Helius key and webhook secrets in Windows Credential Manager (Windows controls that), the app itself in its install folder, and Chrome's own downloads. Chrome saves downloads where chrome://settings/downloads says. The app cannot change that. To change it, open that page in Chrome and press Change.
+      </div>
+</div>}
+        </div>
+      ) : (
+        <>
       <p className="acc-blurb" style={{ marginTop: 12 }}><b>What is stored where</b></p>
       <table className="plain" data-testid="storage-items">
         <tbody>
@@ -208,6 +227,8 @@ export function StorageSection({ openPositions }: { openPositions: number }) {
       <div className="note" style={{ marginTop: 8 }}>
         Not in this folder: the pointer file <code className="path">{v.pointerFile}</code> (a few bytes, it says where the folder is), your Helius key and webhook secrets in Windows Credential Manager (Windows controls that), the app itself in its install folder, and Chrome's own downloads. Chrome saves downloads where chrome://settings/downloads says. The app cannot change that. To change it, open that page in Chrome and press Change.
       </div>
+        </>
+      )}
       {dialog && <MoveDialog view={v} openPositions={openPositions} onClose={() => { setDialog(false); load(); }} />}
     </div>
   );

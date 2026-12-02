@@ -75,6 +75,7 @@
     "minTradeSol": 0.1, "maxTradeSol": 0.25,
     "maxOpenPositions": 5, "maxTotalExposurePct": 5,
     "dailyLossLimitPct": 7.5,
+    "dailyLossLimitEnabled": true,
     "consecutiveLossStop": 3,
     "reduceSizeAfterWins": 3,
     "cooldownSecondsPerToken": 300,

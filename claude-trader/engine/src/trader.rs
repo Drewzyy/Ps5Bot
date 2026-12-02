@@ -106,6 +106,9 @@ pub struct ModeState {
     pub updated_ms: i64,
 }
 
+/// kv key of the user's daily loss limit switch ("1" on, "0" off). Read at start by `apply_user_overrides`.
+pub const DAILY_LOSS_KEY: &str = "risk.dailyLossLimitEnabled";
+
 fn pf(x: f64) -> String {
     format!("{x:.9}")
 }
@@ -171,6 +174,10 @@ impl Trader {
                     }
                 }
                 r.halt = db.kv_get(&format!("halt:{s}")).filter(|h| !h.is_empty());
+                if !cfg.risk.daily_loss_limit_enabled && r.halt.as_deref().is_some_and(crate::risk::is_daily_loss_halt) {
+                    r.halt = None; // the daily loss limit is switched off: its old halt does not come back
+                    db.kv_del(&format!("halt:{s}"));
+                }
                 let base_lane = crate::learning::lane_of_shadow(s).filter(|_| s != SHADOW_LANE).unwrap_or_else(|| s.clone());
                 let tuned = if base_lane != *s {
                     crate::learning::lane_baseline(&cfg, &base_lane)
@@ -606,6 +613,42 @@ impl Trader {
         crate::notify::emit(crate::notify::Event::KillSwitch { ts: now, on: true, source: source.to_string() });
         crate::vault::situation(&self.db, now, "kill-switch", "Kill switch turned on", &format!("Kill switch turned on from {source}. No new entries; {n} open position(s) were being sold."), "");
         format!("kill switch on, {n} position(s) closing")
+    }
+
+    /// Daily loss limit on or off, for every lane. Only the daily loss halt changes: the kill switch, per-trade stops, size caps,
+    /// open-position limits and each lane's losing-streak stop stay. Saved, so it survives a restart. In live mode, turning it
+    /// off needs `confirmed` (the app asks the person first); in paper mode it works at once.
+    pub fn set_daily_loss_limit(&self, on: bool, confirmed: bool, source: &str) -> String {
+        let live = self.cfg.mode == crate::config::Mode::Live;
+        if !on && live && !confirmed {
+            return "needs-confirm: turning the daily loss limit off in live mode needs a confirmation".into();
+        }
+        let was = self.lanes.first().map(|l| l.risk.lock().unwrap().daily_loss_enabled()).unwrap_or(true);
+        for l in &self.lanes {
+            let mut r = l.risk.lock().unwrap();
+            let had = r.halt.clone();
+            r.set_daily_loss_enabled(on);
+            if had.is_some() && r.halt.is_none() {
+                self.db.kv_del(&format!("halt:{}", l.style));
+            }
+        }
+        self.db.kv_set(DAILY_LOSS_KEY, if on { "1" } else { "0" });
+        if was == on {
+            return "saved".into();
+        }
+        let now = now_ms();
+        let mode = if live { "live" } else { "paper" };
+        let text = if on {
+            "Daily loss limit turned ON. Lanes halt again when the day's loss reaches the limit.".to_string()
+        } else if live {
+            "Daily loss limit turned OFF in LIVE mode (confirmed). Real money can now keep trading after a bad day. Other limits still apply.".to_string()
+        } else {
+            "Daily loss limit turned OFF (paper only, losses are pretend). Other limits still apply.".to_string()
+        };
+        self.hub.log(format!("RISK daily loss limit {} ({mode}, from {source})", if on { "on" } else { "off" }));
+        self.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::Executor, text: text.clone(), mint: None, source_url: None });
+        crate::vault::situation(&self.db, now, if on { "daily-loss-limit-on" } else { "daily-loss-limit-off" }, if on { "Daily loss limit turned on" } else { "Daily loss limit turned off" }, &format!("{text} Changed from {source}."), "");
+        "saved".into()
     }
 
     pub fn is_updating(&self) -> bool {
@@ -1898,6 +1941,45 @@ mod tests {
         assert!(t.lane("momentum").unwrap().risk.lock().unwrap().open.is_empty());
         assert!(db.load_closed("momentum", false).is_empty(), "no trade recorded");
         assert!(t.lane("momentum").unwrap().live.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn daily_loss_switch_applies_to_every_lane_logs_to_the_feed_and_live_needs_a_confirmation() {
+        let dir = std::env::temp_dir().join(format!("ct-trader-dl-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, h) = mk(test_cfg(), db.clone(), &dir);
+        let mut rx = h.subscribe();
+        // a lane halted by the daily loss rule, another by the losing streak
+        t.lane("momentum").unwrap().risk.lock().unwrap().halt = Some("daily loss limit of 7.5% reached".into());
+        db.kv_set("halt:momentum", "daily loss limit of 7.5% reached");
+        t.lane("sprint").unwrap_or_else(|| t.lanes[1].clone()).risk.lock().unwrap().halt = Some("3 losing trades in a row".into());
+        assert_eq!(t.set_daily_loss_limit(false, false, "Settings"), "saved", "paper: works at once");
+        assert!(t.lanes.iter().all(|l| !l.risk.lock().unwrap().daily_loss_enabled()), "every lane");
+        assert!(t.lane("momentum").unwrap().risk.lock().unwrap().halt.is_none(), "the daily loss halt is lifted");
+        assert!(db.kv_get("halt:momentum").is_none());
+        assert!(t.lanes.iter().any(|l| l.risk.lock().unwrap().halt.as_deref() == Some("3 losing trades in a row")), "the streak halt stays");
+        assert_eq!(db.kv_get(DAILY_LOSS_KEY).as_deref(), Some("0"));
+        let mut cfg = test_cfg();
+        crate::engine::apply_user_overrides(&mut cfg, &db);
+        assert!(!cfg.risk.daily_loss_limit_enabled, "survives a restart");
+        let mut said = false;
+        while let Ok(e) = rx.try_recv() {
+            if let EngineEvent::Activity { text, .. } = e {
+                said |= text.contains("Daily loss limit turned OFF") && text.contains("paper only");
+            }
+        }
+        assert!(said, "the activity feed says so");
+        assert_eq!(t.set_daily_loss_limit(true, false, "Settings"), "saved");
+        assert!(t.lanes.iter().all(|l| l.risk.lock().unwrap().daily_loss_enabled()));
+        // live mode: off needs a confirmation, on never does
+        let mut lc = test_cfg();
+        lc.mode = crate::config::Mode::Live;
+        let (lt, _) = mk(lc, Arc::new(Db::open(":memory:").unwrap()), &dir);
+        assert!(lt.set_daily_loss_limit(false, false, "Settings").starts_with("needs-confirm"));
+        assert!(lt.lanes.iter().all(|l| l.risk.lock().unwrap().daily_loss_enabled()), "nothing changed without the confirmation");
+        assert_eq!(lt.set_daily_loss_limit(false, true, "Settings"), "saved");
+        assert!(lt.lanes.iter().all(|l| !l.risk.lock().unwrap().daily_loss_enabled()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2921,7 +2921,7 @@ mod tests {
         for k in [
             "filters.mintAuthorityRevoked", "filters.freezeAuthorityRevoked", "filters.maxCreatorHoldingPct", "filters.maxInsidersPct", "filters.maxSingleHolderPct",
             "filters.maxTopHoldersCombinedPct", "filters.rejectDevSnipeFirstBlock", "filters.rejectBundle", "filters.requireCommunityChecks.minSocialLinks",
-            "risk.maxTradeSol", "risk.minTradeSol", "risk.maxPctBankrollPerTrade", "risk.dailyLossLimitPct", "risk.consecutiveLossStop", "risk.maxOpenPositions",
+            "risk.maxTradeSol", "risk.minTradeSol", "risk.maxPctBankrollPerTrade", "risk.dailyLossLimitPct", "risk.dailyLossLimitEnabled", "risk.consecutiveLossStop", "risk.maxOpenPositions",
             "risk.maxTotalExposurePct", "fees.pumpPortalPctPerSide", "paper.bankrollSol", "mode", "exits.maxHoldSeconds",
         ] {
             assert!(param(k).is_none(), "{k} must not be tunable");
