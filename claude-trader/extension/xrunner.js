@@ -215,7 +215,18 @@ export function createXRunner(deps) {
       await ask({ t: "xresult", jobId: job && job.id, ok: false, state: "bad_job", error: "The app sent an address that is not an x.com page this extension may open." });
       return;
     }
-    const cached = pacer.cacheGet(`${job.kind}:${job.key}`, t0);
+    // a followed account (SPEC 4e-2): its recent posts must be fresh, so the cache is skipped, but the account is never read more than
+    // once in 10 minutes and the followed accounts never use more than their share of the hour. The app enforces the same; this is the second lock.
+    const isFollow = job.follow === true && job.kind === "profile";
+    if (isFollow) {
+      pacer.setFollow(getSettings().follow);
+      const ok = pacer.followCheck(job.key, t0);
+      if (!ok.ok) {
+        await ask({ t: "xresult", jobId: job.id, ok: false, state: "deferred", error: ok.reason === "account" ? "This account was read less than 10 minutes ago." : "The followed accounts have used their share of this hour's pages." });
+        return;
+      }
+    }
+    const cached = isFollow ? null : pacer.cacheGet(`${job.kind}:${job.key}`, t0);
     if (cached) {
       await ask({ ...cached, jobId: job.id, cached: true });
       return;
@@ -224,6 +235,7 @@ export function createXRunner(deps) {
     let tabId;
     try {
       pacer.recordLoad(t0);
+      if (isFollow) pacer.recordFollow(job.key, t0);
       current = { job, collector: c, tabId: -1 };
       tabId = await tabFor(job.url);
       current.tabId = tabId;

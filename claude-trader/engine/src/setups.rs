@@ -7,7 +7,7 @@
 //! the streamer they were first filed under found no actual rules from him); the attention and scalp lanes are inspired by what
 //! traders said in public, none of whom published exact rules. Every threshold is our own untested starting guess.
 
-use crate::config::{AttentionClean, AttentionEarly, BosFvg, DipReclaim, MetaBeta, MetaRunnerDip, MomentumRef, MontyDip, PresetMomentum, ProofMomentum, QuickScalp, SetuhDip, Strategies, SweepReclaim};
+use crate::config::{AttentionClean, AttentionEarly, BosFvg, DipReclaim, MetaBeta, MetaRunnerDip, MomentumRef, MontyDip, PresetMomentum, ProofMomentum, QuickScalp, SetuhDip, Strategies, SweepReclaim, XThesis};
 use crate::curve::GRADUATION_REAL_SOL;
 use crate::position::Plan;
 use crate::pump::{Trade, SUPPLY_TOKENS};
@@ -696,6 +696,52 @@ pub fn meta_runner_dip(d: &MetaRunnerDip, trades: &[Trade], c: &CoinInfo, now_ms
     Ok(Setup { reason: format!("runner of \"{}\" ({} coins), high {mult:.1}x the launch price, now {dip:.0}% under it", m.label, m.coins), plan: None })
 }
 
+// ------------------------------------------------------------------ x-thesis (a coin a followed X account just named)
+
+/// SPEC 4e-2. NOT copy trading and not "buy the post": the post makes a spike, so the lane waits for a pullback of at least `minPullbackPct`
+/// from the high since the post, or buys in the first `fastWindowSecs` only while the price has moved less than `maxMoveFastPct`.
+/// Within `entryWindowMins` of the post, the coin's own market cap under `maxMcapSol`, and the exit-liquidity guard clear (the coin did not
+/// already rise a lot before the post, and no large holder sold after it). Scam Shield runs on top of this, like for every lane.
+pub fn x_thesis(x: &XThesis, trades: &[Trade], c: &CoinInfo, now_ms: i64) -> Out {
+    let Some(t) = &c.thesis else { return wait("no followed X account has named this coin") };
+    if !t.lane_ok {
+        return wait(format!("@{} named a theme, and this lane buys only the meta's runner", t.handle));
+    }
+    let age_ms = now_ms - t.post_ms;
+    if age_ms > x.entry_window_mins as i64 * 60_000 {
+        return reject(format!("the post by @{} is {} minutes old (the lane buys within {} minutes of a post)", t.handle, age_ms / 60_000, x.entry_window_mins));
+    }
+    if let Some(r) = t.pre_rise_pct {
+        if r > t.pre_rise_limit_pct {
+            return reject(format!("exit-liquidity guard: the coin rose {r:.0}% in the minutes before the post (limit {:.0}%)", t.pre_rise_limit_pct));
+        }
+    }
+    if let Some((w, p)) = crate::xmon::thesis::big_sell_after(trades, t.post_ms, now_ms, t.big_sell_limit_pct) {
+        let short: String = w.chars().take(6).collect();
+        return reject(format!("exit-liquidity guard: a wallet ({short}...) sold {p:.1}% of the supply after the post"));
+    }
+    let Some(p0) = crate::xmon::thesis::price_at(trades, t.post_ms).or_else(|| crate::xmon::thesis::first_price_after(trades, t.post_ms)) else { return wait("no price at the time of the post yet") };
+    let Some(cur) = crate::xmon::thesis::last_price(trades) else { return wait("no price yet") };
+    let mcap = cur * crate::pump::SUPPLY_TOKENS;
+    if mcap > x.max_mcap_sol {
+        return reject(format!("market cap {mcap:.0} SOL is over the {:.0} SOL limit", x.max_mcap_sol));
+    }
+    let moved = (cur / p0 - 1.0) * 100.0;
+    if moved <= x.stop_pct {
+        return reject(format!("already {:.0}% under its price at the post: the thesis is not holding", -moved));
+    }
+    let high = trades.iter().filter(|tr| tr.recv_ms >= t.post_ms).map(|tr| tr.price()).fold(p0, f64::max);
+    let pullback = if high > 0.0 { (1.0 - cur / high) * 100.0 } else { 0.0 };
+    let age_secs = age_ms / 1000;
+    if age_ms <= x.fast_window_secs as i64 * 1000 && moved < x.max_move_fast_pct {
+        return Ok(Setup { reason: format!("named by @{} {age_secs} s ago ({}); price moved {moved:+.0}% since the post (under {:.0}%)", t.handle, t.kind, x.max_move_fast_pct), plan: None });
+    }
+    if pullback >= x.min_pullback_pct {
+        return Ok(Setup { reason: format!("named by @{} {} min ago ({}); pulled back {pullback:.0}% from its high since the post, {moved:+.0}% from the post price", t.handle, age_ms / 60_000, t.kind), plan: None });
+    }
+    wait(format!("waiting for a {:.0}% pullback (now {pullback:.0}%, {moved:+.0}% since the post {age_secs} s ago)", x.min_pullback_pct))
+}
+
 // ------------------------------------------------------------------ options at entry (structure filter and presets)
 
 /// The lane's options after its own rule said enter: the structure filter (Spyzer) and the trader preset. Some(reason) = not now.
@@ -744,6 +790,8 @@ pub fn setup_for(style: &str, st: &Strategies, trades: &[Trade], c: &CoinInfo, n
         meta_beta(&st.meta_beta, trades, c, now_ms)
     } else if style == st.meta_runner_dip.style {
         meta_runner_dip(&st.meta_runner_dip, trades, c, now_ms)
+    } else if style == st.x_thesis.style {
+        x_thesis(&st.x_thesis, trades, c, now_ms)
     } else if style == st.setuh_preset_momentum.style {
         momentum_entry(&st.setuh_preset_momentum, &st.momentum_ref, trades, c, now_ms)
     } else if style == st.tjr_preset_momentum.style {
@@ -1376,5 +1424,91 @@ mod tests {
             let c = base.strategies.lane_config(l, &base).unwrap();
             assert_eq!(c.exits, base.exits, "{l}");
         }
+    }
+
+    // ---------------------------------------------------------------- x-thesis
+
+    fn th(post_sec: f64) -> crate::xmon::thesis::ThesisCtx {
+        crate::xmon::thesis::ThesisCtx { signal_id: 1, handle: "kolacct".into(), post_url: "https://x.com/kolacct/status/1".into(), post_ms: at(post_sec), kind: "ticker".into(), lane_ok: true, points: 3.0, pre_rise_pct: Some(10.0), pre_rise_limit_pct: 50.0, big_sell_limit_pct: 1.0 }
+    }
+
+    fn xt_info<'a>(post_sec: f64) -> CoinInfo<'a> {
+        CoinInfo { thesis: Some(th(post_sec)), ..info() }
+    }
+
+    /// Price 1.0x at the post (100 s), then the given (second, multiple) points.
+    fn xt_market(after: &[(f64, f64)]) -> Vec<Trade> {
+        let mut v = vec![tr("a", true, 50.0, 1.0, 0.3, 6.0), tr("b", true, 99.0, 1.0, 0.3, 6.0)];
+        for (i, (s, m)) in after.iter().enumerate() {
+            v.push(tr(&format!("c{i}"), *m >= 1.0, *s, *m, if *m >= 1.0 { 0.3 } else { 0.05 }, 6.0));
+        }
+        v
+    }
+
+    #[test]
+    fn x_thesis_buys_in_the_first_two_minutes_only_while_the_price_moved_under_25_percent() {
+        let x = XThesis::default();
+        let o = x_thesis(&x, &xt_market(&[(110.0, 1.1)]), &xt_info(100.0), at(115.0));
+        assert!(enters(&o), "{}", why(&o));
+        assert!(why(&o).contains("named by @kolacct") && why(&o).contains("moved +10%"), "{}", why(&o));
+        // up 30% since the post: that is the spike, the lane waits
+        let o = x_thesis(&x, &xt_market(&[(110.0, 1.3)]), &xt_info(100.0), at(115.0));
+        assert!(!enters(&o) && why(&o).contains("waiting for a 10% pullback"), "{}", why(&o));
+        // after the first 2 minutes the fast path is closed even for a small move
+        let o = x_thesis(&x, &xt_market(&[(110.0, 1.1)]), &xt_info(100.0), at(100.0 + 130.0));
+        assert!(!enters(&o), "{}", why(&o));
+    }
+
+    #[test]
+    fn x_thesis_waits_for_a_pullback_of_10_percent_from_the_high_since_the_post() {
+        let x = XThesis::default();
+        // up 40% then back to 1.25 (over 10% under the 1.4 high)
+        let m = xt_market(&[(110.0, 1.4), (200.0, 1.25)]);
+        let o = x_thesis(&x, &m, &xt_info(100.0), at(205.0));
+        assert!(enters(&o), "{}", why(&o));
+        assert!(why(&o).contains("pulled back 11%"), "{}", why(&o));
+        // only 5% under the high: keep waiting
+        let m = xt_market(&[(110.0, 1.4), (200.0, 1.33)]);
+        let o = x_thesis(&x, &m, &xt_info(100.0), at(205.0));
+        assert!(matches!(o, Err(Verdict::Wait(_))), "{}", why(&o));
+    }
+
+    #[test]
+    fn x_thesis_rejects_a_late_post_a_big_coin_a_failed_thesis_and_the_exit_liquidity_cases() {
+        let x = XThesis::default();
+        let good = xt_market(&[(110.0, 1.1)]);
+        // 11 minutes after the post
+        let o = x_thesis(&x, &good, &xt_info(100.0), at(100.0 + 11.0 * 60.0));
+        assert!(matches!(&o, Err(Verdict::Reject(w)) if w.contains("11 minutes old")), "{}", why(&o));
+        // the coin's own market cap over the limit (35x3e-8 x 1e9 = 105 SOL)
+        let o = x_thesis(&x, &xt_market(&[(110.0, 3.6)]), &xt_info(100.0), at(115.0));
+        assert!(matches!(&o, Err(Verdict::Reject(w)) if w.contains("over the 100 SOL limit")), "{}", why(&o));
+        // 30% under the price at the post
+        let o = x_thesis(&x, &xt_market(&[(110.0, 0.7)]), &xt_info(100.0), at(115.0));
+        assert!(matches!(&o, Err(Verdict::Reject(w)) if w.contains("thesis is not holding")), "{}", why(&o));
+        // the coin already rose 80% before the post (measured when the signal was made)
+        let mut ci = xt_info(100.0);
+        ci.thesis.as_mut().unwrap().pre_rise_pct = Some(80.0);
+        let o = x_thesis(&x, &good, &ci, at(115.0));
+        assert!(matches!(&o, Err(Verdict::Reject(w)) if w.contains("exit-liquidity guard") && w.contains("80%")), "{}", why(&o));
+        // a wallet sold 2% of the supply after the post
+        let mut dump = good.clone();
+        dump.push(Trade { tokens: 2.0e7, ..tr("whale", false, 105.0, 1.05, 0.6, 6.0) });
+        let o = x_thesis(&x, &dump, &xt_info(100.0), at(115.0));
+        assert!(matches!(&o, Err(Verdict::Reject(w)) if w.contains("exit-liquidity guard") && w.contains("2.0%")), "{}", why(&o));
+        // nobody named the coin, or only its theme: it waits, never rejects (a post may still come)
+        assert!(matches!(x_thesis(&x, &good, &info(), at(115.0)), Err(Verdict::Wait(_))));
+        let mut theme = xt_info(100.0);
+        theme.thesis.as_mut().unwrap().lane_ok = false;
+        assert!(matches!(x_thesis(&x, &good, &theme, at(115.0)), Err(Verdict::Wait(w)) if w.contains("only the meta's runner")));
+    }
+
+    #[test]
+    fn the_x_thesis_lane_runs_on_the_shipped_exits_half_at_60_trail_20_stop_25_and_20_minutes() {
+        let base = crate::config::Config::from_json(include_str!("../../config.json")).unwrap();
+        let e = base.strategies.lane_config("x-thesis", &base).unwrap().exits;
+        assert_eq!((e.tranches[0].at_pct, e.tranches[0].sell_pct, e.trailing_stop_pct, e.hard_stop_pct, e.max_hold_seconds), (60.0, 50.0, 20.0, -25.0, 1200));
+        assert_eq!(base.strategies.extra_lane("x-thesis").unwrap().size_sol, 0.06);
+        assert!(setup_for("x-thesis", &base.strategies, &[], &info(), at(10.0)).is_some());
     }
 }

@@ -1,6 +1,8 @@
 import type { Funnel, FeedHealth } from "../types";
 import type { EngineState } from "../useEngine";
 import { reasonLabel } from "../reasons";
+import { exploreText, lastTradeText, perDayText, quietText, sortLanes, topBlockerText } from "../flowText";
+import type { FlowView } from "../types";
 
 function agoText(now: number, ms: number): string {
   if (!ms) return "none yet";
@@ -86,6 +88,41 @@ function Bars({ rows, label }: { rows: { reason: string; count: number }[]; labe
   );
 }
 
+/** Trades per day, and why each lane did or did not trade in the last 24 hours. Real counts only. */
+export function FlowSection({ flow }: { flow: FlowView | null }) {
+  if (!flow) return null;
+  return (
+    <div className="flow" data-testid="flow">
+      <h4>Trades per day, by lane <span className="hint">last 24 hours{flow.demo ? " (DEMO data)" : ""}</span></h4>
+      <p className="fhl" data-testid="flow-total">{perDayText(flow)}</p>
+      <div className="table-wrap">
+        <table className="tbl" data-testid="flow-table">
+          <thead><tr><th>Lane</th><th>Trades, 24 h</th><th>Last trade</th><th>Turned down</th><th>Why no trade: what blocked the most</th></tr></thead>
+          <tbody>
+            {sortLanes(flow.lanes).map((l) => (
+              <tr key={l.lane} data-testid="flow-row">
+                <td><b>{l.name}</b></td>
+                <td>{l.trades24h}</td>
+                <td>{lastTradeText(flow.ts, l.lastTradeMs)}</td>
+                <td>{l.turnedDown}</td>
+                <td>
+                  {l.trades24h === 0 || l.offReason ? <b>{quietText(l, flow.exploreIdleHours)} </b> : null}
+                  {topBlockerText(l)}
+                  {l.blockers.slice(1, 3).map((b) => <span className="hint" key={b.gate}>; {b.gate}: {b.count}</span>)}
+                  {exploreText(l) && <div className="hint">{exploreText(l)} Revert it in Settings, Strategy Lab.</div>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="note">
+        The goal of {flow.target} trades a day is soft: it only nudges paper volume. {flow.exploreEnabled ? `A lane with no trade for ${flow.exploreIdleHours} hours may have its most-blocking entry gate loosened one step (${flow.exploreStepPct}% of its shipped value), within the usual 20% limit.` : "The exploration budget is off."} Scam Shield, trade sizes and loss limits are never loosened, and the smallest paper size that passes the fee gate is {flow.minViableSol.toFixed(3)} SOL.
+      </p>
+    </div>
+  );
+}
+
 /** "Why no trades?" Built from real counts only (decisions and scores stored by the engine). */
 export function FunnelCard({ engine }: { engine: EngineState }) {
   const f = engine.funnel;
@@ -130,6 +167,7 @@ export function FunnelCard({ engine }: { engine: EngineState }) {
               <p className="fx">Picked means every rule passed. Bought means the paper buy also cleared the risk limits.</p>
             </Step>
           </div>
+          <FlowSection flow={engine.flow} />
         </>
       )}
     </section>

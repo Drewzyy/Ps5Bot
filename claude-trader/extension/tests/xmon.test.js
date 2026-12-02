@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { Pacer, gapMs, cleanPace, BACKOFF_MS, DEFAULT_PACE } from "../lib/xpace.js";
+import { Pacer, gapMs, cleanPace, BACKOFF_MS, DEFAULT_PACE, cleanFollow, DEFAULT_FOLLOW, FOLLOW_MIN_POLL_MS } from "../lib/xpace.js";
 import { jobUrlOk, newCollector, addPiece, addPageState, isComplete, buildResult } from "../lib/xjob.js";
 import { createXRunner, JOB_TIMEOUT_MS, DOM_FALLBACK_AT_MS } from "../xrunner.js";
 
@@ -741,6 +741,113 @@ test("the extension never opens an About page of its own: only the four address 
 
 
 // ------------------------------------------------------------------ read only: no write path exists
+
+
+// ---- followed accounts (SPEC 4e-2): the same runner, fresh posts, never more than once in 10 minutes, a fixed share of the hour
+
+const followJob = (id, key = "kolacct") => ({ id, kind: "profile", key, url: `https://x.com/${key}`, follow: true });
+
+function pageFor(r, jobId) {
+  // the fake page: the user's own answer and the account's recent posts (a synthetic fixture), as the content script would send them
+  return () =>
+    setImmediate(() => {
+      r.runner.onMessage({ t: "xpiece", jobId, piece: P.parseResponse("UserByScreenName", fx("user_by_screen_name")) }, sender());
+      r.runner.onMessage({ t: "xpiece", jobId, piece: P.parseResponse("UserTweets", fx("user_tweets"), { ownerRestId: "1845500112233445566" }) }, sender());
+    });
+}
+
+test("follow: the share is 40% by default, never above 60%, and an account is never read more than every 10 minutes", () => {
+  assert.deepEqual(DEFAULT_FOLLOW, { sharePct: 40, minPollMins: 10 });
+  assert.deepEqual(cleanFollow({ sharePct: 99, minPollMins: 1 }), { sharePct: 60, minPollMins: 10 }, "the app cannot raise the share above 60 or the pace above one read in 10 minutes");
+  assert.deepEqual(cleanFollow({ sharePct: "x" }), { sharePct: 40, minPollMins: 10 });
+  assert.equal(FOLLOW_MIN_POLL_MS, 600_000);
+  const p = new Pacer({ maxLoadsPerHour: 100 });
+  p.setFollow({ sharePct: 40, minPollMins: 10 });
+  let now = 1_000_000;
+  assert.equal(p.followCheck("a", now).ok, true);
+  p.recordFollow("a", now);
+  assert.deepEqual([p.followCheck("a", now + 9 * 60_000).ok, p.followCheck("a", now + 9 * 60_000).reason], [false, "account"]);
+  assert.equal(p.followCheck("a", now + 10 * 60_000).ok, true);
+  assert.equal(p.followCheck("b", now + 1000).ok, true, "another account is its own clock");
+  // 40 reads of 40 different accounts fill the share of 100 pages an hour; the 41st waits until the first is an hour old
+  for (let i = 0; i < 39; i++) p.recordFollow(`acct${i}`, now + i * 1000);
+  assert.equal(p.followLoads.length, 40);
+  const blocked = p.followCheck("late", now + 100_000);
+  assert.deepEqual([blocked.ok, blocked.reason], [false, "share"]);
+  assert.equal(p.followCheck("late", now + 3_600_001).ok, true);
+  // saved and restored with the rest of the pacing
+  const q = new Pacer({ maxLoadsPerHour: 100 }, JSON.parse(JSON.stringify(p.toJSON())));
+  assert.equal(q.followCheck("acct1", now + 100_000).ok, false);
+});
+
+test("follow runner: the account's recent posts are read fresh (the cache is skipped) and returned, read only", async () => {
+  let r;
+  let n = 0;
+  r = rig({ onNavigate: () => pageFor(r, ++n)() });
+  r.settings.follow = { sharePct: 40, minPollMins: 10 };
+  await r.runner.runJob(followJob(1));
+  const res = r.log.sent.filter((m) => m.t === "xresult")[0];
+  assert.equal(res.ok, true);
+  assert.equal(res.jobId, 1);
+  assert.ok(res.posts.length >= 3 && res.posts.every((p) => p.id && typeof p.text === "string" && p.createdAtMs > 0), "posts with their text, id and time");
+  assert.deepEqual(r.log.navigations, ["https://x.com/kolacct"]);
+  // a coin-check job for the same account right after is answered from the cache (30 minutes), but a followed read never is
+  await r.runner.runJob({ id: 2, kind: "profile", key: "kolacct", url: "https://x.com/kolacct" });
+  assert.equal(r.log.navigations.length, 1, "the coin check used the cache");
+  r.advance(11 * 60_000);
+  await r.runner.runJob(followJob(3));
+  assert.equal(r.log.navigations.length, 2, "11 minutes later a followed read loads the page again even though the cache holds 30 minutes");
+  assert.equal(r.log.sent.filter((m) => m.t === "xresult")[2].cached, undefined);
+});
+
+test("follow runner: a second read of the same account inside 10 minutes is refused without opening a page", async () => {
+  let r;
+  let n = 0;
+  r = rig({ onNavigate: () => pageFor(r, ++n)() });
+  await r.runner.runJob(followJob(1));
+  r.advance(5 * 60_000);
+  await r.runner.runJob(followJob(2));
+  assert.equal(r.log.navigations.length, 1, "no page for the early read");
+  const res = r.log.sent.filter((m) => m.t === "xresult")[1];
+  assert.deepEqual([res.ok, res.state, res.jobId], [false, "deferred", 2]);
+  assert.match(res.error, /less than 10 minutes/);
+});
+
+test("follow runner: the followed accounts stop at their share of the hour, and coin pages are not touched by it", async () => {
+  let r;
+  let n = 0;
+  r = rig({ onNavigate: () => pageFor(r, ++n)() });
+  r.settings.pace = { ...DEFAULT_PACE, maxLoadsPerHour: 10 };
+  r.settings.follow = { sharePct: 40, minPollMins: 10 };
+  r.runner.pacer.setPace(r.settings.pace);
+  let opened = 0;
+  for (let i = 0; i < 6; i++) {
+    const before = r.log.navigations.length;
+    await r.runner.runJob(followJob(100 + i, `acct${i}`));
+    if (r.log.navigations.length > before) opened++;
+  }
+  assert.equal(opened, 4, "10 pages an hour at 40% is 4 followed pages");
+  const last = r.log.sent.filter((m) => m.t === "xresult").pop();
+  assert.match(last.error, /share of this hour/);
+  // a coin check still loads
+  const before = r.log.navigations.length;
+  await r.runner.runJob({ id: 900, kind: "profile", key: "somecoin", url: "https://x.com/somecoin" });
+  assert.equal(r.log.navigations.length, before + 1);
+});
+
+test("follow runner: a follow flag never changes what may be opened or what the runner does on the page", async () => {
+  let r = rig({});
+  // the address rules still hold for a followed read
+  await r.runner.runJob({ id: 1, kind: "profile", key: "x", url: "https://x.com/home", follow: true });
+  await r.runner.runJob({ id: 2, kind: "profile", key: "x", url: "https://evil.example/kolacct", follow: true });
+  await r.runner.runJob({ id: 3, kind: "tweet", key: "5", url: "https://x.com/a/status/12345", follow: true });
+  assert.deepEqual(r.log.navigations, ["https://x.com/a/status/12345"], "only the third (a valid post address) opened a page");
+  const bad = r.log.sent.filter((m) => m.t === "xresult");
+  assert.ok(bad[0].state === "bad_job" && bad[1].state === "bad_job", "reserved and foreign addresses are refused");
+  // only a profile read is a followed read: a tweet job with the flag is an ordinary job
+  const src = fs.readFileSync(new URL("../xrunner.js", import.meta.url), "utf8");
+  assert.match(src, /job\.follow === true && job\.kind === "profile"/);
+});
 
 test("the X code never clicks, posts, likes or follows", () => {
   const files = ["xhook.js", "xcontent.js", "xrunner.js", "lib/xparse.js", "lib/xjob.js", "lib/xpace.js"].map(src).join("\n");

@@ -95,6 +95,22 @@ pub fn thompson_draw(rets: &[f64], prior_mean: f64, seed: u64) -> f64 {
     m + sd * normal_draw(seed)
 }
 
+/// The floor of an exploring lane while the paper trades of the last 24 hours are under the soft daily goal: the shipped floor when the
+/// goal is met, up to four times that (never above 25%) when there were no trades at all. A soft nudge to give new lanes more trades to
+/// learn from; the size is still never above the configured size, and a losing lane is not touched.
+pub fn catch_up_floor(floor: f64, gap: f64) -> f64 {
+    let g = if gap.is_finite() { gap.clamp(0.0, 1.0) } else { 0.0 };
+    (floor * (1.0 + 3.0 * g)).min(0.25).max(floor)
+}
+
+/// How far the last 24 hours are under the goal: 0 when met, 1 when there were no trades.
+pub fn target_gap(trades_24h: u32, target: u32) -> f64 {
+    if target == 0 {
+        return 0.0;
+    }
+    (1.0 - trades_24h as f64 / target as f64).clamp(0.0, 1.0)
+}
+
 /// A sampled mean return as a weight: 0 and below is the floor, `TARGET_RET` and above is 1.
 pub fn draw_to_weight(theta: f64, floor: f64) -> f64 {
     (theta / TARGET_RET).clamp(floor, 1.0)
@@ -347,6 +363,10 @@ pub struct AllocState {
     pub groups: Vec<Vec<String>>,
     /// Weight changes since the last weekly note: (time, text).
     pub changes: Vec<(i64, String)>,
+    /// Paper trades of the last 24 hours (all real lanes) as last counted, and when: the soft daily goal reads it.
+    pub tpd_cache: (i64, u32),
+    /// The user switched the volume goal off (Settings, Learning): neither the allocator nudge nor the exploration budget runs.
+    pub goal_off: bool,
 }
 
 fn now_ms() -> i64 {
@@ -381,7 +401,7 @@ impl Trader {
         self.alloc.lock().unwrap().cfg.enabled && style != crate::learning::MAIN_LANE && !crate::learning::is_shadow(style) && (st.styles().iter().any(|s| s == style) || style == self.cfg.sprint.style)
     }
 
-    fn alloc_lanes(&self) -> Vec<String> {
+    pub fn alloc_lanes(&self) -> Vec<String> {
         self.lanes.iter().map(|l| l.style.clone()).filter(|s| s != crate::learning::MAIN_LANE && !crate::learning::is_shadow(s) && (self.cfg.strategies.styles().iter().any(|x| x == s) || *s == self.cfg.sprint.style)).collect()
     }
 
@@ -578,7 +598,77 @@ impl Trader {
             }
         }
         ws.insert(style.to_string(), self.alloc_row_now(style, mode).map(|w| w.weight).unwrap_or(floor));
-        shared_weight(style, &ws, &groups, floor)
+        let w = shared_weight(style, &ws, &groups, floor);
+        // the soft daily goal: an exploring lane gets a bigger floor while the paper trades of the last day are under the target
+        if w > 0.0 && self.volume_goal_on() && self.alloc_exploring(style) {
+            let gap = target_gap(self.trades_24h(now_ms()), self.target_trades_per_day());
+            if gap > 0.0 {
+                return w.max(catch_up_floor(floor, gap));
+            }
+        }
+        w
+    }
+
+    /// The volume goal (the allocator nudge and the exploration budget) works in paper mode only, and only while it is switched on.
+    pub fn volume_goal_on(&self) -> bool {
+        self.cfg.mode == crate::config::Mode::Paper && self.cfg.learning.explore.enabled && !self.alloc.lock().unwrap().goal_off
+    }
+
+    pub fn set_explore_enabled(&self, on: bool) {
+        self.db.kv_set("explore.off", if on { "0" } else { "1" });
+        self.alloc.lock().unwrap().goal_off = !on;
+    }
+
+    /// Paper trades of the last 24 hours across the real lanes (counted at most once a minute).
+    pub fn trades_24h(&self, now: i64) -> u32 {
+        {
+            let g = self.alloc.lock().unwrap();
+            if g.tpd_cache.0 > 0 && now - g.tpd_cache.0 < 60_000 {
+                return g.tpd_cache.1;
+            }
+        }
+        let n: u32 = self.db.trades_by_lane_since(now - 86_400_000).into_iter().filter(|(l, _, _)| !crate::learning::is_shadow(l) && l != crate::learning::SHADOW_LANE).map(|(_, n, _)| n).sum();
+        self.alloc.lock().unwrap().tpd_cache = (now, n);
+        n
+    }
+
+    /// The soft goal for paper trades per day, all lanes together (Settings, or config `learning.explore.targetTradesPerDay`).
+    /// Nothing about the live gate or any risk limit reads it.
+    pub fn target_trades_per_day(&self) -> u32 {
+        self.db.kv_get("explore.target").and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=500).contains(n)).unwrap_or(self.cfg.learning.explore.target_trades_per_day)
+    }
+
+    pub fn set_target_trades_per_day(&self, n: u32) -> Result<(), String> {
+        if !(1..=500).contains(&n) {
+            return Err("The target is between 1 and 500 trades a day. It is a soft goal, not a limit.".into());
+        }
+        self.db.kv_set("explore.target", &n.to_string());
+        Ok(())
+    }
+
+    /// The lanes that may open a trade right now: on, not paused by the auto-pause or the market mode, and not at weight 0.
+    pub fn active_lanes(&self) -> Vec<String> {
+        self.lanes
+            .iter()
+            .map(|l| l.style.clone())
+            .filter(|s| !crate::learning::is_shadow(s) && s != crate::learning::SHADOW_LANE)
+            .filter(|s| self.lane_enabled(s) && self.lane_pause_note(s).is_none() && !self.mode_pauses(s) && (!self.alloc_applies(s) || self.alloc_weight(s) > 0.0))
+            .collect()
+    }
+
+    /// The paper exploration budget (SPEC 6h): lets the learning loop loosen the most-blocking gate of a lane that made no trade for hours.
+    /// Paper only, within the 20% bounds, never Scam Shield, sizes or loss limits.
+    pub fn explore_tick(&self, now: i64) -> u32 {
+        if !self.volume_goal_on() || self.is_killed() || self.is_updating() {
+            return 0;
+        }
+        let fx = self.learner.explore_tick(now, &self.active_lanes(), self.trades_24h(now), self.target_trades_per_day());
+        let n = fx.iter().filter(|e| matches!(e, crate::learning::Effect::SetLane(..))).count() as u32;
+        self.apply_effects(fx);
+        if n > 0 {
+            crate::vault::on_lessons_changed(&self.db, now);
+        }
+        n
     }
 
     /// Is the lane exploring in the current mode (it keeps its open slots)? A lane that is a clear loser overall does not keep them.
@@ -592,7 +682,14 @@ impl Trader {
         if !self.alloc_applies(style) {
             return None;
         }
-        Some(open_limit(normal, self.alloc_weight(style), self.alloc_exploring(style)))
+        let exploring = self.alloc_exploring(style);
+        let mut l = open_limit(normal, self.alloc_weight(style), exploring);
+        // the soft daily goal: with fewer than half the goal's trades in the last day, an exploring lane may use all its normal slots
+        // (the size is still the allocator's, the market mode's halving still applies on top)
+        if exploring && self.volume_goal_on() && target_gap(self.trades_24h(now_ms()), self.target_trades_per_day()) >= 0.5 {
+            l = l.max(normal);
+        }
+        Some(l)
     }
 
     /// The paper size after the weight (never above `size`, never below the smallest size that passes the fee gate).
@@ -957,5 +1054,21 @@ mod tests {
         assert!(change_text("a", &w("exploring", 0.05), &w("winning", 1.0)).unwrap().contains("exploring to winning"));
         assert!(change_text("a", &w("unclear", 0.3), &w("unclear", 0.5)).is_none());
         assert!(change_text("a", &w("unclear", 0.3), &w("unclear", 0.7)).unwrap().contains("30% to 70%"));
+    }
+
+    #[test]
+    fn the_daily_goal_nudge_is_bounded_and_zero_when_the_goal_is_met() {
+        assert_eq!(target_gap(30, 30), 0.0);
+        assert_eq!(target_gap(45, 30), 0.0);
+        assert_eq!(target_gap(0, 30), 1.0);
+        assert!((target_gap(15, 30) - 0.5).abs() < 1e-12);
+        assert_eq!(target_gap(5, 0), 0.0, "no goal, no nudge");
+        assert_eq!(catch_up_floor(0.05, 0.0), 0.05);
+        assert!((catch_up_floor(0.05, 1.0) - 0.20).abs() < 1e-12);
+        assert!((catch_up_floor(0.05, 0.5) - 0.125).abs() < 1e-12);
+        assert_eq!(catch_up_floor(0.10, 1.0), 0.25, "never above 25%");
+        assert_eq!(catch_up_floor(0.40, 1.0), 0.40, "a bigger shipped floor is kept");
+        assert_eq!(catch_up_floor(0.05, f64::NAN), 0.05);
+        assert_eq!(catch_up_floor(0.05, 9.0), 0.20);
     }
 }

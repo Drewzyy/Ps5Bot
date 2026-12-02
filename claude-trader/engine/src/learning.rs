@@ -178,6 +178,7 @@ fn redo_md(t: &mut Tuned) { let s = t.cfg.strategies.monty_dip_entry.style.clone
 fn redo_md3(t: &mut Tuned) { let s = t.cfg.strategies.monty_dip_entry_3x.style.clone(); redo_added(t, s) }
 fn redo_mb(t: &mut Tuned) { let s = t.cfg.strategies.meta_beta.style.clone(); redo_added(t, s) }
 fn redo_mr(t: &mut Tuned) { let s = t.cfg.strategies.meta_runner_dip.style.clone(); redo_added(t, s) }
+fn redo_xt(t: &mut Tuned) { let s = t.cfg.strategies.x_thesis.style.clone(); redo_added(t, s) }
 fn redo_sp(t: &mut Tuned) { let s = t.cfg.strategies.setuh_preset_momentum.style.clone(); redo_added(t, s) }
 fn redo_tp(t: &mut Tuned) { let s = t.cfg.strategies.tjr_preset_momentum.style.clone(); redo_added(t, s) }
 pub const SETUH_PRESET_PARAMS: &[Param] = &[lane_param!("setuhPresetMomentum.decideWithinSecs", "Seconds after the minimum age it keeps looking", int Kind::Entry(true), setuh_preset_momentum.decide_within_secs, redo_sp)];
@@ -187,6 +188,14 @@ pub const META_BETA_PARAMS: &[Param] = &[
     lane_param!("metaBeta.maxRunnerMcapPct", "Largest share of the runner's market cap (%)", Kind::Entry(false), meta_beta.max_runner_mcap_pct, redo_mb),
     lane_param!("metaBeta.trailPct", "Trailing stop (%)", Kind::Exit, meta_beta.trail_pct, redo_mb),
     lane_param!("metaBeta.stopPct", "Stop loss (%)", Kind::Exit, meta_beta.stop_pct, redo_mb),
+];
+pub const X_THESIS_PARAMS: &[Param] = &[
+    lane_param!("xThesis.minPullbackPct", "Smallest pullback from the high since the post (%)", Kind::Entry(true), x_thesis.min_pullback_pct, redo_xt),
+    lane_param!("xThesis.maxMoveFastPct", "Largest move since the post to still buy in the first minutes (%)", Kind::Entry(false), x_thesis.max_move_fast_pct, redo_xt),
+    lane_param!("xThesis.maxMcapSol", "Largest market cap to buy (SOL)", Kind::Entry(false), x_thesis.max_mcap_sol, redo_xt),
+    lane_param!("xThesis.entryWindowMins", "Minutes after the post the lane may still buy", int Kind::Entry(false), x_thesis.entry_window_mins, redo_xt),
+    lane_param!("xThesis.trailPct", "Trailing stop (%)", Kind::Exit, x_thesis.trail_pct, redo_xt),
+    lane_param!("xThesis.stopPct", "Stop loss (%)", Kind::Exit, x_thesis.stop_pct, redo_xt),
 ];
 pub const META_RUNNER_DIP_PARAMS: &[Param] = &[
     lane_param!("metaRunnerDip.minDipPct", "Smallest dip from the high (%)", Kind::Entry(true), meta_runner_dip.min_dip_pct, redo_mr),
@@ -307,6 +316,8 @@ fn family(cfg: &Config, lane: &str) -> &'static str {
         "meta-beta"
     } else if lane == st.meta_runner_dip.style {
         "meta-runner-dip"
+    } else if lane == st.x_thesis.style {
+        "x-thesis"
     } else if lane == st.setuh_preset_momentum.style {
         "setuh-preset-momentum"
     } else if lane == st.tjr_preset_momentum.style {
@@ -340,6 +351,7 @@ pub fn lane_params(cfg: &Config, lane: &str) -> &'static [Param] {
         "tjr-preset-momentum" => TJR_PRESET_PARAMS,
         "meta-beta" => META_BETA_PARAMS,
         "meta-runner-dip" => META_RUNNER_DIP_PARAMS,
+        "x-thesis" => X_THESIS_PARAMS,
         _ => &[],
     }
 }
@@ -353,7 +365,7 @@ pub fn lane_baseline(cfg: &Config, lane: &str) -> Tuned {
     let t0 = Tuned::from_config(cfg);
     match family(cfg, lane) {
         "sprint" => Tuned { cfg: cfg.sprint.lane_config(cfg), weights: t0.weights },
-        "early-crowd" | "breakout" | "grad-confirm" | "second-wave" | "sweep-reclaim" | "bos-fvg" | "proof-momentum" | "dip-reclaim" | "attention-early" | "attention-early-clean" | "quick-scalp" | "setuh-dip" | "monty-dip-entry" | "monty-dip-entry-3x" | "meta-beta" | "meta-runner-dip" | "setuh-preset-momentum" | "tjr-preset-momentum" => Tuned { cfg: cfg.strategies.lane_config(lane, cfg).unwrap_or_else(|| cfg.clone()), weights: t0.weights },
+        "early-crowd" | "breakout" | "grad-confirm" | "second-wave" | "sweep-reclaim" | "bos-fvg" | "proof-momentum" | "dip-reclaim" | "attention-early" | "attention-early-clean" | "quick-scalp" | "setuh-dip" | "monty-dip-entry" | "monty-dip-entry-3x" | "meta-beta" | "meta-runner-dip" | "x-thesis" | "setuh-preset-momentum" | "tjr-preset-momentum" => Tuned { cfg: cfg.strategies.lane_config(lane, cfg).unwrap_or_else(|| cfg.clone()), weights: t0.weights },
         _ => t0,
     }
 }
@@ -534,6 +546,15 @@ pub struct EntryFeatures {
     pub deployer_boost: f64,
     #[serde(default)]
     pub creator_launches_1h: u32,
+    /// A followed X account named this coin (SPEC 4e-2): the points it added, the account and the exact post. Empty when none did.
+    #[serde(default)]
+    pub thesis_boost: f64,
+    #[serde(default)]
+    pub thesis_account: String,
+    #[serde(default)]
+    pub thesis_post: String,
+    #[serde(default)]
+    pub thesis_age_secs: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1214,6 +1235,23 @@ pub struct Learner {
     enabled: bool,
     live: bool,
     pending: std::sync::Mutex<Vec<PendingMiss>>,
+    /// Lane -> when it was first seen able to trade in this run (the paper exploration budget counts quiet hours from here).
+    explore_armed: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+}
+
+/// Every change made by the paper exploration budget starts its `why` with this, so it can be found, shown and reverted as a group.
+pub const EXPLORE_WHY: &str = "Exploration (paper only)";
+
+/// What the exploration budget did to a lane, for the card.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExploreChange {
+    pub id: i64,
+    pub ts: i64,
+    pub key: String,
+    pub label: String,
+    pub before: f64,
+    pub after: f64,
 }
 
 pub const MAIN_LANE: &str = "momentum";
@@ -1250,6 +1288,7 @@ impl Learner {
             enabled: baseline_cfg.learning.enabled,
             live: baseline_cfg.mode == Mode::Live,
             pending: std::sync::Mutex::new(vec![]),
+            explore_armed: std::sync::Mutex::new(Default::default()),
         }
     }
 
@@ -1756,9 +1795,22 @@ impl Learner {
             self.emit(now);
             return out;
         }
+        if verb == "explore-revert" {
+            let out = self.explore_revert(if arg == "all" || arg.is_empty() { None } else { Some(arg) }, now);
+            self.save_memory(now);
+            self.emit(now);
+            return out;
+        }
         let id = arg.parse::<i64>().unwrap_or(0);
         let Some(mut ch) = self.changes().into_iter().find(|c| c.id == id) else { return ("No such change.".into(), vec![]) };
         let lane = ch.lane.clone();
+        if verb == "undo-change" && ch.status == "applied" && ch.why.starts_with(EXPLORE_WHY) {
+            // one exploration step is undone together with the later ones of its lane (the last applied value would win otherwise)
+            let out = self.explore_revert(Some(&lane), now);
+            self.save_memory(now);
+            self.emit(now);
+            return out;
+        }
         let out = match (verb, ch.status.as_str()) {
             ("undo-change", "applied") => {
                 ch.status = "undone".into();
@@ -1788,6 +1840,159 @@ impl Learner {
         self.save_memory(now);
         self.emit(now);
         out
+    }
+
+    // ---------------------------------------------------------------- the paper exploration budget (SPEC 6h)
+
+    fn trades_since(&self, lane: &str, since: i64) -> u32 {
+        self.db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM positions WHERE lane=? AND kind='trade' AND entry_ms>=?", params![lane, since], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u32)
+    }
+
+    /// The exploration steps in force for a lane (applied, newest last).
+    pub fn explore_changes(&self, lane: &str) -> Vec<ExploreChange> {
+        self.changes().into_iter().filter(|c| c.lane == lane && c.status == "applied" && c.why.starts_with(EXPLORE_WHY)).map(|c| ExploreChange { id: c.id, ts: c.ts, key: c.key, label: c.label, before: c.before, after: c.after }).collect()
+    }
+
+    fn explore_state(&self, lane: &str) -> (u32, i64) {
+        let v: serde_json::Value = self.db.kv_get(&format!("explore:{lane}")).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        (v["steps"].as_u64().unwrap_or(0) as u32, v["lastMs"].as_i64().unwrap_or(0))
+    }
+
+    fn explore_save(&self, lane: &str, steps: u32, last_ms: i64) {
+        self.db.kv_set(&format!("explore:{lane}"), &serde_json::json!({"steps": steps, "lastMs": last_ms}).to_string());
+    }
+
+    /// The most-blocking entry gate of a lane that can still move: counts of coins that came within one gate of entering in the last 24 h
+    /// (the near-miss record), most first. Only the lane's own whitelisted entry gates are ever in that record.
+    fn explore_gates(&self, lane: &str, now: i64) -> Vec<(String, u32)> {
+        self.db.with_conn(|c| {
+            let Ok(mut st) = c.prepare("SELECT gate, COUNT(*) FROM near_misses WHERE lane=? AND ts>=? GROUP BY gate ORDER BY COUNT(*) DESC, gate") else { return vec![] };
+            st.query_map(params![lane, now - 86_400_000], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32))).map(|it| it.flatten().collect()).unwrap_or_default()
+        })
+    }
+
+    /// One step of a gate toward looser: `stepPct` of the shipped value, and never past the 20% bound. None when it is at the bound.
+    pub fn explore_step_value(&self, lane: &str, key: &str, cur_t: &Tuned) -> Option<f64> {
+        let p = self.param_for(lane, key)?;
+        let Kind::Entry(lower_loosens) = p.kind else { return None };
+        let base = self.lane_baseline(lane);
+        let (b, cur) = ((p.get)(&base), (p.get)(cur_t));
+        let step = (b.abs() * self.cfg.learning.explore.step_pct / 100.0).max(if p.integer { 1.0 } else { 0.0 });
+        let want = if lower_loosens { cur - step } else { cur + step };
+        let v = clamp_of(p, &base, want);
+        if (v - cur).abs() < 1e-9 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    /// Paper only. A lane that has made no trade for `idleHours` while the soft daily goal is not met may have its most-blocking entry gate
+    /// loosened one step (`stepPct` of the shipped value), at most one step per `stepEveryMins`, never past the 20% bound every learned
+    /// change has. Only entry gates in the lane's own whitelist can move: never Scam Shield, trade sizes, fees or loss limits.
+    /// `active` are the lanes that may trade right now (on, not paused). Each step is a normal applied change with a revert; once the lane
+    /// trades again no more steps are taken and normal bounded learning goes on from where it is.
+    pub fn explore_tick(&self, now: i64, active: &[String], total_24h: u32, target: u32) -> Vec<Effect> {
+        let ex = &self.cfg.learning.explore;
+        let mut fx = vec![];
+        if !self.enabled || self.live || !ex.enabled || self.db.kv_get("explore.off").as_deref() == Some("1") {
+            return fx;
+        }
+        let idle = ex.idle_hours as i64 * 3_600_000;
+        let max_steps = (MAX_CHANGE_PCT / ex.step_pct.max(0.1)).floor() as u32;
+        for lane in self.lanes() {
+            if !active.iter().any(|a| *a == lane) {
+                self.explore_armed.lock().unwrap().remove(&lane);
+                continue;
+            }
+            let armed = *self.explore_armed.lock().unwrap().entry(lane.clone()).or_insert(now);
+            let (steps, last) = self.explore_state(&lane);
+            if self.trades_since(&lane, now - idle) > 0 {
+                if steps > 0 && last > 0 {
+                    let text = format!("{lane} trades again, so the exploration budget stops here ({steps} step(s) taken). Normal bounded learning goes on from the current settings; the steps can be reverted in Settings, Learning.");
+                    self.add_note(now, "explore-stop", &text, "", "");
+                    fx.push(Effect::Log(format!("EXPLORE {text}")));
+                    self.explore_save(&lane, steps, 0);
+                }
+                continue;
+            }
+            if now - armed < idle || total_24h >= target || steps >= max_steps || (last > 0 && now - last < ex.step_every_mins as i64 * 60_000) {
+                continue;
+            }
+            let cur_t = self.current_lane(&lane);
+            let mut chosen: Option<(String, u32, f64)> = None;
+            for (gate, n) in self.explore_gates(&lane, now) {
+                if let Some(v) = self.explore_step_value(&lane, &gate, &cur_t) {
+                    if self.check(&lane, &cur_t, &gate, v).is_ok() {
+                        chosen = Some((gate, n, v));
+                        break;
+                    }
+                }
+            }
+            let Some((key, n, after)) = chosen else {
+                // say it once every idle period: nothing came close to any gate, so there is nothing to loosen
+                let k = format!("explore:note:{lane}");
+                if now - self.db.kv_get(&k).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0) >= idle {
+                    self.db.kv_set(&k, &now.to_string());
+                    let text = format!("{lane} made no trade in {} hours, but no coin came within one gate of entering it, so the exploration budget has nothing to loosen.", ex.idle_hours);
+                    self.add_note(now, "explore-none", &text, "", "");
+                    fx.push(Effect::Log(format!("EXPLORE {text}")));
+                }
+                continue;
+            };
+            let Some(p) = self.param_for(&lane, &key) else { continue };
+            let before = (p.get)(&cur_t);
+            let ch = ChangeRow {
+                id: 0,
+                ts: now,
+                lane: lane.clone(),
+                key: key.clone(),
+                label: p.label.to_string(),
+                before,
+                after,
+                status: "applied".into(),
+                why: format!("{EXPLORE_WHY}: {lane} made no trade in {} hours, so its most-blocking entry gate moves one step ({} of {max_steps}). The 20% limit holds, and the step can be reverted.", ex.idle_hours, steps + 1),
+                evidence: vec![format!("{n} coins in the last 24 hours came within one gate of entering, most of them at this one"), format!("{total_24h} paper trades in the last 24 hours against a goal of {target}")],
+                result: "Paper only. Normal bounded learning continues once the lane trades again.".into(),
+                start_ms: now,
+                main_start: self.closed_count(&lane),
+                target: 0,
+                done_ms: now,
+            };
+            self.save_change(&ch);
+            self.explore_save(&lane, steps + 1, now);
+            let text = format!("{lane} made no trade in {} hours. Exploration step {} of {max_steps}: {} {} -> {} (within the 20% limit). Revert it in Settings, Learning.", ex.idle_hours, steps + 1, p.label, trim(before), trim(after));
+            self.add_note(now, "explore", &text, "", "");
+            fx.push(Effect::Log(format!("EXPLORE {text}")));
+            fx.push(self.set_lane_fx(&lane));
+        }
+        fx
+    }
+
+    /// Put every exploration step back (one lane, or all of them).
+    pub fn explore_revert(&self, lane: Option<&str>, now: i64) -> (String, Vec<Effect>) {
+        let mut fx = vec![];
+        let mut lanes: Vec<String> = vec![];
+        for mut ch in self.changes() {
+            if ch.status == "applied" && ch.why.starts_with(EXPLORE_WHY) && lane.map(|l| l == ch.lane).unwrap_or(true) {
+                ch.status = "undone".into();
+                ch.done_ms = now;
+                self.save_change(&ch);
+                if !lanes.contains(&ch.lane) {
+                    lanes.push(ch.lane.clone());
+                }
+            }
+        }
+        for l in &lanes {
+            fx.push(self.set_lane_fx(l));
+            self.explore_save(l, 0, 0);
+            self.explore_armed.lock().unwrap().remove(l);
+            fx.push(Effect::Log(format!("EXPLORE reverted the exploration steps of {l}")));
+        }
+        if lanes.is_empty() {
+            return ("There are no exploration steps to revert.".into(), fx);
+        }
+        (format!("Reverted the exploration steps of {}. Those gates are back to what they were.", lanes.join(", ")), fx)
     }
 
     // ---------------------------------------------------------------- efficiency
@@ -3284,5 +3489,135 @@ mod tests {
         let (_, _) = l.command("rules-clear");
         assert!(l.user_rule_block(&low).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the paper exploration budget
+
+    const H: i64 = 3_600_000;
+    const EX0: i64 = 1_800_000_000_000;
+
+    fn near(db: &Db, lane: &str, gate: &str, n: u32, ts: i64) {
+        for i in 0..n {
+            db.with_conn(|c| c.execute("INSERT INTO near_misses(ts,lane,gate,mint,symbol,sim_pct,peak_pct,end_pct,pct_at_5,points,outcome) VALUES(?,?,?,?,?,0,0,0,0,0,'unknown')", params![ts, lane, gate, format!("m{i}"), "S"]).unwrap());
+        }
+    }
+
+    fn lane_trade(db: &Db, lane: &str, ms: i64) {
+        db.with_conn(|c| c.execute("INSERT INTO positions(lane,mint,symbol,state,kind,entry_ms,size_sol) VALUES(?,?,?,?,?,?,0.1)", params![lane, "m", "S", "closed", "trade", ms]).unwrap());
+    }
+
+    fn applied_explore(l: &Learner, lane: &str) -> Vec<ChangeRow> {
+        l.changes().into_iter().filter(|c| c.lane == lane && c.status == "applied" && c.why.starts_with(EXPLORE_WHY)).collect()
+    }
+
+    #[test]
+    fn a_quiet_lane_gets_its_most_blocking_gate_loosened_one_step_after_six_hours_inside_the_20_percent_limit() {
+        let c = cfg();
+        let (db, l) = learner(&c);
+        let lane = "meta-beta";
+        near(&db, lane, "metaBeta.maxRunnerMcapPct", 9, EX0);
+        near(&db, lane, "metaBeta.minBuyers", 3, EX0);
+        near(&db, lane, "metaBeta.trailPct", 50, EX0); // an exit is never an entry gate, even with the most rows
+        let active = vec![lane.to_string()];
+        // the first look only starts the clock
+        assert!(l.explore_tick(EX0, &active, 0, 30).is_empty());
+        assert!(l.explore_tick(EX0 + 5 * H, &active, 0, 30).is_empty(), "5 quiet hours are not 6");
+        // the soft goal already met: nothing to explore for
+        assert!(l.explore_tick(EX0 + 6 * H, &active, 30, 30).is_empty());
+        let fx = l.explore_tick(EX0 + 6 * H, &active, 4, 30);
+        assert!(fx.iter().any(|e| matches!(e, Effect::SetLane(n, _) if n == lane)));
+        let ch = applied_explore(&l, lane);
+        assert_eq!(ch.len(), 1);
+        assert_eq!(ch[0].key, "metaBeta.maxRunnerMcapPct", "the gate that blocked the most coins");
+        assert_eq!((ch[0].before, ch[0].after), (10.0, 10.5), "one step is 5% of the shipped value");
+        assert!(ch[0].why.starts_with(EXPLORE_WHY) && ch[0].why.contains("can be reverted"));
+        assert_eq!(l.lane_baseline(lane).cfg.strategies.meta_beta.max_runner_mcap_pct, 10.0);
+        assert_eq!(l.current_lane(lane).cfg.strategies.meta_beta.max_runner_mcap_pct, 10.5);
+        // one step an hour at most
+        assert!(l.explore_tick(EX0 + 6 * H + 30 * 60_000, &active, 4, 30).is_empty());
+        // more steps follow, never past the 20% bound
+        for k in 1..=8 {
+            l.explore_tick(EX0 + 6 * H + k * (H + 1000), &active, 4, 30);
+        }
+        let cur = l.current_lane(lane);
+        let base = l.lane_baseline(lane);
+        let (lo, hi) = lane_bounds(&c, lane, &base, "metaBeta.maxRunnerMcapPct").unwrap();
+        let v = cur.cfg.strategies.meta_beta.max_runner_mcap_pct;
+        assert!(v >= lo && v <= hi + 1e-9 && v <= 12.0 + 1e-9, "{v} stays inside {lo} to {hi}");
+        let all = applied_explore(&l, lane);
+        assert!(all.len() <= 4, "at most 4 steps of 5% fit inside 20%: {}", all.len());
+        for ch in &all {
+            let p = lane_param(&c, lane, &ch.key).unwrap();
+            assert!(matches!(p.kind, Kind::Entry(_)), "{} is an entry gate", ch.key);
+            assert!(ch.key.starts_with("metaBeta."));
+        }
+        assert!(!all.iter().any(|c| c.key.contains("trail") || c.key.contains("stop")));
+        // the lane trades again: the budget stops, a note says so, the steps stay until reverted
+        lane_trade(&db, lane, EX0 + 20 * H);
+        let n_before = applied_explore(&l, lane).len();
+        l.explore_tick(EX0 + 21 * H, &active, 4, 30);
+        l.explore_tick(EX0 + 30 * H, &active, 4, 30);
+        assert_eq!(applied_explore(&l, lane).len(), n_before, "no more steps once the lane trades");
+        assert!(l.notes_of(Some("explore-stop"), 5).len() == 1);
+        // revert: every step is undone and the gate is back to the shipped value
+        let (msg, fx) = l.explore_revert(Some(lane), EX0 + 31 * H);
+        assert!(msg.contains("Reverted") && fx.iter().any(|e| matches!(e, Effect::SetLane(..))));
+        assert!(applied_explore(&l, lane).is_empty());
+        assert_eq!(l.current_lane(lane).cfg.strategies.meta_beta.max_runner_mcap_pct, 10.0);
+        assert!(l.explore_revert(None, EX0 + 32 * H).0.contains("no exploration steps"));
+    }
+
+    #[test]
+    fn exploration_needs_paper_mode_a_lane_that_may_trade_and_something_close_to_a_gate_and_the_user_can_switch_it_off() {
+        let mut c = cfg();
+        let (db, l) = learner(&c);
+        let lane = "meta-beta";
+        near(&db, lane, "metaBeta.minBuyers", 4, EX0);
+        let active = vec![lane.to_string()];
+        l.explore_tick(EX0, &active, 0, 30);
+        // a lane that is off or paused is not "quiet", and its clock restarts when it comes back
+        assert!(l.explore_tick(EX0 + 7 * H, &[], 0, 30).is_empty());
+        assert!(l.explore_tick(EX0 + 7 * H + 1, &active, 0, 30).is_empty(), "the clock restarted");
+        // the user's switch
+        db.kv_set("explore.off", "1");
+        assert!(l.explore_tick(EX0 + 14 * H, &active, 0, 30).is_empty());
+        db.kv_set("explore.off", "0");
+        assert!(!l.explore_tick(EX0 + 14 * H, &active, 0, 30).is_empty());
+        // a lane with no near miss at all: nothing to loosen, and it says so once
+        let (db2, l2) = learner(&c);
+        l2.explore_tick(EX0, &active, 0, 30);
+        assert!(l2.explore_tick(EX0 + 7 * H, &active, 0, 30).iter().all(|e| !matches!(e, Effect::SetLane(..))));
+        assert_eq!(l2.notes_of(Some("explore-none"), 5).len(), 1);
+        l2.explore_tick(EX0 + 8 * H, &active, 0, 30);
+        assert_eq!(l2.notes_of(Some("explore-none"), 5).len(), 1);
+        let _ = db2;
+        // live mode: never
+        c.mode = crate::config::Mode::Live;
+        let (db3, l3) = learner(&c);
+        near(&db3, lane, "metaBeta.minBuyers", 4, EX0);
+        l3.explore_tick(EX0, &active, 0, 30);
+        assert!(l3.explore_tick(EX0 + 7 * H, &active, 0, 30).is_empty());
+        assert!(l3.changes().is_empty());
+    }
+
+    #[test]
+    fn scam_shield_sizes_fees_and_loss_limits_are_in_no_lane_whitelist_so_exploration_cannot_reach_them() {
+        let c = cfg();
+        for lane in real_lanes(&c) {
+            for p in lane_params(&c, &lane) {
+                let k = p.key.to_ascii_lowercase();
+                for banned in ["filters", "shield", "risk", "size", "fee", "loss", "bankroll", "mintauthority", "freeze", "slippage", "dailyloss"] {
+                    assert!(!k.contains(banned), "{lane}: {} must not be tunable", p.key);
+                }
+            }
+        }
+        // the new lane's gates are whitelisted and bounded
+        for key in ["xThesis.minPullbackPct", "xThesis.maxMoveFastPct", "xThesis.maxMcapSol", "xThesis.entryWindowMins"] {
+            assert!(matches!(lane_param(&c, "x-thesis", key).unwrap().kind, Kind::Entry(_)), "{key}");
+        }
+        let base = lane_baseline(&c, "x-thesis");
+        assert_eq!(lane_bounds(&c, "x-thesis", &base, "xThesis.minPullbackPct"), Some((8.0, 12.0)));
+        assert!(check_lane_proposal(&c, "x-thesis", &base, &base, "xThesis.minPullbackPct", 13.0).is_err());
+        assert!(check_lane_proposal(&c, "x-thesis", &base, &base, "xThesis.minPullbackPct", 9.0).is_ok());
     }
 }

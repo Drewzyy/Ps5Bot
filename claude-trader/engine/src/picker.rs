@@ -192,20 +192,35 @@ pub const MAX_BOOST_TOTAL: f64 = crate::config::LAUNCH_BOOST_HARD_MAX + crate::c
 ///   at least half of it;
 /// - zero points change nothing, so a coin without metadata scores exactly as before.
 pub fn with_boost(raw: Scored, points: f64, x: &crate::xmon::score::XEval, min_score: f64) -> Scored {
+    with_boosts(raw, points, 0.0, x, min_score)
+}
+
+/// The most points a followed X account's post can add to one coin's score (SPEC 4e-2). It is a narrative signal, never a reason to buy alone.
+pub const THESIS_MAX_POINTS: f64 = 6.0;
+
+/// `with_boost` plus the thesis points of a followed account's post (at most `THESIS_MAX_POINTS`, on top of the launch and creator points).
+/// The same rule holds for the sum: it can never carry a coin over the bar alone. Zero thesis points change nothing.
+pub fn with_boosts(raw: Scored, points: f64, thesis_points: f64, x: &crate::xmon::score::XEval, min_score: f64) -> Scored {
     let pts = if points.is_finite() { points.clamp(0.0, MAX_BOOST_TOTAL) } else { 0.0 };
-    if pts <= 0.0 {
+    let th = if thesis_points.is_finite() { thesis_points.clamp(0.0, THESIS_MAX_POINTS) } else { 0.0 };
+    if pts <= 0.0 && th <= 0.0 {
         return with_x(raw, x, min_score);
     }
     let before = raw.score;
     let mut s = raw;
-    s.parts.push(("launch metadata and creator", (pts * 10.0).round() / 10.0));
-    s.score = ((before + pts).min(100.0) * 10.0).round() / 10.0;
+    if pts > 0.0 {
+        s.parts.push(("launch metadata and creator", (pts * 10.0).round() / 10.0));
+    }
+    if th > 0.0 {
+        s.parts.push(("followed account's post", (th * 10.0).round() / 10.0));
+    }
+    s.score = ((before + pts + th).min(100.0) * 10.0).round() / 10.0;
     s.picked = s.score >= min_score && s.gates.is_empty();
     let mut out = with_x(s, x, min_score);
-    let floor = (min_score - MAX_BOOST_TOTAL).max(min_score * 0.5);
+    let floor = (min_score - MAX_BOOST_TOTAL - if th > 0.0 { THESIS_MAX_POINTS } else { 0.0 }).max(min_score * 0.5);
     if out.picked && before < floor {
         out.picked = false;
-        out.gates.push("score carried only by the launch boost".into());
+        out.gates.push(if th > 0.0 && pts <= 0.0 { "score carried only by a followed account's post".into() } else { "score carried only by the launch boost".into() });
     }
     out
 }
@@ -600,5 +615,31 @@ mod tests {
     fn the_new_gate_texts_have_plain_labels() {
         assert_eq!(gate_label("Creator rule: serial launcher"), "Creator rule (reputation or serial launcher)");
         assert_eq!(gate_label("score carried only by the launch boost"), "Score carried only by the launch boost");
+    }
+
+    #[test]
+    fn a_followed_accounts_post_adds_at_most_6_points_on_top_never_loosens_a_gate_and_never_carries_a_coin_alone() {
+        use crate::xmon::score::XStatus::*;
+        // no thesis points: exactly the old behaviour
+        assert_eq!(with_boosts(base(74.0, &[]), 8.0, 0.0, &xe(NoLink, 0), 80.0), with_boost(base(74.0, &[]), 8.0, &xe(NoLink, 0), 80.0));
+        // 3 points: a named coin at 77 reaches 80
+        let s = with_boosts(base(77.0, &[]), 0.0, 3.0, &xe(NoLink, 0), 80.0);
+        assert_eq!((s.score, s.picked), (80.0, true));
+        assert!(s.parts.iter().any(|p| p.0 == "followed account's post" && p.1 == 3.0));
+        // asked for 50, it gives 6
+        assert_eq!(with_boosts(base(60.0, &[]), 0.0, 50.0, &xe(NoLink, 0), 80.0).score, 66.0);
+        // launch boost and thesis add up and stay separate caps (14 and 6)
+        assert_eq!(with_boosts(base(50.0, &[]), 99.0, 99.0, &xe(NoLink, 0), 80.0).score, 70.0);
+        // a failed gate still fails
+        assert!(!with_boosts(base(79.0, &["curve holds 1.0 SOL (needs 4-40)"]), 0.0, 6.0, &xe(NoLink, 0), 80.0).picked);
+        // a coin far under the bar is not carried over it by a post alone (80 - 14 - 6 = 60 is the lowest raw score that can ever be carried)
+        assert!(!with_boosts(base(59.0, &[]), 0.0, 6.0, &xe(NoLink, 0), 80.0).picked);
+        assert!(with_boosts(base(74.0, &[]), 0.0, 6.0, &xe(NoLink, 0), 80.0).picked);
+        // with a low bar the half-of-the-bar floor applies and says so
+        let low = with_boosts(base(4.0, &[]), 0.0, 6.0, &xe(NoLink, 0), 10.0);
+        assert!(!low.picked && low.gates.iter().any(|g| g.contains("followed account's post")), "{low:?}");
+        // NaN and negative values are nothing
+        assert_eq!(with_boosts(base(70.0, &[]), 0.0, f64::NAN, &xe(NoLink, 0), 80.0).score, 70.0);
+        assert_eq!(with_boosts(base(70.0, &[]), 0.0, -4.0, &xe(NoLink, 0), 80.0).score, 70.0);
     }
 }

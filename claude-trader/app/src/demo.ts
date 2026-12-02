@@ -1,4 +1,4 @@
-import type { ChangeRow, EngineEvent, JournalRow, LearningSnapshot, PageStatus, UpdateCheck, XMonitorView } from "./types";
+import type { ChangeRow, EngineEvent, JournalRow, LearningSnapshot, PageStatus, UpdateCheck, XMonitorView, FollowView, FollowAccount, FollowSignal, FlowView, LaneFlow } from "./types";
 import { demoPositions } from "./chartDemo";
 
 /**
@@ -143,7 +143,48 @@ export function demoXmon(): XMonitorView {
     narratives: [
       { key: "tweet:1861500000000000001", label: "Same post", kind: "post", url: post, count: 3, symbols: ["COPY1", "COPY2", "COPY3"], firstMs: NOW - 300_000, lastMs: NOW - 120_000, text: "New one to watch: $MOONB, the bear that went to the moon. CA below." },
     ],
+    follow: demoFollow(),
     demo: true,
+  };
+}
+
+/** DEMO followed accounts. Every handle, coin, post and number here is made up. */
+export function demoFollow(): FollowView {
+  const acct = (o: Partial<FollowAccount>): FollowAccount => ({ handle: "", addedMs: NOW - 3 * 86_400_000, source: "user", muted: false, mutedAuto: false, mutedMs: 0, muteNote: "", lastPollMs: NOW - 4 * 60_000, lastOkMs: NOW - 4 * 60_000, lastError: "", postsSeen: 40, signals: 0, skipped: 0, untracked: 0, judged: 0, hits: 0, misses: 0, flats: 0, hitRatePct: 0, avgEndPct: 0, lastSignalMs: 0, points: 3, verdict: "", ...o });
+  const sig = (o: Partial<FollowSignal>): FollowSignal => ({ id: 1, ts: NOW, handle: "", postId: "1", postUrl: "", postText: "", postMs: NOW, kind: "ticker", mint: "", symbol: "", theme: "", state: "open", skipReason: "", price0: 2e-8, mcap0: 34, preRisePct: 8, points: 3, outcome: "", peakPct: 0, lowPct: 0, endPct: 0, resolvedMs: 0, tradeId: 0, ...o });
+  return {
+    enabled: true, discover: true, sharePct: 40, minPollMins: 10, maxAccounts: 30, pagesHour: 18, pagesBudget: 48, muted: 1,
+    accounts: [
+      acct({ handle: "demo_alpha", signals: 14, judged: 12, hits: 7, misses: 2, flats: 3, hitRatePct: 58.3, avgEndPct: 21, points: 6, verdict: "7 of 12 judged signals went up 50% (58%), average +21% after 30 minutes. A good record: the top boost." }),
+      acct({ handle: "demo_beta", signals: 4, judged: 3, hits: 1, misses: 1, flats: 1, hitRatePct: 33.3, avgEndPct: -4, points: 3, verdict: "1 of 3 judged signals went up 50% (33%), average -4% after 30 minutes. Too few to say (10 needed for a rating)." }),
+      acct({ handle: "demo_gamma", source: "auto", signals: 17, judged: 16, hits: 3, misses: 9, flats: 4, hitRatePct: 18.8, avgEndPct: -31, muted: true, mutedAuto: true, mutedMs: NOW - 3_600_000, muteNote: "Only 3 of 16 judged signals (19%) went up 50% within 30 minutes, below the 30% line. Press Unmute to bring it back.", points: 0, verdict: "Muted automatically." }),
+    ],
+    signals: [
+      sig({ id: 4, handle: "demo_alpha", symbol: "MOONB", mint: "DEMO1", postUrl: "https://x.com/demo_alpha/status/1900000000000000004", postText: "$MOONB is the one I keep coming back to. Bear season on pump.fun.", postMs: NOW - 4 * 60_000, ts: NOW - 3 * 60_000, points: 6, tradeId: 12 }),
+      sig({ id: 3, handle: "demo_beta", kind: "theme", theme: "cyber", symbol: "CYBR", mint: "DEMO7", postUrl: "https://x.com/demo_beta/status/1900000000000000003", postText: "Cyber security is the meta right now, watch the runner.", postMs: NOW - 9 * 60_000, ts: NOW - 8 * 60_000, points: 1.5 }),
+      sig({ id: 2, handle: "demo_alpha", symbol: "GLOWB", mint: "DEMO3", postUrl: "https://x.com/demo_alpha/status/1900000000000000002", postText: "$GLOWB just ran 90% before this post, careful.", postMs: NOW - 14 * 60_000, ts: NOW - 13 * 60_000, points: 0, skipReason: "the coin already rose 90% in the 5 minutes before the post (limit 50%): likely exit liquidity", preRisePct: 90 }),
+      sig({ id: 1, handle: "demo_alpha", symbol: "PEPEX", mint: "DEMO4", postUrl: "https://x.com/demo_alpha/status/1900000000000000001", postText: "$PEPEX early.", postMs: NOW - 52 * 60_000, ts: NOW - 51 * 60_000, state: "judged", outcome: "hit", peakPct: 88, lowPct: -6, endPct: 41, resolvedMs: NOW - 20 * 60_000 }),
+    ],
+    suggestions: [
+      { handle: "demo_delta", coins: 5, winners: 3, reason: "3 of the 5 coins that linked @demo_delta's posts reached 50 SOL in the curve, from 3 different posts.", posts: [{ url: "https://x.com/demo_delta/status/1899000000000000001", symbol: "ROCKT", peakSol: 82 }, { url: "https://x.com/demo_delta/status/1899000000000000002", symbol: "SUNNY", peakSol: 61 }] },
+    ],
+    demo: true,
+  };
+}
+
+/** DEMO trades per day and why no trade. Every number is made up. */
+export function demoFlow(): FlowView {
+  const l = (lane: string, name: string, o: Partial<LaneFlow>): LaneFlow => ({ lane, name, on: true, offReason: "", trades24h: 0, trades6h: 0, lastTradeMs: 0, turnedDown: 0, blockers: [], explore: [], ...o });
+  return {
+    ts: NOW, total24h: 17, target: 30, exploreEnabled: true, exploreIdleHours: 6, exploreStepPct: 5, minViableSol: 0.053, demo: true,
+    lanes: [
+      l("momentum", "Momentum", { trades24h: 6, trades6h: 2, lastTradeMs: NOW - 40 * 60_000, turnedDown: 410, blockers: [{ gate: "Buyers # (needs #)", count: 240 }, { gate: "Score under the bar", count: 120 }, { gate: "Curve holds # SOL (needs #-#)", count: 50 }] }),
+      l("grad-confirm", "Graduation confirm", { trades24h: 4, trades6h: 1, lastTradeMs: NOW - 2 * 3_600_000, turnedDown: 96, blockers: [{ gate: "Progress #% (needs #%)", count: 70 }, { gate: "Scam Shield: top holder #%", count: 14 }] }),
+      l("attention-early", "Attention early", { trades24h: 5, trades6h: 3, lastTradeMs: NOW - 25 * 60_000, turnedDown: 61, blockers: [{ gate: "Unique buyers # (needs #)", count: 38 }, { gate: "X score # not above the bar #", count: 17 }] }),
+      l("x-thesis", "X thesis (followed accounts)", { trades24h: 2, trades6h: 1, lastTradeMs: NOW - 3_000_000, turnedDown: 5, blockers: [{ gate: "Waiting for a #% pullback (now #%, +#% since the post # s ago)", count: 3 }, { gate: "Exit-liquidity guard: the coin rose #% before the post", count: 2 }] }),
+      l("meta-beta", "Meta beta", { trades24h: 0, trades6h: 0, turnedDown: 33, blockers: [{ gate: "Not an active meta", count: 21 }, { gate: "Buyers # (needs #)", count: 12 }], explore: [{ id: 41, ts: NOW - 3_600_000, key: "metaBeta.minBuyers", label: "Buyers needed in the window", before: 6, after: 5 }] }),
+      l("quick-scalp", "Quick scalp", { trades24h: 0, trades6h: 0, on: false, offReason: "Paused: losing" }),
+    ],
   };
 }
 
@@ -198,6 +239,7 @@ export function demoEvents(): EngineEvent[] {
   ev.push({ type: "learning", ...demoLearning });
   ev.push({ type: "positions", ts: NOW, positions: demoPositions(NOW) });
   ev.push({ type: "x-monitor", ...demoXmon() });
+  ev.push({ type: "flow", ...demoFlow() });
   ev.push({ type: "status", agent: "x-monitor", color: "green", line: "Checked 34 accounts this hour, 2 rising" });
   ev.push({ type: "status", agent: "thesis-finder", color: "green", line: "1 narrative trending: Same post (3 coins)" });
   // ?nodata=1 shows the "no buy/sell data" warning, otherwise a healthy feed. Both are DEMO numbers.

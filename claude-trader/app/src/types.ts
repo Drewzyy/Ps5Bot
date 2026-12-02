@@ -61,6 +61,7 @@ export type EngineEvent =
   | ({ type: "lab" } & LabView)
   | ({ type: "lanes" } & LanesView)
   | ({ type: "insights" } & InsightsView)
+  | ({ type: "flow" } & FlowView)
   | ({ type: "x-monitor" } & XMonitorView)
   | ({ type: "market" } & MarketView);
 
@@ -95,7 +96,116 @@ export interface XMonitorView {
   latest: XCheckRow[];
   stories: XStory[];
   narratives: XNarrative[];
+  /** The accounts followed as a thesis and narrative source (not copy trading). */
+  follow?: FollowView;
   /** True for seeded screenshot data. */
+  demo?: boolean;
+}
+
+/** Mirrors engine/src/xmon/follow.rs: the followed accounts, their signals and record, Auto-discover. */
+export interface FollowAccount {
+  handle: string;
+  addedMs: number;
+  /** user | auto */
+  source: string;
+  muted: boolean;
+  mutedAuto: boolean;
+  mutedMs: number;
+  muteNote: string;
+  lastPollMs: number;
+  lastOkMs: number;
+  lastError: string;
+  postsSeen: number;
+  signals: number;
+  skipped: number;
+  untracked: number;
+  judged: number;
+  hits: number;
+  misses: number;
+  flats: number;
+  hitRatePct: number;
+  avgEndPct: number;
+  lastSignalMs: number;
+  points: number;
+  verdict: string;
+}
+
+export interface FollowSignal {
+  id: number;
+  ts: number;
+  handle: string;
+  postId: string;
+  postUrl: string;
+  postText: string;
+  postMs: number;
+  /** ca | ticker | theme */
+  kind: string;
+  mint: string;
+  symbol: string;
+  theme: string;
+  /** open | judged | unknown | untracked */
+  state: string;
+  skipReason: string;
+  price0: number;
+  mcap0: number;
+  preRisePct: number | null;
+  points: number;
+  /** hit | miss | flat | "" */
+  outcome: string;
+  peakPct: number;
+  lowPct: number;
+  endPct: number;
+  resolvedMs: number;
+  tradeId: number;
+}
+
+export interface FollowSuggestion {
+  handle: string;
+  coins: number;
+  winners: number;
+  posts: { url: string; symbol: string; peakSol: number }[];
+  reason: string;
+}
+
+export interface FollowView {
+  enabled: boolean;
+  accounts: FollowAccount[];
+  signals: FollowSignal[];
+  suggestions: FollowSuggestion[];
+  discover: boolean;
+  sharePct: number;
+  minPollMins: number;
+  maxAccounts: number;
+  pagesHour: number;
+  pagesBudget: number;
+  muted: number;
+  demo?: boolean;
+}
+
+/** Mirrors engine/src/flow.rs: paper trades per day, why a lane did not trade, the exploration budget. */
+export interface FlowBlocker { gate: string; count: number }
+export interface FlowExploreChange { id: number; ts: number; key: string; label: string; before: number; after: number }
+export interface LaneFlow {
+  lane: string;
+  name: string;
+  on: boolean;
+  offReason: string;
+  trades24h: number;
+  trades6h: number;
+  lastTradeMs: number;
+  turnedDown: number;
+  blockers: FlowBlocker[];
+  explore: FlowExploreChange[];
+}
+export interface FlowView {
+  ts: number;
+  total24h: number;
+  target: number;
+  exploreEnabled: boolean;
+  exploreIdleHours: number;
+  exploreStepPct: number;
+  minViableSol: number;
+  lanes: LaneFlow[];
   demo?: boolean;
 }
 

@@ -3,7 +3,8 @@ import type { MouseEvent, ReactNode } from "react";
 import { api } from "../source";
 import type { EngineState } from "../useEngine";
 import { MetaList } from "./Market";
-import type { XCheckRow, XMonitorView, XSettings } from "../types";
+import type { FollowAccount, FollowSuggestion, XCheckRow, XMonitorView, XSettings } from "../types";
+import { EMPTY_DIRECTIONS, accountChip, agoText, budgetText, cleanHandle, namedText, recordText, signalChip, signalChipText, signalStatus } from "../followText";
 import { linkLabel } from "./links";
 
 const ago = (ts: number) => {
@@ -244,7 +245,156 @@ export function XMonitorSettings({ engine }: { engine: EngineState }) {
         </>
       )}
       {msg && <div className={`note ${msg.ok ? "" : "neg"}`} role="status">{msg.text}</div>}
+      <FollowedSettings engine={engine} />
     </div>
+  );
+}
+
+// ------------------------------------------------------------------ followed accounts (a thesis source, NOT copy trading)
+
+const xf = (cmd: string) => api.learning(cmd);
+
+function Suggestions({ rows, onAnswer }: { rows: FollowSuggestion[]; onAnswer: (t: string) => void }) {
+  const run = async (cmd: string) => {
+    try {
+      onAnswer(await xf(cmd));
+    } catch (e) {
+      onAnswer(`Could not send: ${String(e)}`);
+    }
+  };
+  if (rows.length === 0) return null;
+  return (
+    <div className="xsug" data-testid="x-suggestions">
+      <h4>Auto-discover suggests</h4>
+      {rows.map((r) => (
+        <div className="xrow" key={r.handle} data-testid="x-suggestion">
+          <b className="xs">@{r.handle}</b>
+          <span className="xn" title={r.reason}>{r.reason}</span>
+          {r.posts.slice(0, 2).map((p) => <XLink key={p.url} url={p.url} label={`${p.symbol} post`} />)}
+          <button className="btn small" onClick={() => run(`xf-accept:${r.handle}`)} data-testid="x-accept">Follow</button>
+          <button className="btn ghost small" onClick={() => run(`xf-dismiss:${r.handle}`)}>Hide</button>
+        </div>
+      ))}
+      <p className="note">Suggestions only: nothing is added until you press Follow. They come from our own data, not from who is popular.</p>
+    </div>
+  );
+}
+
+function AccountRow({ a, now, onAnswer }: { a: FollowAccount; now: number; onAnswer: (t: string) => void }) {
+  const chip = accountChip(a);
+  const run = async (cmd: string) => {
+    try {
+      onAnswer(await xf(cmd));
+    } catch (e) {
+      onAnswer(`Could not send: ${String(e)}`);
+    }
+  };
+  return (
+    <div className="xrow" data-testid="x-account">
+      <XLink url={`https://x.com/${a.handle}`} label={`@${a.handle}`} />
+      <span className={`chip xchip ${chip.cls}`}>{chip.text}</span>
+      <span className="xn" title={a.verdict}>{recordText(a)}{a.points > 0 ? `, boost ${a.points.toFixed(1)}` : ""}{a.lastError ? `, last read failed: ${a.lastError}` : ""}</span>
+      <span className="xt">{a.lastOkMs ? `read ${agoText(now, a.lastOkMs)}` : "not read yet"}</span>
+      {a.muted ? <button className="btn small" onClick={() => run(`xf-unmute:${a.handle}`)} data-testid="x-unmute">Unmute</button> : <button className="btn ghost small" onClick={() => run(`xf-mute:${a.handle}`)}>Mute</button>}
+      <button className="btn ghost small" onClick={() => run(`xf-remove:${a.handle}`)}>Remove</button>
+    </div>
+  );
+}
+
+/** Settings > X Monitor > Followed X accounts. */
+export function FollowedSettings({ engine }: { engine: EngineState }) {
+  const f = engine.xmon?.follow;
+  const [handle, setHandle] = useState("");
+  const [note, setNote] = useState("");
+  const now = engine.xmon?.ts ?? Date.now();
+  const add = async () => {
+    const h = cleanHandle(handle);
+    if (!h) {
+      setNote("That is not an X handle. Type it like @name.");
+      return;
+    }
+    try {
+      setNote(await xf(`xf-add:${h}`));
+      setHandle("");
+    } catch (e) {
+      setNote(`Could not send: ${String(e)}`);
+    }
+  };
+  return (
+    <div className="xfollow" data-testid="x-follow-settings">
+      <h4>Followed X accounts</h4>
+      <p className="acc-blurb">
+        Accounts you trust to name coins early. The extension reads each one's recent posts at the same safe pace as everything else, and when a post names a coin that is live on pump.fun (its address, or a ticker that matches exactly one coin), or a theme that is an active meta, the app logs a thesis signal with a link to the post. This is not copy trading: nothing is bought because someone posted, the coin still passes Scam Shield and the lane's own rules, and every account is judged on its own record.
+      </p>
+      <div className="xadd">
+        <input type="text" placeholder="@handle or a link to the profile" aria-label="X handle to follow" value={handle} onChange={(e) => setHandle(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") add(); }} />
+        <button className="btn small" onClick={add} data-testid="x-add">Follow</button>
+        <XInfo label="Followed X accounts">
+          <p><b>What it does.</b> A followed account is read about every {f?.minPollMins ?? 10} minutes. A post that names a live coin adds up to 6 points to that coin's score (3 for an account without a record, up to 6 for a good one) and lets the x-thesis paper lane look at the coin. Posts older than 30 minutes when first seen are ignored.</p>
+          <p><b>How it is judged.</b> Thirty minutes after each post the coin is checked: up 50% or more is a hit, down 50% or more is a miss. An account below a 30% hit rate after 15 judged signals is muted by the app, with a note, and you can undo it with Unmute.</p>
+          <p><b>Guards.</b> A coin that already rose more than 50% in the 5 minutes before the post, or where a large holder sold right after it, is skipped as likely exit liquidity. It is logged and still counted in the account's record.</p>
+          <p><b>Pages.</b> Followed accounts share the hourly page budget: they get at most {f?.sharePct ?? 40}% of it, so coin checks keep the rest. More accounts means each is read less often.</p>
+        </XInfo>
+      </div>
+      {f && f.accounts.length === 0 && <p className="note" data-testid="x-follow-empty">{EMPTY_DIRECTIONS}</p>}
+      {f && f.accounts.map((a) => <AccountRow key={a.handle} a={a} now={now} onAnswer={setNote} />)}
+      {f && <p className="note">{budgetText(f)} Up to {f.maxAccounts} accounts.</p>}
+      <div className="field">
+        <div className="lblrow">
+          <label className="chk" htmlFor="x-disc">
+            <input id="x-disc" type="checkbox" checked={f?.discover ?? true} onChange={async (e) => { try { setNote(await xf(`xf-discover:${e.target.checked ? "on" : "off"}`)); } catch (er) { setNote(`Could not send: ${String(er)}`); } }} />
+            <span>Auto-discover</span>
+          </label>
+          <XInfo label="Auto-discover">
+            <p><b>What it does.</b> Looks at the posts that coins linked in our own data and suggests an account when at least 3 coins linked its posts, at least 2 of them reached 50 SOL in the curve, and they came from at least 2 different posts. It only suggests. You press Follow to add one.</p>
+            <p><b>Limits.</b> It cannot tell a trusted account from a coin's own creator posting about their own launch, so check the post before you follow. A suggestion is a lead, not proof.</p>
+          </XInfo>
+        </div>
+      </div>
+      {f && f.discover && f.suggestions.length === 0 && <p className="note">Auto-discover has nothing to suggest yet. It needs finished coins with X post links in our own data.</p>}
+      {f && <Suggestions rows={f.suggestions} onAnswer={setNote} />}
+      {note && <div className="note" role="status">{note}</div>}
+    </div>
+  );
+}
+
+/** Dashboard card: "From accounts you follow". Recent thesis signals (each linking to the exact post), per-account stats, mutes. */
+export function FollowedCard({ engine }: { engine: EngineState }) {
+  const f = engine.xmon?.follow;
+  const now = engine.xmon?.ts ?? Date.now();
+  const [note, setNote] = useState("");
+  return (
+    <section className="card" data-testid="followed-card">
+      <h3>From accounts you follow <span className="hint">thesis signals, not copy trading{f?.demo ? " (DEMO data)" : ""}</span></h3>
+      {!f ? (
+        <div className="empty">Waiting for the first report from the engine.</div>
+      ) : f.accounts.length === 0 ? (
+        <>
+          <div className="empty">{EMPTY_DIRECTIONS}</div>
+          <Suggestions rows={f.suggestions} onAnswer={setNote} />
+        </>
+      ) : (
+        <>
+          <div className="xlist" data-testid="x-signals">
+            {f.signals.length === 0 && <div className="empty">No followed account has named a live coin yet.</div>}
+            {f.signals.slice(0, 6).map((s) => (
+              <div className="xrow" key={s.id} data-testid="x-signal" title={s.postText}>
+                <span className="xt">{agoText(now, s.postMs)}</span>
+                <b className="xs">@{s.handle}</b>
+                <span className={`chip xchip ${signalChip(s)}`}>{signalChipText(s)}</span>
+                <span className="xn">{namedText(s)}. {signalStatus(s, now)}{s.tradeId ? " The x-thesis lane bought it." : ""}</span>
+                <XLink url={s.postUrl} label="the post" />
+              </div>
+            ))}
+          </div>
+          <h4>Accounts</h4>
+          {f.accounts.map((a) => <AccountRow key={a.handle} a={a} now={now} onAnswer={setNote} />)}
+          <p className="note">{budgetText(f)}{f.muted > 0 ? ` ${f.muted} muted.` : ""}</p>
+          <Suggestions rows={f.suggestions} onAnswer={setNote} />
+          {note && <div className="note" role="status">{note}</div>}
+        </>
+      )}
+    </section>
   );
 }
 

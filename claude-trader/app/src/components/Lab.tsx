@@ -4,7 +4,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { api } from "../source";
 import type { Board, LabLane, LabView, LaneLive } from "../types";
 import type { EngineState } from "../useEngine";
-import { AllocatorSettings } from "./Allocator";
+import { AllocatorSettings, ExploreSettings } from "./Allocator";
 import { InsightsSettings } from "./Insights";
 
 const sol = (x: number) => `${x >= 0 ? "+" : ""}${x.toFixed(3)}`;
@@ -166,6 +166,7 @@ export function LabSettings({ engine }: { engine: EngineState }) {
         </>
       )}
       <AllocatorSettings engine={engine} />
+      <ExploreSettings engine={engine} />
       <TraderPresets engine={engine} send={send} />
       <h4>Lanes</h4>
       <p className="acc-blurb">

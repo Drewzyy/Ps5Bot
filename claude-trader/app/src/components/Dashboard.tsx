@@ -12,7 +12,7 @@ import { FunnelCard } from "./Health";
 import { LabCard } from "./Lab";
 import { ChampionCard } from "./Allocator";
 import { openSection } from "../nav";
-import { XCommunityCard, ThesisCard } from "./XMonitor";
+import { XCommunityCard, ThesisCard, FollowedCard } from "./XMonitor";
 import { MarketChip } from "./Market";
 
 const label = (id: string) => WIDGETS.find((w) => w.id === id)?.label ?? id;
@@ -45,6 +45,7 @@ export default function Dashboard({ engine, config, openSettings }: { engine: En
       case "funnel": return <FunnelCard engine={engine} />;
       case "xcommunity": return <XCommunityCard engine={engine} />;
       case "thesis": return <ThesisCard engine={engine} />;
+      case "followed": return <FollowedCard engine={engine} />;
       case "watchlist": return <Watchlist rows={engine.watchlist} links={engine.links} />;
       case "positions": return <OpenPositions engine={engine} config={config} />;
       case "shield": return <ShieldCard engine={engine} />;

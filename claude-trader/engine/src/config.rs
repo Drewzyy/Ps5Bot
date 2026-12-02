@@ -659,6 +659,8 @@ pub struct Strategies {
     /// Narrative and meta lanes (SPEC 6e): beta plays under an active meta's runner, and the runner's own dip.
     pub meta_beta: MetaBeta,
     pub meta_runner_dip: MetaRunnerDip,
+    /// A coin a followed X account just named (SPEC 4e-2).
+    pub x_thesis: XThesis,
     /// The existing momentum entry plus a trader preset, so the Lab can compare the presets.
     pub setuh_preset_momentum: PresetMomentum,
     pub tjr_preset_momentum: PresetMomentum,
@@ -688,7 +690,7 @@ pub struct Strategies {
 
 impl Default for Strategies {
     fn default() -> Self {
-        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), setuh_dip: SetuhDip::default(), monty_dip_entry: MontyDip::default(), monty_dip_entry_3x: MontyDip::arm_3x(), meta_beta: MetaBeta::default(), meta_runner_dip: MetaRunnerDip::default(), setuh_preset_momentum: PresetMomentum::setuh(), tjr_preset_momentum: PresetMomentum::tjr(), meta: MetaCfg::default(), presets: PresetsCfg::default(), structure: StructureCfg::default(), recheck: RecheckCfg::default(), lane_options: Default::default(), momentum_ref: MomentumRef::default(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), allocator: AllocatorCfg::default(), lab: LabCfg::default() }
+        Strategies { grad_confirm: GradConfirm::default(), early_crowd: EarlyCrowd::default(), breakout: Breakout::default(), second_wave: SecondWave::default(), sweep_reclaim: SweepReclaim::default(), bos_fvg: BosFvg::default(), proof_momentum: ProofMomentum::default(), dip_reclaim: DipReclaim::default(), attention_early: AttentionEarly::default(), attention_early_clean: AttentionClean::default(), quick_scalp: QuickScalp::default(), setuh_dip: SetuhDip::default(), monty_dip_entry: MontyDip::default(), monty_dip_entry_3x: MontyDip::arm_3x(), meta_beta: MetaBeta::default(), meta_runner_dip: MetaRunnerDip::default(), x_thesis: XThesis::default(), setuh_preset_momentum: PresetMomentum::setuh(), tjr_preset_momentum: PresetMomentum::tjr(), meta: MetaCfg::default(), presets: PresetsCfg::default(), structure: StructureCfg::default(), recheck: RecheckCfg::default(), lane_options: Default::default(), momentum_ref: MomentumRef::default(), max_cost_pct_of_r: 20.0, skip_near_graduation: SkipNearGraduation::default(), x_bar: XBar::default(), watch_max_minutes: 30, idle_drop_minutes: 4, auto_pause: AutoPause::default(), allocator: AllocatorCfg::default(), lab: LabCfg::default() }
     }
 }
 
@@ -747,6 +749,37 @@ pub struct MetaBeta {
 impl Default for MetaBeta {
     fn default() -> Self {
         MetaBeta { enabled: true, style: "meta-beta".into(), max_runner_mcap_pct: 10.0, min_buyers: 6, window_secs: 60, tp1_pct: 100.0, tp1_sell_pct: 50.0, trail_pct: 25.0, stop_pct: -30.0, runner_drop_exit_pct: 40.0, size_sol: 0.1, max_hold_seconds: 1800, max_open: 3 }
+    }
+}
+
+/// The x-thesis lane (SPEC 4e-2): a coin a followed X account just named. NOT copy trading: the post is a narrative signal, and the lane
+/// waits for a pullback so it never buys the spike the post causes. Every number is a starting guess.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct XThesis {
+    pub enabled: bool,
+    pub style: String,
+    /// Enter only within this many minutes of the post.
+    pub entry_window_mins: u32,
+    /// Wait for a pullback of at least this much from the high since the post...
+    pub min_pullback_pct: f64,
+    /// ...or buy in the first `fastWindowSecs` after the post when the price moved less than this much since the post.
+    pub fast_window_secs: u32,
+    pub max_move_fast_pct: f64,
+    /// The coin's own market cap must be at most this (SOL).
+    pub max_mcap_sol: f64,
+    pub tp1_pct: f64,
+    pub tp1_sell_pct: f64,
+    pub trail_pct: f64,
+    pub stop_pct: f64,
+    pub size_sol: f64,
+    pub max_hold_seconds: u32,
+    pub max_open: u32,
+}
+
+impl Default for XThesis {
+    fn default() -> Self {
+        XThesis { enabled: true, style: "x-thesis".into(), entry_window_mins: 10, min_pullback_pct: 10.0, fast_window_secs: 120, max_move_fast_pct: 25.0, max_mcap_sol: 100.0, tp1_pct: 60.0, tp1_sell_pct: 50.0, trail_pct: 20.0, stop_pct: -25.0, size_sol: 0.06, max_hold_seconds: 1200, max_open: 2 }
     }
 }
 
@@ -1121,6 +1154,7 @@ impl Strategies {
             x(&self.monty_dip_entry_3x.style, self.monty_dip_entry_3x.enabled, self.monty_dip_entry_3x.max_hold_seconds, self.monty_dip_entry_3x.max_open, self.monty_dip_entry_3x.size_sol),
             x(&self.meta_beta.style, self.meta_beta.enabled, self.meta_beta.max_hold_seconds, self.meta_beta.max_open, self.meta_beta.size_sol),
             x(&self.meta_runner_dip.style, self.meta_runner_dip.enabled, self.meta_runner_dip.max_hold_seconds, self.meta_runner_dip.max_open, self.meta_runner_dip.size_sol),
+            x(&self.x_thesis.style, self.x_thesis.enabled, self.x_thesis.max_hold_seconds, self.x_thesis.max_open, self.x_thesis.size_sol),
             x(&self.setuh_preset_momentum.style, self.setuh_preset_momentum.enabled, self.setuh_preset_momentum.max_hold_seconds, self.setuh_preset_momentum.max_open, self.setuh_preset_momentum.size_sol),
             x(&self.tjr_preset_momentum.style, self.tjr_preset_momentum.enabled, self.tjr_preset_momentum.max_hold_seconds, self.tjr_preset_momentum.max_open, self.tjr_preset_momentum.size_sol),
         ]
@@ -1257,6 +1291,9 @@ impl Strategies {
         } else if style == self.meta_runner_dip.style {
             let p = &self.meta_runner_dip;
             percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, 1_000_000, 0.0);
+        } else if style == self.x_thesis.style {
+            let p = &self.x_thesis;
+            percent_exits(e, p.max_hold_seconds, p.stop_pct, p.tp1_pct, p.tp1_sell_pct, p.trail_pct, 1_000_000, 0.0);
         } else if style == self.setuh_preset_momentum.style || style == self.tjr_preset_momentum.style {
             // the existing momentum exits, untouched: only the entry is behind a preset
             return Some(base.clone());
@@ -1319,6 +1356,10 @@ impl Strategies {
         }
         if self.meta.min_coins < 2 || self.meta.window_mins == 0 || self.meta.min_volume_sol < 0.0 || self.meta.min_theme_len < 2 {
             return Err("strategies.meta: at least 2 coins, a window above 0, a volume of at least 0".into());
+        }
+        let xt = &self.x_thesis;
+        if xt.entry_window_mins == 0 || xt.min_pullback_pct <= 0.0 || xt.fast_window_secs == 0 || xt.max_move_fast_pct <= 0.0 || xt.max_mcap_sol <= 0.0 || xt.stop_pct >= 0.0 || xt.trail_pct <= 0.0 || xt.trail_pct >= 100.0 || xt.tp1_pct <= 0.0 || !(0.0..=100.0).contains(&xt.tp1_sell_pct) || xt.size_sol <= 0.0 || xt.max_open == 0 || xt.max_hold_seconds == 0 {
+            return Err("strategies.xThesis: the entry window, pullback, fast window, move and market cap above 0, a negative stop, a trail between 0 and 100".into());
         }
         for p in [&self.setuh_preset_momentum, &self.tjr_preset_momentum] {
             if p.size_sol <= 0.0 || p.max_open == 0 || p.max_hold_seconds == 0 || !["setuh", "tjr"].contains(&p.preset.as_str()) {
@@ -1390,6 +1431,68 @@ pub struct XMonitor {
     /// Block a coin that has no X link at all (default off: no link just means no X points).
     pub block_when_no_x_link: bool,
     pub pacing: XPacing,
+    /// Followed X accounts as a thesis and narrative source (SPEC 4e-2). NOT copy trading.
+    pub follow: XFollow,
+}
+
+/// Followed accounts (SPEC 4e-2). Every number is a starting guess with no measured backing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct XFollow {
+    pub enabled: bool,
+    /// The share of the hourly page budget the followed accounts may use (hard cap 60 so coin checks keep at least 40%).
+    pub share_pct: u32,
+    /// Each account is read at most this often (hard floor 10 minutes).
+    pub min_poll_mins: u32,
+    pub max_accounts: u32,
+    /// A post older than this when we first see it is read but never becomes a signal.
+    pub max_post_age_mins: u32,
+    /// Points a signal from an account without a record adds, and the most any coin can get (hard cap 6).
+    pub boost_base: f64,
+    pub boost_max: f64,
+    /// A theme signal gives this share of the coin points to every coin of the matching meta.
+    pub theme_boost_share: f64,
+    /// How long a signal's coin is followed to judge the account, and what counts as a hit or a miss (percent).
+    pub outcome_mins: u32,
+    pub hit_pct: f64,
+    pub miss_pct: f64,
+    /// An account below `muteBelowHitPct` hit rate after this many judged signals is muted automatically.
+    pub mute_min_signals: u32,
+    pub mute_below_hit_pct: f64,
+    /// An account with at least this many judged signals and this hit rate (and a positive average) earns the top boost.
+    pub good_min_signals: u32,
+    pub good_hit_pct: f64,
+    /// KOL exit-liquidity guard: skip a coin that rose more than this in the minutes before the post, or when a holder of at least
+    /// `bigSellPctSupply` of the supply sold after it.
+    pub pre_rise_pct: f64,
+    pub pre_rise_mins: u32,
+    pub big_sell_pct_supply: f64,
+    /// Auto-discover: an account is suggested when at least `suggestMinCoins` coins linked its posts and `suggestMinWinners` of them
+    /// reached `suggestWinnerRealSol` SOL in the curve.
+    pub suggest_min_coins: u32,
+    pub suggest_min_winners: u32,
+    pub suggest_winner_real_sol: f64,
+}
+
+impl Default for XFollow {
+    fn default() -> Self {
+        XFollow { enabled: true, share_pct: 40, min_poll_mins: 10, max_accounts: 30, max_post_age_mins: 30, boost_base: 3.0, boost_max: 6.0, theme_boost_share: 0.5, outcome_mins: 30, hit_pct: 50.0, miss_pct: 50.0, mute_min_signals: 15, mute_below_hit_pct: 30.0, good_min_signals: 10, good_hit_pct: 50.0, pre_rise_pct: 50.0, pre_rise_mins: 5, big_sell_pct_supply: 1.0, suggest_min_coins: 3, suggest_min_winners: 2, suggest_winner_real_sol: 50.0 }
+    }
+}
+
+impl XFollow {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.share_pct > 60 || self.min_poll_mins < 10 || self.max_accounts == 0 || self.max_accounts > 50 {
+            return Err("xMonitor.follow: sharePct cannot be above 60, minPollMins cannot be below 10, maxAccounts is 1 to 50".into());
+        }
+        if !(0.0..=6.0).contains(&self.boost_max) || !(0.0..=self.boost_max).contains(&self.boost_base) || !(0.0..=1.0).contains(&self.theme_boost_share) {
+            return Err("xMonitor.follow: the boost can never be above 6 points (boostBase at most boostMax)".into());
+        }
+        if self.outcome_mins == 0 || self.hit_pct <= 0.0 || self.miss_pct <= 0.0 || self.mute_min_signals < 5 || !(0.0..=100.0).contains(&self.mute_below_hit_pct) || self.good_min_signals == 0 {
+            return Err("xMonitor.follow: outcome window, hit and miss sizes above 0 and at least 5 signals before a mute".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1444,6 +1547,7 @@ impl Default for XMonitor {
             job_wait_secs: 120,
             block_when_no_x_link: false,
             pacing: XPacing::default(),
+            follow: XFollow::default(),
         }
     }
 }
@@ -1467,6 +1571,30 @@ pub struct Learning {
     /// Review trigger for every lane except momentum: a review after every N closed trades of THAT lane (low-volume lanes, 20).
     #[serde(default = "default_lane_review_every")]
     pub lane_review_every_trades: u32,
+    /// The paper exploration budget (SPEC 6h) and the soft trades-per-day goal.
+    #[serde(default)]
+    pub explore: Explore,
+}
+
+/// The paper exploration budget: a lane with no trade for `idleHours` may have its most-blocking entry gate loosened one step at a time,
+/// inside the same 20% bounds as every other learned change. Never Scam Shield, sizes or loss limits. Paper mode only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Explore {
+    pub enabled: bool,
+    pub idle_hours: u32,
+    /// One step moves the gate by this share of its shipped value (the 20% bound allows at most 4 steps).
+    pub step_pct: f64,
+    /// Another step is taken at most this often while the lane still makes no trade.
+    pub step_every_mins: u32,
+    /// The soft goal for paper trades per day, all lanes together (the allocator and the exploration lean on it; no limit changes).
+    pub target_trades_per_day: u32,
+}
+
+impl Default for Explore {
+    fn default() -> Self {
+        Explore { enabled: true, idle_hours: 6, step_pct: 5.0, step_every_mins: 60, target_trades_per_day: 30 }
+    }
 }
 
 fn default_lane_review_every() -> u32 {
@@ -1875,6 +2003,7 @@ impl Config {
         if p.min_gap_secs < 5 || p.max_gap_secs < p.min_gap_secs || p.max_loads_per_hour == 0 || p.max_loads_per_hour > 200 {
             return Err("xMonitor.pacing: gaps must be at least 5 s (max not below min) and loads per hour between 1 and 200".into());
         }
+        self.x_monitor.follow.validate()?;
         let sp = &self.sprint;
         if sp.real_sol_min >= sp.real_sol_max || sp.min_age_slots >= sp.max_age_slots || sp.real_sol_max >= 0.9 * crate::curve::GRADUATION_REAL_SOL {
             return Err("sprint: the SOL range and the age range must be from low to high, and the top of the range must stay under 90% of graduation (76.5 SOL)".into());
@@ -2174,5 +2303,27 @@ mod tests_6g {
         let mut bad = c.clone();
         bad.post_grad_boost.stop_pct = 0.0;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn the_followed_accounts_numbers_cannot_be_set_past_their_hard_limits() {
+        let ok = Config::from_json(include_str!("../../config.json")).unwrap();
+        assert_eq!((ok.x_monitor.follow.share_pct, ok.x_monitor.follow.min_poll_mins, ok.x_monitor.follow.boost_max, ok.x_monitor.follow.mute_min_signals, ok.x_monitor.follow.mute_below_hit_pct), (40, 10, 6.0, 15, 30.0));
+        assert_eq!(ok.x_monitor.follow, XFollow::default());
+        assert_eq!(ok.strategies.x_thesis, XThesis::default());
+        assert_eq!((ok.learning.explore.idle_hours, ok.learning.explore.target_trades_per_day, ok.learning.explore.step_pct), (6, 30, 5.0));
+        for (name, edit) in [
+            ("share above 60", Box::new(|c: &mut Config| c.x_monitor.follow.share_pct = 61) as Box<dyn Fn(&mut Config)>),
+            ("polling faster than every 10 minutes", Box::new(|c: &mut Config| c.x_monitor.follow.min_poll_mins = 9)),
+            ("boost above 6", Box::new(|c: &mut Config| c.x_monitor.follow.boost_max = 6.5)),
+            ("base above max", Box::new(|c: &mut Config| c.x_monitor.follow.boost_base = 7.0)),
+            ("muting after fewer than 5 signals", Box::new(|c: &mut Config| c.x_monitor.follow.mute_min_signals = 4)),
+            ("more than 50 accounts", Box::new(|c: &mut Config| c.x_monitor.follow.max_accounts = 51)),
+            ("a lane without a stop", Box::new(|c: &mut Config| c.strategies.x_thesis.stop_pct = 5.0)),
+        ] {
+            let mut c = ok.clone();
+            edit(&mut c);
+            assert!(c.validate().is_err(), "{name} must be refused");
+        }
     }
 }

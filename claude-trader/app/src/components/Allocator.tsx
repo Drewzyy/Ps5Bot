@@ -132,3 +132,57 @@ export function AllocatorSettings({ engine }: { engine: EngineState }) {
     </div>
   );
 }
+
+/** Settings > Strategy Lab > Trades per day: the soft goal, the exploration budget and its reverts (paper only). */
+export function ExploreSettings({ engine }: { engine: EngineState }) {
+  const f = engine.flow;
+  const [note, setNote] = useState("");
+  const [target, setTarget] = useState<string | null>(null);
+  const send = async (cmd: string) => {
+    try {
+      setNote(await api.learning(cmd));
+    } catch (e) {
+      setNote(`Could not send: ${String(e)}`);
+    }
+  };
+  const steps = (f?.lanes ?? []).filter((l) => l.explore.length > 0);
+  return (
+    <div data-testid="explore-settings">
+      <h4>Trades per day and exploration</h4>
+      <p className="acc-blurb">
+        Paper trading needs volume to learn from. The target is a soft goal for all lanes together: the allocator gives lanes that are still exploring all their open slots while the last day is under half the goal, and the exploration budget only looks at lanes while the goal is not met. Nothing here changes a risk limit, and nothing here runs in live mode.
+      </p>
+      <div className="rows">
+        <div className="row">
+          <span className="l">Target trades per day<Tip label="Target trades per day">
+            <p>A soft goal for paper trades across all lanes in 24 hours. It is not a limit and not a quota: no trade is made just to reach it. Default: 30. Allowed 1 to 500.</p>
+          </Tip></span>
+          <span className="r">
+            <input type="number" min={1} max={500} step={1} aria-label="Target trades per day" value={target ?? String(f?.target ?? 30)} onChange={(e) => setTarget(e.target.value)} style={{ width: 70 }} />{" "}
+            <button className="btn small" onClick={() => send(`target-set:${target ?? f?.target ?? 30}`)}>Save</button>
+          </span>
+        </div>
+        <div className="row">
+          <span className="l">Exploration budget<Tip label="Exploration budget">
+            <p>If a lane makes no trade for {f?.exploreIdleHours ?? 6} hours while the goal is not met, the learning loop may loosen that lane's most-blocking entry gate by one step ({f?.exploreStepPct ?? 5}% of its shipped value), at most once an hour, never past the usual 20% limit. It never touches Scam Shield, sizes or loss limits. Every step is logged and can be reverted. When the lane trades again no more steps are taken and normal learning goes on. Paper mode only.</p>
+          </Tip></span>
+          <span className="r">
+            <button className="btn ghost small" aria-pressed={f?.exploreEnabled ?? true} onClick={() => send(`explore-set:${f?.exploreEnabled ? "off" : "on"}`)}>{f?.exploreEnabled ? "On" : "Off"}</button>
+          </span>
+        </div>
+      </div>
+      {steps.length === 0 ? <p className="hint">No exploration step is in force.</p> : (
+        <div data-testid="explore-steps">
+          {steps.map((l) => (
+            <div className="row" key={l.lane}>
+              <span className="l"><b>{l.name}</b>: {l.explore.map((c) => `${c.label} ${c.before} to ${c.after}`).join("; ")}</span>
+              <span className="r"><button className="btn ghost small" onClick={() => send(`explore-revert:${l.lane}`)}>Revert</button></span>
+            </div>
+          ))}
+          <button className="btn ghost small" onClick={() => send("explore-revert:all")}>Revert all exploration steps</button>
+        </div>
+      )}
+      {note && <p className="hint-saved">{note}</p>}
+    </div>
+  );
+}

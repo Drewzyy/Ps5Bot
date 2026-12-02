@@ -9,8 +9,10 @@
 //! - A failed, missing or stale scrape is "unknown": no points and no block, never a pass.
 //! - It has no handle to the trader. It only reads what the extension sends and answers questions.
 
+pub mod follow;
 pub mod model;
 pub mod score;
+pub mod thesis;
 
 use crate::config::{XMonitor as Cfg, XPacing};
 use crate::db::Db;
@@ -284,6 +286,9 @@ pub struct XMonitorView {
     pub latest: Vec<XCheckRow>,
     pub stories: Vec<XStory>,
     pub narratives: Vec<XNarrative>,
+    /// The accounts followed as a thesis source: the list, their signals and record, Auto-discover suggestions.
+    #[serde(default)]
+    pub follow: follow::FollowView,
     pub demo: bool,
 }
 
@@ -298,12 +303,16 @@ struct Inner {
     last_bridge: i64,
     last_started: i64,
     started: Vec<i64>,
+    /// The part of `started` that read followed accounts.
+    started_follow: Vec<i64>,
 }
 
 pub struct XMon {
     db: Arc<Db>,
     hub: Arc<Hub>,
     pub cfg: Cfg,
+    /// The accounts the user follows as a thesis source (SPEC 4e-2).
+    pub follow: follow::Follow,
     inner: Mutex<Inner>,
 }
 
@@ -350,7 +359,8 @@ impl XMon {
                  CREATE TABLE IF NOT EXISTS x_results(rkey TEXT PRIMARY KEY, ts INTEGER NOT NULL, state TEXT, json TEXT);",
             );
         });
-        Arc::new(XMon { db, hub, cfg, inner: Mutex::new(Inner { jobs: vec![], next_id: 1, ext: ExtStatus::default(), last_contact: 0, last_bridge: 0, last_started: 0, started: vec![] }) })
+        let follow = follow::Follow::new(db.clone(), cfg.follow.clone());
+        Arc::new(XMon { db, hub, cfg, follow, inner: Mutex::new(Inner { jobs: vec![], next_id: 1, ext: ExtStatus::default(), last_contact: 0, last_bridge: 0, last_started: 0, started: vec![], started_follow: vec![] }) })
     }
 
     /// Has this coin an X link on file?
@@ -365,7 +375,7 @@ impl XMon {
     /// What the bridge sends to the extension.
     pub fn settings_for_extension(&self) -> serde_json::Value {
         let s = self.settings();
-        serde_json::json!({"enabled": s.enabled, "paused": s.paused, "pace": {"minGapSecs": s.min_gap_secs, "maxGapSecs": s.max_gap_secs, "maxLoadsPerHour": s.max_loads_per_hour, "cacheMinutes": s.cache_minutes}})
+        serde_json::json!({"enabled": s.enabled, "paused": s.paused, "pace": {"minGapSecs": s.min_gap_secs, "maxGapSecs": s.max_gap_secs, "maxLoadsPerHour": s.max_loads_per_hour, "cacheMinutes": s.cache_minutes}, "follow": {"sharePct": self.follow.cfg.share_pct, "minPollMins": self.follow.cfg.min_poll_mins}})
     }
 
     // -------------------------------------------------------------- state
@@ -476,7 +486,7 @@ impl XMon {
             }
             let id = g.next_id;
             g.next_id += 1;
-            g.jobs.push(XJob { id, kind: kind.into(), key, url, tweet_id, mint: mint.into(), symbol: row.symbol.clone(), state: XJobState::Queued, queued_ms: now, started_ms: 0, finished_ms: 0, error: String::new() });
+            g.jobs.push(XJob { id, kind: kind.into(), key, url, tweet_id, mint: mint.into(), symbol: row.symbol.clone(), state: XJobState::Queued, queued_ms: now, started_ms: 0, finished_ms: 0, error: String::new(), follow: false });
             if g.jobs.len() > JOBS_KEPT {
                 let drop = g.jobs.len() - JOBS_KEPT;
                 g.jobs.drain(..drop);
@@ -507,26 +517,67 @@ impl XMon {
         }
     }
 
-    /// The extension asks for its next page. The app also enforces the pace: a minimum gap and the hourly cap.
+    /// Queue the next read of a followed account, when one is due and the followed accounts' share of the hourly budget allows it.
+    /// One at a time: no new read is queued while another is waiting or running. Returns whether a job was queued.
+    pub fn queue_follow(&self, now: i64) -> bool {
+        if self.mode(now) != XMode::Ready || !self.follow.cfg.enabled {
+            return false;
+        }
+        let s = self.settings();
+        if self.follow.polls_in_hour(now) >= self.follow.page_budget(s.max_loads_per_hour) {
+            return false;
+        }
+        {
+            let g = self.inner.lock().unwrap();
+            if g.jobs.iter().any(|j| j.follow && matches!(j.state, XJobState::Queued | XJobState::Running)) {
+                return false;
+            }
+        }
+        let Some(handle) = self.follow.next_due(now) else { return false };
+        self.follow.mark_polled(&handle, now);
+        let mut g = self.inner.lock().unwrap();
+        let id = g.next_id;
+        g.next_id += 1;
+        g.jobs.push(XJob { id, kind: "profile".into(), key: handle.clone(), url: format!("https://x.com/{handle}"), tweet_id: String::new(), mint: String::new(), symbol: format!("@{handle}"), state: XJobState::Queued, queued_ms: now, started_ms: 0, finished_ms: 0, error: String::new(), follow: true });
+        if g.jobs.len() > JOBS_KEPT {
+            let drop = g.jobs.len() - JOBS_KEPT;
+            g.jobs.drain(..drop);
+        }
+        true
+    }
+
+    /// The extension asks for its next page. The app also enforces the pace: a minimum gap and the hourly cap. The followed accounts get
+    /// at most their share of the cap (`xMonitor.follow.sharePct`); while an account is waiting its share is kept free for it, so coin
+    /// pages cannot use the whole hour.
     pub fn next_job(&self, now: i64) -> Option<XJob> {
         self.expire(now);
         if self.mode(now) != XMode::Ready {
             return None;
         }
         let s = self.settings();
+        let follow_budget = self.follow.page_budget(s.max_loads_per_hour);
+        let reserve_for_follow = self.follow.cfg.enabled && self.follow.accounts().iter().any(|a| !a.muted);
         let mut g = self.inner.lock().unwrap();
         g.started.retain(|t| now - *t < HOUR_MS);
+        g.started_follow.retain(|t| now - *t < HOUR_MS);
         if g.last_started > 0 && now - g.last_started < s.min_gap_secs as i64 * 1000 - 500 {
             return None;
         }
         if g.started.len() as u32 >= s.max_loads_per_hour {
             return None;
         }
-        let idx = g.jobs.iter().position(|j| j.state == XJobState::Queued)?;
+        let fstarted = g.started_follow.len() as u32;
+        let coin_started = (g.started.len() as u32).saturating_sub(fstarted);
+        let coin_cap = s.max_loads_per_hour.saturating_sub(if reserve_for_follow { follow_budget.max(fstarted) } else { fstarted });
+        let (follow_ok, coin_ok) = (fstarted < follow_budget, coin_started < coin_cap);
+        let idx = g.jobs.iter().position(|j| j.state == XJobState::Queued && if j.follow { follow_ok } else { coin_ok })?;
         g.jobs[idx].state = XJobState::Running;
         g.jobs[idx].started_ms = now;
         g.last_started = now;
         g.started.push(now);
+        if g.jobs[idx].follow {
+            g.started_follow.push(now);
+        }
         Some(g.jobs[idx].clone())
     }
 
@@ -587,6 +638,9 @@ impl XMon {
             jc
         };
         if !(res.ok && matches!(res.state.as_str(), "ok" | "not_found" | "suspended" | "protected")) {
+            if job.follow {
+                self.follow.note_poll_result(&job.key, false, if res.error.is_empty() { &res.state } else { &res.error }, now);
+            }
             self.hub.log(format!("x-monitor: {} {} failed: {} ({})", job.kind, job.key, res.state, res.error));
             self.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::XMonitor, text: format!("X check of {} {} did not work: {}", job.kind, job.key, if res.error.is_empty() { res.state.clone() } else { res.error.clone() }), mint: Some(job.mint.clone()), source_url: None });
             return Ok(());
@@ -596,7 +650,15 @@ impl XMon {
         res.key = job.key.clone();
         self.store_result(&job.rkey(), now, &res);
         self.record_accounts(&res, &job, now);
-        self.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::XMonitor, text: Self::activity_text(&res), mint: Some(job.mint.clone()), source_url: Some(job.url.clone()) });
+        let mut text = Self::activity_text(&res);
+        if job.follow {
+            // a followed account: its recent posts wait for the engine to turn them into signals
+            let ok = res.state == "ok";
+            self.follow.note_poll_result(&job.key, ok, if ok { "" } else { &res.state }, now);
+            let fresh = if ok { self.follow.ingest(&job.key, &res.posts, now) } else { 0 };
+            text = if ok { format!("Read followed account @{}: {} posts, {} new", job.key, res.posts.len(), fresh) } else { format!("Followed account @{} is {}", job.key, res.state.replace('_', " ")) };
+        }
+        self.hub.emit(EngineEvent::Activity { ts: now, agent: AgentId::XMonitor, text, mint: if job.mint.is_empty() { None } else { Some(job.mint.clone()) }, source_url: Some(job.url.clone()) });
         self.emit_view(now);
         Ok(())
     }
@@ -1042,6 +1104,7 @@ impl XMon {
             latest,
             stories,
             narratives,
+            follow: self.follow.view(now, s.max_loads_per_hour),
             demo: false,
         }
     }
@@ -1053,6 +1116,7 @@ impl XMon {
     /// Called every 2 s by the engine: expires jobs, updates the two graph nodes and sends the view.
     pub fn tick(&self, now: i64) {
         self.expire(now);
+        self.queue_follow(now);
         let v = self.view(now);
         let color = match v.state.as_str() {
             "working" => StatusColor::Green,
@@ -1508,5 +1572,91 @@ mod tests {
         assert_eq!(line(T0 + 60_000), "Extension connected but its X reader stopped checking in.");
         let v = x.view(T0);
         assert_eq!(v.ext_reader, "");
+    }
+
+    fn follow_result(id: u64, handle: &str, posts: Vec<XTweet>) -> XResult {
+        XResult { job_id: id, kind: "profile".into(), key: handle.into(), ok: true, state: "ok".into(), user: Some(user(handle, &format!("r-{handle}"), 50_000)), posts, ..Default::default() }
+    }
+
+    #[test]
+    fn followed_accounts_are_read_through_the_same_queue_one_at_a_time_and_every_ten_minutes_at_most() {
+        let (x, _) = mk();
+        ready(&x, T0);
+        x.follow.add("alpha", "user", T0).unwrap();
+        assert!(x.queue_follow(T0));
+        assert!(!x.queue_follow(T0 + 1000), "one waiting read at a time");
+        let j = run_next(&x, T0);
+        assert!(j.follow && j.kind == "profile" && j.key == "alpha" && j.url == "https://x.com/alpha");
+        assert!(!x.queue_follow(T0 + 2000), "a read is running");
+        let posts = vec![XTweet { id: "7".into(), text: "$AAA is early".into(), created_at_ms: T0 - 2 * MIN, ..Default::default() }];
+        x.submit(follow_result(j.id, "alpha", posts), T0 + 20_000).unwrap();
+        assert_eq!(x.follow.take_new().len(), 1, "the post of the read waits for the engine");
+        assert_eq!(x.follow.account("alpha").unwrap().posts_seen, 1);
+        // not again for 10 minutes, then again
+        ready(&x, T0 + 9 * MIN);
+        assert!(!x.queue_follow(T0 + 9 * MIN));
+        ready(&x, T0 + 10 * MIN + 1);
+        assert!(x.queue_follow(T0 + 10 * MIN + 1));
+        // a coin check and a followed read use the same job list and the same hourly counters
+        let jobs = x.jobs();
+        assert_eq!(jobs.iter().filter(|j| j.follow).count(), 2);
+        // a read that failed is not hammered: the account waits its 10 minutes
+        ready(&x, T0 + 10 * MIN + 20_000);
+        let j2 = run_next(&x, T0 + 10 * MIN + 20_000);
+        x.submit(XResult { job_id: j2.id, kind: "profile".into(), key: "alpha".into(), ok: false, state: "timeout".into(), error: "No data arrived in time.".into(), ..Default::default() }, T0 + 10 * MIN + 30_000).unwrap();
+        assert!(x.follow.account("alpha").unwrap().last_error.contains("No data"));
+        ready(&x, T0 + 11 * MIN);
+        assert!(!x.queue_follow(T0 + 11 * MIN));
+    }
+
+    #[test]
+    fn followed_accounts_keep_their_share_of_the_hourly_budget_and_coin_pages_cannot_use_the_whole_hour() {
+        let (x, db) = mk();
+        ready(&x, T0);
+        let mut s = XSettings::defaults(&Cfg::default().pacing);
+        s.max_loads_per_hour = 10;
+        s.save(&db).unwrap();
+        x.follow.add("alpha", "user", T0).unwrap();
+        assert_eq!(x.follow.page_budget(10), 4, "40% of 10 pages");
+        // 6 coin pages go first; the 7th is held back, because 4 pages of the hour belong to the followed account
+        for i in 0..4 {
+            x.note_coin(&format!("M{i}"), "SYM", "Name", &format!("https://x.com/acct{i}"), T0);
+            assert_eq!(x.queue_coin(&format!("M{i}"), T0), 2);
+        }
+        let mut t = T0;
+        let mut started = 0;
+        for _ in 0..8 {
+            t += 9_000;
+            ready(&x, t);
+            if x.next_job(t).is_some() {
+                started += 1;
+            }
+        }
+        assert_eq!(started, 6, "coin pages stop at 60% of the hour while an account waits for its share");
+        ready(&x, t);
+        assert!(x.queue_follow(t));
+        t += 9_000;
+        ready(&x, t);
+        let j = x.next_job(t).expect("the followed account's page still gets out");
+        assert!(j.follow);
+        // the followed reads never pass their 40% (here 4 pages), however many accounts there are
+        let mut reads = 1;
+        for h in ["b1", "b2", "b3", "b4", "b5", "b6"] {
+            x.follow.add(h, "user", t).unwrap();
+        }
+        for _ in 0..12 {
+            t += 9_000;
+            ready(&x, t);
+            x.submit(follow_result(j.id.max(1), "alpha", vec![]), t).ok();
+            if x.queue_follow(t) {
+                if let Some(n) = x.next_job(t + 100) {
+                    assert!(n.follow);
+                    reads += 1;
+                    x.submit(follow_result(n.id, &n.key, vec![]), t + 200).unwrap();
+                }
+            }
+        }
+        assert_eq!(reads, 4, "4 followed pages in the hour and no more");
+        assert_eq!(x.follow.polls_in_hour(t), 4);
     }
 }

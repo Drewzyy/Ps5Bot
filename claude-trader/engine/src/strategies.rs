@@ -60,6 +60,8 @@ pub struct CoinInfo<'a> {
     pub meta: Option<crate::meta::MetaCtx>,
     /// Launch metadata and proven creator boost points (SPEC 6g, at most 8 plus 6). A lane's buyer-count bar is lowered by that many percent.
     pub boost_pts: f64,
+    /// A followed X account has named this coin (SPEC 4e-2): the x-thesis lane waits for it, None = nobody did.
+    pub thesis: Option<crate::xmon::thesis::ThesisCtx>,
 }
 
 fn progress_pct(real_sol: f64) -> f64 {

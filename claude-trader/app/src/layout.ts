@@ -13,6 +13,7 @@ export const WIDGETS: WidgetDef[] = [
   { id: "funnel", label: "Why no trades?", span: "full" },
   { id: "xcommunity", label: "X community", span: "half" },
   { id: "thesis", label: "Thesis Finder", span: "half" },
+  { id: "followed", label: "From accounts you follow", span: "full" },
   { id: "watchlist", label: "Watchlist", span: "full" },
   { id: "positions", label: "Open positions", span: "half" },
   { id: "shield", label: "Scam Shield", span: "half" },

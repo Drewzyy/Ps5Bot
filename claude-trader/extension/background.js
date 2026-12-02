@@ -5,7 +5,7 @@ import { DEFAULT_PREFS, emptyState, applyEvent, resetPrimed, badgeFor, diffNotif
 import { createXRunner } from "./xrunner.js";
 import { requiredPages, findTab, planOpen, checklist, reloadAllowed, requiredNow } from "./lib/pages.js";
 import { createTabKeeper, tabRules } from "./lib/tabkeeper.js";
-import { DEFAULT_PACE } from "./lib/xpace.js";
+import { DEFAULT_PACE, DEFAULT_FOLLOW } from "./lib/xpace.js";
 
 const URL_WS = "ws://127.0.0.1:8766";
 // after a few quick tries, wait longer: each failed try is a line in chrome://extensions while the app is closed
@@ -336,10 +336,10 @@ async function unpair() {
 // It never clicks, posts, likes or follows. Off until the app says it is on.
 
 // `known` is false until the app has told us. Until then the reader stays idle, and says so in its heartbeat.
-let xSettings = { enabled: false, paused: false, known: false, pace: { ...DEFAULT_PACE } };
+let xSettings = { enabled: false, paused: false, known: false, pace: { ...DEFAULT_PACE }, follow: { ...DEFAULT_FOLLOW } };
 function applyXSettings(x) {
   if (!x || typeof x !== "object") return false;
-  xSettings = { enabled: !!x.enabled, paused: !!x.paused, known: true, pace: { ...DEFAULT_PACE, ...(x.pace || {}) } };
+  xSettings = { enabled: !!x.enabled, paused: !!x.paused, known: true, pace: { ...DEFAULT_PACE, ...(x.pace || {}) }, follow: { ...DEFAULT_FOLLOW, ...(x.follow || {}) } };
   return true;
 }
 /** Ask the app for the X settings (the app's value is the default, whatever was or was not pushed). */

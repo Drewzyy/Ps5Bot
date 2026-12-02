@@ -560,7 +560,7 @@ fn list_names(dir: &Path, newest: usize) -> Vec<String> {
 pub fn render_index(vault: &Path, trade_count: usize, now_ms: i64) -> String {
     let root = vault.join(FOLDER);
     let mut s = format!("---\n{MARKER}\ntype: index\ntags: [index]\n---\n\n# Claude Trader memory\n\nWritten by the bot from its own database. Paper trading only. Updated {}.\n\n{} closed trades are in the database. What it has learned so far: [[Memory]].\n\n", iso_local(now_ms), trade_count);
-    for (title, folder, n) in [("Recent trades", "Trades", 15), ("Days", "Days", 14), ("Lessons", "Lessons", 15), ("Situations", "Situations", 15)] {
+    for (title, folder, n) in [("Recent trades", "Trades", 15), ("Days", "Days", 14), ("Lessons", "Lessons", 15), ("Situations", "Situations", 15), ("Followed X accounts", "Accounts", 30)] {
         s.push_str(&format!("## {title}\n\n"));
         let names = list_names(&root.join(folder), n);
         if names.is_empty() {
@@ -839,6 +839,35 @@ pub fn write_memory(db: &Db, now_ms: i64) {
 }
 
 /// The weekly "Strategy league" note: standings and weight changes of the Strategy allocator (does nothing when no vault is connected).
+/// One followed X account as a note (SPEC 4e-2): its record, and every signal it made with the link to the post.
+pub fn render_account(a: &crate::xmon::follow::AccountView, signals: &[crate::xmon::follow::Signal], now_ms: i64) -> String {
+    let h = &a.account.handle;
+    let mut s = format!("---\n{MARKER}\ntype: followed-account\naccount: {}\ntags: [x-account, thesis-source, paper-only]\n---\n\n# @{h}\n\n#x-account\n\nFollowed since {}. Source: {}. {}.\n\n", yq(h), iso_local(a.account.added_ms), if a.account.source == "auto" { "accepted from Auto-discover" } else { "added by you" }, if a.account.muted { if a.account.muted_auto { "MUTED automatically" } else { "Muted by you" } } else { "Active" });
+    s.push_str(&format!("{}\n\n", a.verdict));
+    if a.account.muted && !a.account.mute_note.is_empty() {
+        s.push_str(&format!("Mute note: {}\n\n", a.account.mute_note));
+    }
+    s.push_str(&format!("| Signals | Judged | Went up 50% | Went down 50% | Flat | Hit rate | Average after 30 min | Boost now |\n|---|---|---|---|---|---|---|---|\n| {} | {} | {} | {} | {} | {:.0}% | {:+.0}% | {:.1} points |\n\n", a.stats.signals, a.stats.judged, a.stats.hits, a.stats.misses, a.stats.flats, a.stats.hit_rate_pct, a.stats.avg_end_pct, a.points));
+    s.push_str("## Signals\n\n");
+    if signals.is_empty() {
+        s.push_str("None yet.\n");
+    }
+    for g in signals {
+        let what = if g.kind == "theme" { format!("theme \"{}\"", g.theme) } else { format!("{} ({})", if g.symbol.is_empty() { "unknown coin".to_string() } else { g.symbol.clone() }, g.kind) };
+        let result = if g.state == "judged" { format!("{} (peak {:+.0}%, low {:+.0}%, end {:+.0}%)", g.outcome, g.peak_pct, g.low_pct, g.end_pct) } else { g.state.clone() };
+        let skip = if g.skip_reason.is_empty() { String::new() } else { format!(" Skipped: {}.", g.skip_reason) };
+        let coin = if g.mint.is_empty() { String::new() } else { format!(" {}", coin_link(&g.mint)) };
+        s.push_str(&format!("- {}: {} {}, {}.{} [the post]({}){}\n", iso_local(g.ts), a.account.handle, what, result, skip, g.post_url, coin));
+    }
+    s.push_str(&format!("\nUpdated {}. [[Index]]\n", iso_local(now_ms)));
+    s
+}
+
+pub fn on_follow_account(db: &Db, a: &crate::xmon::follow::AccountView, signals: &[crate::xmon::follow::Signal], now_ms: i64) {
+    let Some((root, _)) = root_if_on(db) else { return };
+    put(db, &root, &format!("Accounts/@{}.md", a.account.handle), &render_account(a, signals, now_ms));
+}
+
 pub fn on_strategy_league(db: &Db, now_ms: i64, text: &str) {
     let Some((root, st)) = root_if_on(db) else { return };
     if !st.lessons {
@@ -1371,5 +1400,23 @@ mod tests {
         connect(&db, dir.to_str().unwrap()).unwrap();
         assert!(f.exists());
         assert!(memory_url(&db).starts_with("obsidian://open?path="));
+    }
+
+    #[test]
+    fn a_followed_account_gets_a_note_with_its_record_and_a_link_to_every_post() {
+        use crate::xmon::follow::{Account, AccountView, Signal, Stats};
+        let a = AccountView { account: Account { handle: "kolacct".into(), added_ms: T0 - 86_400_000, source: "auto".into(), muted: true, muted_auto: true, mute_note: "Only 4 of 15 judged signals (27%) went up 50%.".into(), ..Default::default() }, stats: Stats { signals: 16, judged: 15, hits: 4, misses: 7, flats: 4, hit_rate_pct: 26.7, avg_end_pct: -12.0, ..Default::default() }, points: 0.0, verdict: "Muted automatically. Only 4 of 15.".into() };
+        let sigs = vec![Signal { ts: T0, handle: "kolacct".into(), post_url: "https://x.com/kolacct/status/9".into(), kind: "ticker".into(), mint: "MintAAA111".into(), symbol: "CAT".into(), state: "judged".into(), outcome: "miss".into(), peak_pct: 5.0, low_pct: -60.0, end_pct: -55.0, ..Default::default() }, Signal { ts: T0, handle: "kolacct".into(), post_url: "https://x.com/kolacct/status/10".into(), kind: "theme".into(), theme: "cyber".into(), state: "open".into(), skip_reason: "the coin already rose 80%".into(), ..Default::default() }];
+        let n = render_account(&a, &sigs, T0);
+        assert!(n.starts_with("---\ngenerated-by: claude-trader\n"));
+        for must in ["# @kolacct", "accepted from Auto-discover", "MUTED automatically", "Only 4 of 15 judged signals", "| 16 | 15 | 4 | 7 | 4 | 27% | -12% | 0.0 points |", "[the post](https://x.com/kolacct/status/9)", "[[Coins/MintAAA111]]", "miss (peak +5%, low -60%, end -55%)", "theme \"cyber\"", "Skipped: the coin already rose 80%", "[[Index]]"] {
+            assert!(n.contains(must), "missing {must:?} in\n{n}");
+        }
+        let dir = std::env::temp_dir().join(format!("ct-acct-note-{}", T0));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = write_note(&dir, "Accounts/@kolacct.md", &n).unwrap();
+        assert_eq!(w, Wrote::New);
+        assert!(dir.join("Claude Trader/Accounts/@kolacct.md").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

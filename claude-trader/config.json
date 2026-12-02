@@ -88,7 +88,8 @@
     "minWinRateGapPts": 25,
     "promotionMinTrades": 20,
     "bootstrapResamples": 4000,
-    "laneReviewEveryTrades": 20
+    "laneReviewEveryTrades": 20,
+    "explore": { "enabled": true, "idleHours": 6, "stepPct": 5, "stepEveryMins": 60, "targetTradesPerDay": 30 }
   },
   "recorder": { "enabled": true, "retentionDays": 14, "maxMegabytes": 2000 },
   "sprint": {
@@ -115,6 +116,7 @@
     "metaBeta": { "enabled": true, "style": "meta-beta", "maxRunnerMcapPct": 10, "minBuyers": 6, "windowSecs": 60, "tp1Pct": 100, "tp1SellPct": 50, "trailPct": 25, "stopPct": -30, "runnerDropExitPct": 40, "sizeSol": 0.1, "maxHoldSeconds": 1800, "maxOpen": 3 },
     "metaRunnerDip": { "enabled": true, "style": "meta-runner-dip", "minDipPct": 40, "maxDipPct": 50, "minAthMult": 2, "tp1Pct": 40, "tp1SellPct": 50, "trailPct": 15, "stopPct": -6.5, "sizeSol": 0.1, "maxHoldSeconds": 1800, "maxOpen": 2 },
     "setuhPresetMomentum": { "enabled": true, "style": "setuh-preset-momentum", "preset": "setuh", "decideWithinSecs": 60, "sizeSol": 0.1, "maxHoldSeconds": 300, "maxOpen": 3 },
+    "xThesis": { "enabled": true, "style": "x-thesis", "entryWindowMins": 10, "minPullbackPct": 10, "fastWindowSecs": 120, "maxMoveFastPct": 25, "maxMcapSol": 100, "tp1Pct": 60, "tp1SellPct": 50, "trailPct": 20, "stopPct": -25, "sizeSol": 0.06, "maxHoldSeconds": 1200, "maxOpen": 2 },
     "tjrPresetMomentum": { "enabled": true, "style": "tjr-preset-momentum", "preset": "tjr", "decideWithinSecs": 60, "sizeSol": 0.1, "maxHoldSeconds": 300, "maxOpen": 3 },
     "meta": { "enabled": true, "windowMins": 60, "minCoins": 3, "minVolumeSol": 30, "minThemeLen": 3, "vampGuard": true, "keepMins": 30 },
     "presets": {
@@ -151,6 +153,7 @@
     "maxAgeMinutes": 30,
     "jobWaitSecs": 120,
     "blockWhenNoXLink": false,
-    "pacing": { "minGapSecs": 8, "maxGapSecs": 15, "maxLoadsPerHour": 120, "cacheMinutes": 30 }
+    "pacing": { "minGapSecs": 8, "maxGapSecs": 15, "maxLoadsPerHour": 120, "cacheMinutes": 30 },
+    "follow": { "enabled": true, "sharePct": 40, "minPollMins": 10, "maxAccounts": 30, "maxPostAgeMins": 30, "boostBase": 3, "boostMax": 6, "themeBoostShare": 0.5, "outcomeMins": 30, "hitPct": 50, "missPct": 50, "muteMinSignals": 15, "muteBelowHitPct": 30, "goodMinSignals": 10, "goodHitPct": 50, "preRisePct": 50, "preRiseMins": 5, "bigSellPctSupply": 1, "suggestMinCoins": 3, "suggestMinWinners": 2, "suggestWinnerRealSol": 50 }
   }
 }

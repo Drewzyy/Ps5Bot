@@ -192,6 +192,7 @@ impl Trader {
         let user_opts: std::collections::BTreeMap<String, crate::config::LaneOpts> = db.kv_get("lane.opts").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         let learner = Arc::new(Learner::new(db.clone(), Some(hub.clone()), &cfg));
         let alloc_cfg = crate::allocator::load_cfg(&db, &cfg.strategies.allocator);
+        let db_goal_off = db.kv_get("explore.off").as_deref() == Some("1");
         let t = Arc::new(Trader {
             learner,
             cfg,
@@ -221,7 +222,7 @@ impl Trader {
             user_opts: Mutex::new(user_opts),
             recheck_at: Mutex::new(HashMap::new()),
             meta_runner: Mutex::new(HashMap::new()),
-            alloc: Mutex::new(crate::allocator::AllocState { cfg: alloc_cfg, ..Default::default() }),
+            alloc: Mutex::new(crate::allocator::AllocState { cfg: alloc_cfg, goal_off: db_goal_off, ..Default::default() }),
         });
         // weights from the recorded trades, so a restart keeps what was learned
         t.alloc_rebuild_all(now);
@@ -2219,6 +2220,8 @@ mod tests {
     fn alloc_cfg_on() -> Config {
         let mut c = test_cfg();
         c.strategies.allocator.enabled = true;
+        // these tests are about the weights themselves; the soft daily goal (which lifts an exploring lane's floor) has its own tests
+        c.learning.explore.enabled = false;
         c
     }
 
@@ -2408,6 +2411,109 @@ mod tests {
         assert!(text.contains("# Strategy league") && text.contains(&crate::lab::lane_label("proof-momentum")) && text.contains("Best strategy right now") && text.contains("Weight changes this week"), "{text}");
         let mem = std::fs::read_to_string(vault.join("Claude Trader").join("Memory.md")).unwrap();
         assert!(mem.contains("## Strategy allocator") && mem.contains("winning"), "{mem}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_smallest_size_the_allocator_gives_an_exploring_lane_passes_the_fee_gate_and_the_break_even_gate_in_every_lane() {
+        let dir = std::env::temp_dir().join(format!("ct-alloc-min-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(alloc_cfg_on(), db, &dir);
+        let min = t.alloc_min_viable();
+        assert!(min >= 0.05 && min < 0.06, "{min}");
+        let mut checked = 0;
+        for lane in t.alloc_lanes() {
+            let base = t.cfg.strategies.fixed_size_for(&lane).unwrap_or(0.1);
+            // an exploring lane at the 5% floor
+            let size = crate::allocator::sized(base, 0.05, min);
+            assert!(size >= min.min(base) - 1e-12 && size <= base + 1e-12, "{lane}: {size}");
+            let tp1 = t.lane_cfg(&lane).exits.tranches.first().map(|x| x.at_pct).unwrap_or(20.0);
+            let mut r = crate::risk::RiskState::new(&t.cfg.risk, 10.0, now_ms());
+            // 3% round-trip price impact is more than these sizes make on a 30 SOL curve
+            let res = r.check_entry(now_ms(), "M", size, &t.fees, tp1, 3.0);
+            assert!(res.is_ok(), "{lane}: size {size} with first target {tp1}% is blocked: {:?}", res.err().map(|g| g.detail()));
+            checked += 1;
+        }
+        assert!(checked >= 20, "{checked}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn goal_cfg() -> Config {
+        let mut c = alloc_cfg_on();
+        c.learning.explore.enabled = true;
+        c
+    }
+
+    #[test]
+    fn under_the_daily_goal_an_exploring_lane_gets_a_bigger_floor_but_never_above_its_size_and_a_loser_gets_nothing_more() {
+        let dir = std::env::temp_dir().join(format!("ct-alloc-goal-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(goal_cfg(), db.clone(), &dir);
+        assert_eq!(t.target_trades_per_day(), 30);
+        // no paper trades in the last day: the gap is 100%, the floor of an exploring lane goes from 5% to 20%
+        assert!((t.alloc_weight("proof-momentum") - 0.20).abs() < 1e-9, "{}", t.alloc_weight("proof-momentum"));
+        // 20% of 0.1 SOL is under the smallest size that passes the fee gate, so the size is that minimum (and never above the configured 0.1)
+        let sz = t.alloc_size("proof-momentum", 0.1);
+        assert!((sz - t.alloc_min_viable()).abs() < 1e-9 && sz <= 0.1, "{sz}");
+        // an exploring lane may use all 3 of its slots under half the goal (it keeps 2 otherwise)
+        assert_eq!(t.max_open_now("proof-momentum"), 3);
+        assert_eq!(t.alloc_weight("momentum"), 1.0, "the main lane is not steered");
+        // half the goal met: half the nudge
+        for i in 0..15 {
+            lane_trade_row(&db, "grad-confirm", now_ms() - 1000 * i);
+        }
+        t.alloc.lock().unwrap().tpd_cache = (0, 0);
+        assert_eq!(t.trades_24h(now_ms()), 15);
+        assert!((t.alloc_weight("proof-momentum") - 0.125).abs() < 1e-9, "{}", t.alloc_weight("proof-momentum"));
+        assert_eq!(t.max_open_now("proof-momentum"), 3, "half the goal is met: the gap is 50%, the slots are still all open");
+        // the goal met: back to the shipped floor
+        for i in 0..15 {
+            lane_trade_row(&db, "quick-scalp", now_ms() - 1000 * i);
+        }
+        t.alloc.lock().unwrap().tpd_cache = (0, 0);
+        assert!((t.alloc_weight("proof-momentum") - 0.05).abs() < 1e-9);
+        assert_eq!(t.max_open_now("proof-momentum"), 2, "goal met: the shipped half of the slots");
+        // a clear loser is held at the floor, goal or no goal
+        t.set_target_trades_per_day(500).unwrap();
+        feed_trades(&t, "proof-momentum", "", &bad(), now_ms() - 100_000);
+        t.alloc_update_lane("proof-momentum", now_ms());
+        assert!((t.alloc_weight("proof-momentum") - 0.05).abs() < 1e-9, "a losing lane is not lifted");
+        // the user can set the goal and switch the nudge off; a bad goal is refused
+        assert!(t.set_target_trades_per_day(0).is_err() && t.set_target_trades_per_day(501).is_err());
+        t.set_target_trades_per_day(40).unwrap();
+        assert_eq!(t.target_trades_per_day(), 40);
+        t.set_explore_enabled(false);
+        assert!(!t.volume_goal_on());
+        assert_eq!(t.explore_tick(now_ms()), 0);
+        // live mode: the nudge and the exploration never run
+        let mut live = goal_cfg();
+        live.mode = crate::config::Mode::Live;
+        let (tl, _) = mk(live, Arc::new(Db::open(":memory:").unwrap()), &dir);
+        assert!(!tl.volume_goal_on());
+        assert!((tl.alloc_weight("proof-momentum") - 0.05).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lane_trade_row(db: &Db, lane: &str, ms: i64) {
+        db.with_conn(|c| c.execute("INSERT INTO positions(lane,mint,symbol,state,kind,entry_ms,size_sol) VALUES(?,?,?,?,?,?,0.1)", rusqlite::params![lane, "m", "S", "closed", "trade", ms]).unwrap());
+    }
+
+    #[test]
+    fn trades_per_day_count_the_real_lanes_only_and_a_lane_that_may_not_trade_is_not_active() {
+        let dir = std::env::temp_dir().join(format!("ct-alloc-act-{}", now_ms()));
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let (t, _h) = mk(goal_cfg(), db.clone(), &dir);
+        lane_trade_row(&db, "grad-confirm", now_ms());
+        lane_trade_row(&db, "shadow-grad-confirm", now_ms());
+        lane_trade_row(&db, "shadow", now_ms());
+        lane_trade_row(&db, "grad-confirm", now_ms() - 30 * 3_600_000);
+        assert_eq!(t.trades_24h(now_ms()), 1, "a test lane and trades older than a day are not counted");
+        let all = t.active_lanes();
+        assert!(all.iter().any(|l| l == "x-thesis") && all.iter().any(|l| l == "grad-confirm") && !all.iter().any(|l| l.starts_with("shadow")));
+        t.set_lane_enabled("quick-scalp", false).unwrap();
+        t.pause_lane("grad-confirm", "Paused after 30 trades: test");
+        let act = t.active_lanes();
+        assert!(!act.iter().any(|l| l == "quick-scalp" || l == "grad-confirm"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

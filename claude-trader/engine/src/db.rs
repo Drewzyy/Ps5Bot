@@ -130,6 +130,51 @@ impl Db {
         );
     }
 
+    /// Paper trades opened since `since_ms`, per lane: (lane, trades, newest entry time).
+    pub fn trades_by_lane_since(&self, since_ms: i64) -> Vec<(String, u32, i64)> {
+        let c = self.conn.lock().unwrap();
+        let Ok(mut st) = c.prepare("SELECT lane, COUNT(*), MAX(entry_ms) FROM positions WHERE kind='trade' AND entry_ms>=? GROUP BY lane ORDER BY lane") else { return vec![] };
+        st.query_map(params![since_ms], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u32, r.get::<_, Option<i64>>(2)?.unwrap_or(0)))).map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+
+    /// The newest entry time of a lane (0 when it never traded).
+    pub fn last_trade_ms(&self, lane: &str) -> i64 {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT COALESCE(MAX(entry_ms),0) FROM positions WHERE kind='trade' AND lane=?", params![lane], |r| r.get(0)).unwrap_or(0)
+    }
+
+    /// What stopped the strategy lanes since `since_ms`: (lane, reason code, detail text, count). A lane decision is one row per coin and lane;
+    /// the risk gate rows carry the lane in front of the detail as "[lane] ...". The detail is cut to 200 characters.
+    pub fn lane_block_rows(&self, since_ms: i64) -> Vec<(String, String, String, u32)> {
+        let c = self.conn.lock().unwrap();
+        let mut out = vec![];
+        if let Ok(mut st) = c.prepare("SELECT substr(stage,6), COALESCE(reason,''), substr(COALESCE(detail,''),1,200), COUNT(*) FROM decisions WHERE ts>=? AND stage LIKE 'lane:%' AND outcome='block' GROUP BY stage, reason, substr(detail,1,200)") {
+            if let Ok(rows) = st.query_map(params![since_ms], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?.max(0) as u32))) {
+                out.extend(rows.flatten());
+            }
+        }
+        if let Ok(mut st) = c.prepare("SELECT COALESCE(reason,''), substr(COALESCE(detail,''),1,200), COUNT(*) FROM decisions WHERE ts>=? AND stage='risk-gate' AND outcome='block' GROUP BY reason, substr(detail,1,200)") {
+            if let Ok(rows) = st.query_map(params![since_ms], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as u32))) {
+                for (reason, detail, n) in rows.flatten() {
+                    // "[lane] text"
+                    if let Some(rest) = detail.strip_prefix('[') {
+                        if let Some((lane, text)) = rest.split_once("] ") {
+                            out.push((lane.to_string(), reason, text.to_string(), n));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The gates that stopped coins the main (momentum) lane scored but did not pick, since `since_ms`: (gate list joined with "|", count).
+    pub fn momentum_gate_rows(&self, since_ms: i64) -> Vec<(String, u32)> {
+        let c = self.conn.lock().unwrap();
+        let Ok(mut st) = c.prepare("SELECT COALESCE(gates,''), COUNT(*) FROM scores WHERE ts>=? AND picked=0 GROUP BY gates") else { return vec![] };
+        st.query_map(params![since_ms], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u32))).map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+
     /// Where coins dropped off since `since_ms`, from real rows only (SPEC 9, "Why no trades").
     pub fn funnel(&self, since_ms: i64, top_n: u32) -> FunnelCounts {
         let c = self.conn.lock().unwrap();

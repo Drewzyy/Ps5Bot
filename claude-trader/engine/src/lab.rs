@@ -42,6 +42,7 @@ pub fn lane_label(style: &str) -> String {
         "monty-dip-entry-3x" => "Pullback entry, initials at 3x".into(),
         "meta-beta" => "Meta beta".into(),
         "meta-runner-dip" => "Meta runner dip".into(),
+        "x-thesis" => "X thesis (followed accounts)".into(),
         "setuh-preset-momentum" => "Momentum, Setuh preset".into(),
         "tjr-preset-momentum" => "Momentum, TJR and Insentos preset".into(),
         "shadow" => "Test lane".into(),
@@ -780,7 +781,7 @@ mod tests {
         let v = last.expect("the Lab sent events");
         assert!(saw_running && v.error.is_empty(), "{v:?}");
         assert_eq!(v.stage, "Done");
-        assert_eq!(v.lanes.len(), 21, "every lane is replayed: {:?}", v.lanes.iter().map(|l| &l.lane).collect::<Vec<_>>());
+        assert_eq!(v.lanes.len(), 22, "every lane is replayed: {:?}", v.lanes.iter().map(|l| &l.lane).collect::<Vec<_>>());
         for l in &v.lanes {
             assert_eq!((l.delay_ms, l.slow_delay_ms), (1000, 2500), "{}", l.lane);
         }
@@ -788,7 +789,7 @@ mod tests {
         assert_eq!(v.launches, 1);
         // the result is saved and survives a restart
         let again = Lab::new(db, hub, cfg(), Some(dir.clone()));
-        assert_eq!(again.view().lanes.len(), 21);
+        assert_eq!(again.view().lanes.len(), 22);
         for l in ["sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp"] {
             assert!(v.lanes.iter().any(|x| x.lane == l), "{l} is in the Lab leaderboard");
         }

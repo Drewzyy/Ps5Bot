@@ -100,7 +100,7 @@ fn norm_word(w: &str) -> String {
     if w.len() > 4 && w.ends_with('s') && !w.ends_with("ss") { w[..w.len() - 1].to_string() } else { w }
 }
 
-fn words(s: &str, min_len: usize) -> Vec<String> {
+pub fn words(s: &str, min_len: usize) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for raw in s.split(|c: char| !c.is_alphanumeric()) {
         let w = norm_word(raw);

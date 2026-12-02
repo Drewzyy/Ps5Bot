@@ -1,6 +1,7 @@
 //! Engine orchestrator (M2): Memecoin Monitor -> Scam Shield -> Token Picker, with events for the UI.
 //! Paper only: nothing here signs or sends a transaction.
 
+mod thesis_glue;
 use crate::config::Config;
 use crate::db::{Db, DecisionRow};
 use crate::events::*;
@@ -216,6 +217,8 @@ pub struct Ctx {
     life: std::sync::Mutex<std::collections::HashMap<String, LifeCoin>>,
     /// Recent X community scores seen (one per coin), for the running bar of the attention lanes.
     x_scores: std::sync::Mutex<std::collections::VecDeque<f64>>,
+    /// Live thesis signals from followed X accounts, by coin (SPEC 4e-2).
+    thesis: thesis_glue::Book,
 }
 
 /// Scam Shield's verdict for a coin, computed once and cached. `Unchecked` (never reached the chain stage, for example a
@@ -277,6 +280,16 @@ fn launch_and_creator_with(ctx: &Ctx, t: &FeedMsg, links: &crate::shield::rules:
 /// The plain reason a creator rule stops this coin (reputation block or serial launcher), if one does.
 fn creator_rule_block(m: &LaunchMeta) -> Option<String> {
     m.dep.block.clone().or_else(|| m.dep.serial_skip.clone())
+}
+
+/// What the followed account's post added to this entry (SPEC 4e-2), kept with the trade so the learning loop can measure it.
+fn thesis_features(t: Option<&crate::xmon::thesis::ThesisCtx>, f: &mut EntryFeatures, now: i64) {
+    if let Some(t) = t {
+        f.thesis_boost = t.points;
+        f.thesis_account = t.handle.clone();
+        f.thesis_post = t.post_url.clone();
+        f.thesis_age_secs = ((now - t.post_ms) as f64 / 1000.0).max(0.0);
+    }
 }
 
 fn launch_features(m: &LaunchMeta, f: &mut EntryFeatures) {
@@ -351,6 +364,8 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         None => fetch_sol_usd().await.unwrap_or(150.0),
     };
     hub.log(format!("engine: SOL price used for USD conversion: ${sol_usd:.2}"));
+    // the followed-accounts commands need the engine context, which is built after the command handler
+    let ctx_slot: Arc<std::sync::OnceLock<Arc<Ctx>>> = Arc::new(std::sync::OnceLock::new());
     let hub_log = hub.clone();
     let feed = if opts.replay.is_some() { TradeFeed::offline() } else { TradeFeed::spawn(rpc.ws_url(), Some(rpc.clone()), Arc::new(move |s| hub_log.log(s))) };
     let rec_dir = opts.recordings_dir().filter(|_| opts.replay.is_none());
@@ -386,6 +401,7 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         let rec2 = recorder.clone();
         let lab2 = lab.clone();
         let boost2 = boost_lane.clone();
+        let slot = ctx_slot.clone();
         hub.set_command_handler(Arc::new(move |cmd| match cmd {
             // Settings > Strategy Lab: the post-grad-boost lane switch (`boost-set:on|off`)
             c if c.starts_with("boost-set:") => match &c["boost-set:".len()..] {
@@ -457,7 +473,25 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                 }
                 None => serde_json::json!({"enabled": false, "files": 0, "bytes": 0, "off": true}).to_string(),
             },
-            c if c.starts_with("undo-change:") || c.starts_with("approve-change:") => tr.learning_command(c),
+            c if c.starts_with("undo-change:") || c.starts_with("approve-change:") || c.starts_with("explore-revert") => {
+                let out = tr.learning_command(c);
+                hub2.emit(EngineEvent::Flow(Box::new(crate::flow::build(&tr, now_ms()))));
+                out
+            }
+            // Settings, Learning: the soft daily goal for paper trades (`target-set:<n>`) and the exploration budget switch (`explore-set:on|off`)
+            c if c.starts_with("target-set:") || c.starts_with("explore-set:") => {
+                let out = if let Some(n) = c.strip_prefix("target-set:") {
+                    match n.trim().parse::<u32>().map_err(|_| "The target is a whole number of trades a day.".to_string()).and_then(|n| tr.set_target_trades_per_day(n).map(|_| format!("Target: {n} paper trades a day (a soft goal, not a limit)."))) {
+                        Ok(t) | Err(t) => t,
+                    }
+                } else {
+                    let on = &c["explore-set:".len()..] == "on";
+                    tr.set_explore_enabled(on);
+                    format!("The exploration budget is {}.", if on { "on" } else { "off" })
+                };
+                hub2.emit(EngineEvent::Flow(Box::new(crate::flow::build(&tr, now_ms()))));
+                out
+            }
             // Strategy Lab (SPEC 6d): `lab-run` or `lab-run:{"days":7}`, `lab-cancel`
             c if c == "lab-run" || c.starts_with("lab-run:") => {
                 let p: crate::lab::LabParams = c.strip_prefix("lab-run:").and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
@@ -527,6 +561,11 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
                     Err(e) => e,
                 }
             }
+            // Settings > X Monitor > Followed accounts: `xf-add:<handle>`, `xf-remove:`, `xf-mute:`, `xf-unmute:`, `xf-accept:`, `xf-dismiss:`
+            c if c.starts_with("xf-") => match slot.get() {
+                Some(ctx) => thesis_glue::follow_command(ctx, c, now_ms()),
+                None => "The engine is still starting. Try again in a moment.".into(),
+            },
             c if c.starts_with("lane-resume:") => {
                 let lane = &c["lane-resume:".len()..];
                 let was = tr.resume_lane(lane);
@@ -585,7 +624,9 @@ pub async fn run(opts: EngineOpts, hub: Arc<Hub>, stop: watch::Receiver<bool>) -
         picked: AtomicU32::new(0),
         life: Default::default(),
         x_scores: Default::default(),
+        thesis: Default::default(),
     });
+    let _ = ctx_slot.set(ctx.clone());
 
     tokio::spawn(life_loop(ctx.clone(), stop.clone()));
     tokio::spawn(market_loop(ctx.clone(), boost_lane.clone(), stop.clone()));
@@ -946,11 +987,17 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
     let xe = ctx.xmon.evaluate(&t.mint, now);
     // launch metadata and the creator's record (SPEC 6g): a bounded boost on the score, a block for a bad creator, a skip for a serial launcher
     let lm = launch_and_creator_with(&ctx, &t, &facts.links, now, &mcfg.launch_boost, &mcfg.deployers);
-    let sc = picker::with_boost(picker::score_with(&obs, mcfg, &main_t.weights), lm.points(), &xe, mcfg.observation.min_score);
+    // a followed X account named this coin: up to 6 more points, logged, and never enough to carry the coin alone (SPEC 4e-2)
+    let thesis = ctx.thesis.for_mint(&t.mint, ctx.cfg.x_monitor.follow.boost_max);
+    let tpts = thesis.as_ref().map(|k| k.points).unwrap_or(0.0);
+    let sc = picker::with_boosts(picker::score_with(&obs, mcfg, &main_t.weights), lm.points(), tpts, &xe, mcfg.observation.min_score);
+    if let Some(k) = &thesis {
+        ctx.db.insert_decision(&DecisionRow { ts: now, mint: t.mint.clone(), symbol: t.symbol.clone(), stage: "thesis-boost".into(), outcome: "pass".into(), reason: String::new(), detail: format!("@{} named the coin {} s before the score: +{:.1} points (score {:.1}, picked {}). {}", k.handle, ((now - k.post_ms) / 1000).max(0), k.points, sc.score, sc.picked, k.post_url), verdict: String::new() });
+    }
     let shadow_sc = if ctx.trader.shadow_active() {
         let st = ctx.trader.lane_tuned(learning::SHADOW_LANE);
         let slm = launch_and_creator_with(&ctx, &t, &facts.links, now, &st.cfg.launch_boost, &st.cfg.deployers);
-        Some(picker::with_boost(picker::score_with(&obs, &st.cfg, &st.weights), slm.points(), &xe, st.cfg.observation.min_score))
+        Some(picker::with_boosts(picker::score_with(&obs, &st.cfg, &st.weights), slm.points(), tpts, &xe, st.cfg.observation.min_score))
     } else {
         None
     };
@@ -1130,6 +1177,7 @@ pub async fn observe_and_trade(ctx: Arc<Ctx>, t: FeedMsg, t0: i64, mut facts: Ch
     ctx.db.insert_score(now, &t.mint, &t.symbol, sc.score, picked, &gate_labels, trades.len() as u32, obs.unique_buyers);
     let mut features = EntryFeatures { score: sc.score, buyers: obs.unique_buyers, buys: obs.buys, sells: obs.sells, ratio: obs.ratio, curve_sol: obs.curve_sol, age_seconds: age, mcap_sol: obs.mcap_sol, picked_ms: now, source_url: ctx.source_for(&t.mint).unwrap_or_default(), x_community: Some(crate::xmon::XLog::from(&xe)), ..Default::default() };
     launch_features(&lm, &mut features);
+    thesis_features(thesis.as_ref(), &mut features, now);
     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: sc.score, features, size_factor };
     // A coin that scored high and was still not bought is a "missed coin": watch what it did for 5 minutes.
     if sc.score >= MISSED_MIN_SCORE && !picked {
@@ -1336,7 +1384,7 @@ async fn boost_loop(ctx: Arc<Ctx>, lane: Arc<crate::boost_lane::BoostLane>, mut 
 async fn market_loop(ctx: Arc<Ctx>, boost: Arc<crate::boost_lane::BoostLane>, mut stop: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let started = now_ms();
-    let (mut last_meta, mut last_mode, mut last_insights) = (0i64, 0i64, 0i64);
+    let (mut last_meta, mut last_mode, mut last_insights, mut last_flow, mut last_explore) = (0i64, 0i64, 0i64, 0i64, 0i64);
     loop {
         tokio::select! {
             _ = stop.changed() => { if *stop.borrow() { return; } }
@@ -1346,6 +1394,17 @@ async fn market_loop(ctx: Arc<Ctx>, boost: Arc<crate::boost_lane::BoostLane>, mu
         if now - last_meta >= 10_000 {
             last_meta = now;
             meta_tick(&ctx, now);
+        }
+        thesis_glue::thesis_tick(&ctx, now);
+        if now - last_flow >= 30_000 {
+            last_flow = now;
+            ctx.hub.emit(EngineEvent::Flow(Box::new(crate::flow::build(&ctx.trader, now))));
+        }
+        if now - last_explore >= 60_000 && now - started >= 60_000 {
+            last_explore = now;
+            if ctx.trader.explore_tick(now) > 0 {
+                ctx.hub.emit(EngineEvent::Flow(Box::new(crate::flow::build(&ctx.trader, now))));
+            }
         }
         if now - last_insights >= 30_000 {
             last_insights = now;
@@ -1551,7 +1610,9 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         let links = facts0.as_ref().map(|f| f.links.clone()).unwrap_or_default();
         c.boost = Some(launch_and_creator(ctx, &t, &links, now));
     }
-    let boost_pts = c.boost.as_ref().map(|b| b.points()).unwrap_or(0.0);
+    // a followed X account named this coin (SPEC 4e-2): its points relieve every lane's buyer bar like the launch boost does (bounded, logged)
+    let thesis = ctx.thesis.for_mint(&t.mint, ctx.cfg.x_monitor.follow.boost_max);
+    let boost_pts = c.boost.as_ref().map(|b| b.points()).unwrap_or(0.0) + thesis.as_ref().map(|k| k.points).unwrap_or(0.0);
     // X community score and the running bar for the attention lanes (unknown stays None and never passes)
     let (mut x_score, mut x_bar) = (None, None);
     let (mut x_community, mut ca_confirmed) = (None, None);
@@ -1581,7 +1642,7 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
         Some(f.holders.iter().filter(|h| !f.excluded.contains(&h.owner)).map(|h| h.pct).fold(0.0, f64::max))
     });
     let insiders_pct = facts0.as_ref().and_then(|f| if f.holders.is_empty() { None } else { Some(f.holders.iter().filter(|h| h.insider).map(|h| h.pct).sum::<f64>()) });
-    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref(), creator_initial_tokens: t.initial_buy, x_score, x_bar, top_holder_pct, x_community, ca_confirmed, insiders_pct, sol_usd: ctx.trader.sol_usd(), fee_pct: ctx.cfg.fees.model_pump_fun_pct_per_side, meta: ctx.trader.metas.ctx_for(&t.mint), boost_pts };
+    let info = crate::strategies::CoinInfo { t0, creator: &t.trader_public_key, launch_price, launch_trades: &launch_trades, create_slot, has_telegram, creator_bad: bad.as_deref(), creator_initial_tokens: t.initial_buy, x_score, x_bar, top_holder_pct, x_community, ca_confirmed, insiders_pct, sol_usd: ctx.trader.sol_usd(), fee_pct: ctx.cfg.fees.model_pump_fun_pct_per_side, meta: ctx.trader.metas.ctx_for(&t.mint), boost_pts, thesis: thesis.clone() };
     let mut veto: Option<Result<f64, String>> = None; // computed once a tick, only when a lane wants in
     for style in &styles {
         if c.done.contains(style) || !ctx.trader.lane_enabled(style) || ctx.trader.lane_pause_note(style).is_some() || ctx.trader.mode_pauses(style) {
@@ -1640,6 +1701,7 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                         if let Some(m) = &c.boost {
                             launch_features(m, &mut features);
                         }
+                        thesis_features(thesis.as_ref(), &mut features, now);
                         let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
                         lane_decision(ctx, &t, style, "pass", "", &format!("Entry: {detail}"));
                         ctx.hub.log(format!("TRADE[{style}] {} {detail}", t.symbol));
@@ -1655,7 +1717,13 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                                 ctx.db.kv_set(&format!("meta-runner:{style}:{}", t.mint), &m.runner_mint);
                             }
                         }
-                        let _ = ctx.trader.try_enter(style, &pick).await;
+                        let entered = ctx.trader.try_enter(style, &pick).await;
+                        if let (Ok(pid), Some(th)) = (&entered, &thesis) {
+                            if *style == st.x_thesis.style {
+                                // the paper trade is linked to the post that caused it (the journal, the Obsidian note and the card show it)
+                                ctx.xmon.follow.set_trade(th.signal_id, *pid);
+                            }
+                        }
                     }
                 }
             }
@@ -1693,6 +1761,7 @@ async fn life_eval(ctx: &Arc<Ctx>, c: &mut LifeCoin, now: i64) -> bool {
                     if let Some(m) = &c.boost {
                         launch_features(m, &mut features);
                     }
+                    thesis_features(thesis.as_ref(), &mut features, now);
                     let pick = Pick { mint: t.mint.clone(), symbol: t.symbol.clone(), creator: t.trader_public_key.clone(), curve_key: t.bonding_curve_key.clone(), score: 0.0, features, size_factor };
                     if let Some(Ok(sp)) = crate::setups::setup_for(style, &sst, &trades, &info, now) {
                         if let Some(pl) = sp.plan {
@@ -1982,7 +2051,7 @@ mod tests {
             None => crate::holder_checks::HolderChecks::new(rpc.clone(), db.clone()),
         };
         let shield = Shield::with_rugcheck(cfg.clone(), db.clone(), rpc, ShieldOpts { relax_egress: false }, rc);
-        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default(), x_scores: Default::default() })
+        Arc::new(Ctx { cfg: cfg.clone(), links: Default::default(), shield, holder_checks, xmon: crate::xmon::XMon::new(db.clone(), hub.clone(), cfg.x_monitor.clone()), trader, hub, db, mon: Arc::new(MonitorState::default()), chain_slots: Semaphore::new(6), checking: AtomicU32::new(0), observing: AtomicU32::new(0), picked: AtomicU32::new(0), life: Default::default(), x_scores: Default::default(), thesis: Default::default() })
     }
 
     fn create() -> FeedMsg {
@@ -3031,7 +3100,7 @@ mod tests {
         let db = Arc::new(Db::open(":memory:").unwrap());
         let t = Trader::new(cfg.clone(), db, Hub::new(), TradeFeed::offline(), None, 150.0, std::env::temp_dir(), true);
         assert_eq!(t.exec.name(), "paper");
-        for l in ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp", "setuh-dip", "monty-dip-entry", "monty-dip-entry-3x", "meta-beta", "meta-runner-dip", "setuh-preset-momentum", "tjr-preset-momentum"] {
+        for l in ["momentum", "dip-40pct", "deep-sprint", "grad-confirm", "early-crowd", "breakout", "second-wave", "sweep-reclaim", "bos-fvg", "proof-momentum", "dip-reclaim", "attention-early", "attention-early-clean", "quick-scalp", "setuh-dip", "monty-dip-entry", "monty-dip-entry-3x", "meta-beta", "meta-runner-dip", "x-thesis", "setuh-preset-momentum", "tjr-preset-momentum"] {
             assert!(t.lane(l).is_some(), "{l}");
         }
         // the new lanes never reach a live path: no `live` module exists, and the files the lanes live in hold none of the gate's patterns
@@ -3055,5 +3124,149 @@ mod tests {
         let o = EngineOpts::new(cfg, ":memory:");
         assert_eq!(o.rpc_url, crate::rpc::PUBLIC_RPC);
         assert!(!o.relax_egress);
+    }
+
+    // ------------------------------------------------------------------ followed X accounts (SPEC 4e-2), with a fake X runner
+
+    /// The fake X runner: the extension is ready, the app queues the next read of a followed account, and the "page" answers with `posts`.
+    fn fake_x_read(ctx: &Ctx, handle: &str, posts: Vec<crate::xmon::model::XTweet>, now: i64) -> bool {
+        use crate::xmon::{model::*, ExtStatus};
+        ctx.xmon.set_ext_status(ExtStatus { logged_in: Some(true), ..Default::default() }, now);
+        ctx.xmon.tick(now); // queues the read when one is due
+        let Some(j) = ctx.xmon.next_job(now) else { return false };
+        assert!(j.follow && j.kind == "profile" && j.key == handle, "{j:?}");
+        let user = XUser { rest_id: format!("rest-{handle}"), screen_name: handle.into(), name: handle.into(), created_at_ms: now - 400 * 86_400_000, followers: 90_000, ..Default::default() };
+        ctx.xmon.submit(XResult { job_id: j.id, kind: "profile".into(), key: handle.into(), ok: true, state: "ok".into(), user: Some(user), posts, ..Default::default() }, now).unwrap();
+        true
+    }
+
+    fn tweet(id: &str, text: &str, ms: i64, who: &str) -> crate::xmon::model::XTweet {
+        crate::xmon::model::XTweet { id: id.into(), text: text.into(), created_at_ms: ms, author: Some(crate::xmon::model::XUser { screen_name: who.into(), ..Default::default() }), ..Default::default() }
+    }
+
+    /// A coin 240 s old that the lifecycle book follows: a few early buyers (no spike), a quiet minute after the post.
+    fn thesis_coin(ctx: &Arc<Ctx>, t: &FeedMsg, spike_before_post: bool) -> i64 {
+        let t0 = seed_program_wide(ctx, t, 240, |s| {
+            for i in 0..4 {
+                s.trade(5.0 + i as f64 * 8.0, &format!("e{i:02}"), true, if spike_before_post { 2.5 } else { 0.8 });
+            }
+            keep_alive(s, 40.0, 120.0);
+            // after the post (at 130 s): small buys, the price drifts up a little
+            for i in 0..3 {
+                s.trade(140.0 + i as f64 * 20.0, &format!("f{i:02}"), true, 0.3);
+            }
+        });
+        life_register(ctx, t, t0, ShieldVerdict::Passed(Box::new(lane_facts(ctx, t))), now_ms() + 600_000);
+        t0
+    }
+
+    #[tokio::test]
+    async fn a_followed_accounts_post_becomes_a_signal_a_bounded_boost_a_paper_trade_and_a_judged_record() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = thesis_coin(&ctx, &t, false);
+        let f = &ctx.xmon.follow;
+        f.add("@KolAcct", "user", now_ms()).unwrap();
+        let post_ms = t0 + 130_000;
+        let url = "https://x.com/kolacct/status/9001";
+        assert!(fake_x_read(&ctx, "kolacct", vec![tweet("9001", &format!("${} is early, the thesis is simple", t.symbol), post_ms, "kolacct")], now_ms()));
+        thesis_glue::thesis_tick(&ctx, now_ms());
+        let sigs = f.signals(10);
+        assert_eq!(sigs.len(), 1, "{sigs:?}");
+        let s = &sigs[0];
+        assert_eq!((s.handle.as_str(), s.kind.as_str(), s.mint.as_str(), s.state.as_str(), s.skip_reason.as_str()), ("kolacct", "ticker", t.mint.as_str(), "open", ""));
+        assert_eq!(s.post_url, url, "the signal links the exact post");
+        assert!(s.post_text.contains("is early") && s.points == 3.0 && s.price0 > 0.0);
+        // the bounded boost for the coin, never above 6 whatever the accounts add up to
+        let k = ctx.thesis.for_mint(&t.mint, 6.0).expect("the coin has a live signal");
+        assert_eq!((k.points, k.handle.as_str()), (3.0, "kolacct"));
+        assert_eq!(ctx.thesis.for_mint(&t.mint, 2.0).unwrap().points, 2.0);
+        assert!(ctx.hub.snapshot().iter().any(|e| matches!(e, EngineEvent::Activity { text, .. } if text.contains("Thesis signal") && text.contains(url))));
+        // journal and decisions carry it
+        assert!(decisions_of(&ctx, &t.mint, "thesis-signal").iter().any(|d| d.0 == "pass" && d.2.contains(url)));
+        // the x-thesis paper lane buys it (named 110 s ago, price moved little since), every other check still ran
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "x-thesis"), 1, "{:?}", lane_rows(&ctx, &t.mint, "x-thesis"));
+        let sig = f.signal(s.id).unwrap();
+        assert!(sig.trade_id > 0, "the paper trade is linked to the post");
+        let feats = ctx.trader.learner.features_of(sig.trade_id).expect("features saved with the trade");
+        assert_eq!((feats.thesis_account.as_str(), feats.thesis_boost, feats.thesis_post.as_str()), ("kolacct", 3.0, url));
+        // the other lanes saw the boost as a buyer-bar relief of 3 percent (logged on the entry), and the signal came from a followed account only
+        assert!(f.stats("kolacct").judged == 0);
+        // 31 minutes after the post the signal is judged on the coin's own trades
+        thesis_glue::thesis_tick(&ctx, post_ms + 31 * 60_000);
+        let j = f.signal(s.id).unwrap();
+        assert!(matches!(j.state.as_str(), "judged" | "unknown"), "{j:?}");
+        if j.state == "judged" {
+            assert!(["hit", "miss", "flat"].contains(&j.outcome.as_str()));
+            assert_eq!(f.stats("kolacct").judged, 1);
+        }
+        assert!(ctx.thesis.for_mint(&t.mint, 6.0).is_none(), "an old signal gives no boost");
+    }
+
+    #[tokio::test]
+    async fn the_exit_liquidity_guard_skips_a_coin_that_already_ran_or_that_a_big_holder_sold_and_logs_it() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = thesis_coin(&ctx, &t, true); // 4 buys of 2.5 SOL before the post: the coin is far up
+        ctx.xmon.follow.add("kolacct", "user", now_ms()).unwrap();
+        assert!(fake_x_read(&ctx, "kolacct", vec![tweet("1", &format!("${} gm", t.symbol), t0 + 130_000, "kolacct")], now_ms()));
+        thesis_glue::thesis_tick(&ctx, now_ms());
+        let s = &ctx.xmon.follow.signals(5)[0];
+        assert!(s.skip_reason.contains("exit liquidity") && s.skip_reason.contains("rose"), "{s:?}");
+        assert_eq!(s.points, 0.0);
+        assert!(ctx.thesis.for_mint(&t.mint, 6.0).is_none(), "a skipped signal gives no boost");
+        run_book(&ctx, &t.mint).await;
+        assert_eq!(lane_positions(&ctx, "x-thesis"), 0);
+        let d = decisions_of(&ctx, &t.mint, "thesis-signal");
+        assert!(d.iter().any(|x| x.0 == "block" && x.1 == "THESIS_EXIT_LIQUIDITY"), "{d:?}");
+        // it is still tracked for the account's record
+        assert_eq!(ctx.xmon.follow.signals_in_state("open").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_ticker_an_unknown_address_and_a_muted_account_make_no_trade_signal() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let _ = thesis_coin(&ctx, &t, false);
+        let mut t2 = create();
+        t2.mint = "9zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".into(); // another live coin with the same ticker
+        life_register(&ctx, &t2, now_ms() - 100_000, ShieldVerdict::Pending, now_ms() + 600_000);
+        let f = &ctx.xmon.follow;
+        f.add("kolacct", "user", now_ms()).unwrap();
+        f.add("quietone", "user", now_ms()).unwrap();
+        let now = now_ms();
+        assert!(fake_x_read(&ctx, "kolacct", vec![tweet("1", &format!("${} and CA 7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr", t.symbol), now - 60_000, "kolacct")], now));
+        thesis_glue::thesis_tick(&ctx, now);
+        let sigs = f.signals(10);
+        assert_eq!(sigs.len(), 2, "{sigs:?}");
+        assert!(sigs.iter().all(|s| s.state == "untracked"), "{sigs:?}");
+        assert!(sigs.iter().any(|s| s.skip_reason.contains("matches 2 live coins")));
+        assert!(sigs.iter().any(|s| s.skip_reason.contains("not one our feed follows")));
+        assert!(ctx.thesis.for_mint(&t.mint, 6.0).is_none());
+        // a muted account is not read and makes nothing
+        f.set_muted("quietone", true, false, "", now);
+        let before = f.signals(50).len();
+        assert!(f.next_due(now + 11 * 60_000).as_deref() != Some("quietone"));
+        f.ingest("quietone", &[tweet("5", &format!("${}", t.symbol), now - 1000, "quietone")], now);
+        thesis_glue::thesis_tick(&ctx, now + 1);
+        assert_eq!(f.signals(50).len(), before, "a muted account's post makes no signal");
+    }
+
+    #[tokio::test]
+    async fn several_accounts_on_one_coin_add_up_but_never_above_six_points() {
+        let ctx = test_ctx(good_report(), false);
+        let t = create();
+        let t0 = thesis_coin(&ctx, &t, false);
+        let f = &ctx.xmon.follow;
+        for (i, h) in ["acct_a", "acct_b", "acct_c"].iter().enumerate() {
+            f.add(h, "user", now_ms()).unwrap();
+            f.ingest(h, &[tweet(&format!("p{i}"), &format!("${}", t.symbol), t0 + 130_000 + i as i64, h)], now_ms());
+        }
+        thesis_glue::thesis_tick(&ctx, now_ms());
+        assert_eq!(f.signals_in_state("open").len(), 3);
+        assert_eq!(ctx.thesis.for_mint(&t.mint, ctx.cfg.x_monitor.follow.boost_max).unwrap().points, 6.0, "3 + 3 + 3 is held at the cap of 6");
+        let sc = crate::picker::with_boosts(crate::picker::Scored { score: 70.0, parts: vec![], gates: vec![], picked: false }, 0.0, 99.0, &crate::xmon::score::XEval::empty(crate::xmon::score::XStatus::Off, "test"), 80.0);
+        assert!(sc.score <= 76.01, "the picker holds the thesis points to 6: {}", sc.score);
     }
 }

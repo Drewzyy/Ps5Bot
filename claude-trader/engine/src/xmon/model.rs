@@ -149,6 +149,9 @@ pub struct XJob {
     pub started_ms: i64,
     pub finished_ms: i64,
     pub error: String,
+    /// A read of a followed account's recent posts (SPEC 4e-2). The extension skips its cache for it and the app counts it against the
+    /// followed accounts' share of the hourly budget.
+    pub follow: bool,
 }
 
 impl XJob {
