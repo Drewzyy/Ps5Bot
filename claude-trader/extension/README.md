@@ -71,6 +71,10 @@ How it works and stays safe:
 - **Pacing** (`lib/xpace.js`): one page every 8 to 15 seconds (random), at most 120 pages an hour and 800 a day, the same page is not read again for 30 minutes. Never faster than 5 seconds. If X shows a rate-limit or lock page, or answers 429, the extension stops for 15 minutes, then 1 hour, then the rest of the day, and the app shows "X paused: account limited". A login page marks x.com as logged out and pages stop.
 - The app, not the extension, builds the addresses, so a web page cannot make the extension open anything.
 
+### Followed accounts (thesis source, not copy trading)
+
+The app can also queue a read of a followed account's profile (a job with `follow: true`). The same runner handles it with three differences: the 30 minute cache is skipped (fresh posts are the point), an account is never read more than once in 10 minutes (hard floor in `lib/xpace.js`, whatever the app says), and the followed accounts get at most their share of the hour (40% by default, never above 60%; the app sends it with the settings). A refused read answers with the state `deferred` and opens no page. The result carries the account's recent posts (text, id, time). Still read only, still only the four address shapes. Tests: `tests/xmon.test.js` ("follow ...").
+
 Not verified here: the real x.com (this sandbox cannot reach it). The parsers are tested on synthetic fixtures in `tests/fixtures` (made by `tests/make-fixtures.mjs`). The first real run is the real test. Community page operation names are guesses.
 
 ## Files

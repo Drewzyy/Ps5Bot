@@ -267,7 +267,7 @@ function Suggestions({ rows, onAnswer }: { rows: FollowSuggestion[]; onAnswer: (
     <div className="xsug" data-testid="x-suggestions">
       <h4>Auto-discover suggests</h4>
       {rows.map((r) => (
-        <div className="xrow" key={r.handle} data-testid="x-suggestion">
+        <div className="xrow xf" key={r.handle} data-testid="x-suggestion">
           <b className="xs">@{r.handle}</b>
           <span className="xn" title={r.reason}>{r.reason}</span>
           {r.posts.slice(0, 2).map((p) => <XLink key={p.url} url={p.url} label={`${p.symbol} post`} />)}
@@ -290,7 +290,7 @@ function AccountRow({ a, now, onAnswer }: { a: FollowAccount; now: number; onAns
     }
   };
   return (
-    <div className="xrow" data-testid="x-account">
+    <div className="xrow xf" data-testid="x-account">
       <XLink url={`https://x.com/${a.handle}`} label={`@${a.handle}`} />
       <span className={`chip xchip ${chip.cls}`}>{chip.text}</span>
       <span className="xn" title={a.verdict}>{recordText(a)}{a.points > 0 ? `, boost ${a.points.toFixed(1)}` : ""}{a.lastError ? `, last read failed: ${a.lastError}` : ""}</span>
@@ -378,7 +378,7 @@ export function FollowedCard({ engine }: { engine: EngineState }) {
           <div className="xlist" data-testid="x-signals">
             {f.signals.length === 0 && <div className="empty">No followed account has named a live coin yet.</div>}
             {f.signals.slice(0, 6).map((s) => (
-              <div className="xrow" key={s.id} data-testid="x-signal" title={s.postText}>
+              <div className="xrow xf" key={s.id} data-testid="x-signal" title={s.postText}>
                 <span className="xt">{agoText(now, s.postMs)}</span>
                 <b className="xs">@{s.handle}</b>
                 <span className={`chip xchip ${signalChip(s)}`}>{signalChipText(s)}</span>

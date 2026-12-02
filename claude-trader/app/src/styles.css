@@ -670,3 +670,12 @@ svg.chart .xhair text.up { fill: var(--green); } svg.chart .xhair text.dn { fill
 .lane-opts { display: grid; grid-template-columns: minmax(150px, 1.4fr) repeat(3, minmax(110px, 1fr)); gap: 6px 10px; align-items: center; font-size: 12.5px; margin: 8px 0; }
 .lane-opts .lo-head { font-weight: 700; color: var(--muted); }
 @media (max-width: 760px) { .lane-opts { grid-template-columns: 1fr 1fr; } }
+
+/* Followed X accounts: rows with a handle, a chip, a sentence and buttons */
+.xrow.xf { display: flex; flex-wrap: wrap; gap: 8px 10px; }
+.xrow.xf .xs, .xrow.xf .xt { white-space: nowrap; }
+.xrow.xf .xn { flex: 1 1 240px; white-space: normal; overflow: visible; }
+.xrow.xf .chip, .xrow.xf .btn { flex: none; width: auto; }
+.xfollow .xadd { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+.xfollow .xadd input { flex: 1; max-width: 360px; }
+.xsug .xrow, .xfollow .xrow { margin-bottom: 6px; }

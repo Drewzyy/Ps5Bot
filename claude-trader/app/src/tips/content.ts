@@ -82,6 +82,17 @@ export function buildSteps(c: Config): Step[] {
       todo: "Nothing. Read the reasons if you are curious. Verdicts: LOW SIGNAL means no red flags found, ELEVATED means some, HIGH means serious.",
     },
     {
+      id: "followed", title: "From accounts you follow", target: ".card", card: "From accounts you follow",
+      what: [
+        "Accounts you add (or accept from Auto-discover) are read at the same safe pace as everything else. When one names a live coin by address or ticker, or a theme that is an active meta, the app logs a thesis signal with a link to the exact post.",
+        "A signal adds up to 6 points to that coin's score and lets the x-thesis paper lane look at it. It never buys the spike: the lane waits for a pullback or buys only in the first 2 minutes while the price moved little. This is not copy trading.",
+        "Every account is judged on its own record: 30 minutes after a post, up 50% is a hit and down 50% is a miss. An account under a 30% hit rate after 15 judged signals is muted automatically, and you can press Unmute.",
+      ],
+      good: "A few accounts with a record of 10 or more judged signals and a hit rate above 50%.",
+      bad: "Many signals marked Skipped (the coin already ran before the post) or an account muted automatically.",
+      todo: "Add handles in Settings > X Monitor. The list starts empty on purpose, because nothing we researched justifies a starter account.",
+    },
+    {
       id: "funnel", title: "Why no trades? Where coins drop off", target: ".card", card: "Why no trades?",
       what: [
         "This card counts today's real coins at each step: seen, blocked by Scam Shield (with the top reasons), watched and scored, best score, and picked or bought.",
@@ -241,6 +252,8 @@ export function buildTopics(c: Config): Topic[] {
         { q: "Win rate, profit factor, drawdown", a: ["Win rate: share of winning trades. Profit factor: total wins divided by total losses, above 1 is good. Drawdown: the biggest fall from a high point."] },
         { q: "What is the 'Why no trades?' card?", a: ["A funnel of today's real counts: coins seen, blocked by Scam Shield, scored, best score, picked, bought. It shows where coins drop off and which rule stopped the best ones."] },
         { q: "The red 'No buy/sell data is arriving' bar", a: ["The app learns how a coin trades from the buys and sells it reads from the Solana network. If none arrive for 2 minutes while coins are being watched, every coin scores 0 and nothing can be bought. Settings > Connections shows trades read in the last minute, how many watched coins the server confirmed, the last trade and the last error. A free Helius key usually fixes it."] },
+        { q: "How do I follow X accounts, and is that copy trading?", a: ["Settings > X Monitor > Followed X accounts: type a handle and press Follow, or accept a suggestion from Auto-discover. It is not copy trading: no wallet or trade is copied, a post is only a narrative signal worth at most 6 points, and the coin still passes Scam Shield and the lane's rules. Research found that following early buyers loses money, so accounts are judged on their own record only."] },
+        { q: "Why only so few trades a day?", a: ["The funnel card shows trades per lane in the last 24 hours and which gate blocked the most coins. A lane with no trade for 6 hours may get its most-blocking entry gate loosened a little in paper mode, within the usual 20% limit, and you can revert it in Settings > Strategy Lab. Scam Shield, sizes and loss limits are never loosened. The target of 30 a day is a soft goal, not a limit."] },
         { q: "Why 0 trades for a long time?", a: ["Strict rules. It is normal and safe. Do not loosen rules to get action."] },
         { q: "The i icons", a: ["Open Settings, open a section, and click i beside any value for a plain explanation."] },
         { q: "How do I add my Helius key?", a: ["Get a free key at helius.dev, then Dashboard > API Keys. In the app open Settings > Connections, paste the key, press Save, then Test connection.", "It is stored in your computer's secure storage and shown only as 'saved, ends in ...ab12'. Remove key deletes it."] },
